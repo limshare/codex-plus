@@ -171,7 +171,7 @@ function Invoke-CodexGraphicsDriverCheck {
     }
 
     $driverDateText = if ($status.DriverDate) { $status.DriverDate.ToString('yyyy-MM-dd') } else { 'unknown' }
-    $message = "Codex detected a possible graphics-driver problem.`n`nAdapter: $($status.Name)`nDriver: $($status.DriverVersion) ($driverDateText)`n$($status.Reason)`n`nWould you like to open the official driver update page?"
+    $message = "Codex detected a possible graphics-driver problem.`n`nAdapter: $($status.Name)`nDriver: $($status.DriverVersion) ($driverDateText)`n$($status.Reason)`n`nWould you like to restart the computer now?"
     $answer = $null
     try {
         Add-Type -AssemblyName PresentationFramework -ErrorAction Stop
@@ -187,6 +187,22 @@ function Invoke-CodexGraphicsDriverCheck {
     } | ConvertTo-Json | Set-Content -LiteralPath $cachePath -Encoding UTF8
 
     if ($answer -eq [System.Windows.MessageBoxResult]::Yes) {
+        Start-Process -FilePath 'shutdown.exe' -ArgumentList '/r', '/t', '0'
+        return $true
+    }
+
+    $driverAnswer = $null
+    try {
+        $driverAnswer = [System.Windows.MessageBox]::Show(
+            "If the problem remains after restarting, would you like to open the official $($status.Name) driver update page?",
+            'Codex graphics driver check',
+            'YesNo',
+            'Question')
+    } catch {
+        Write-Warn $_.Exception.Message
+    }
+
+    if ($driverAnswer -eq [System.Windows.MessageBoxResult]::Yes) {
         Start-Process -FilePath $status.UpdateUrl
         return $true
     }
