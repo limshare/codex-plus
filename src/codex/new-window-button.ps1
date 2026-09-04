@@ -4,8 +4,10 @@ function Get-CodexNewWindowButtonPayload {
   const HEADER_SELECTOR = '.app-header-tint';
   const MENU_GROUP_SELECTOR = '[role="menubar"][aria-label="Application menu"]';
   const BUTTON_ATTR = 'data-codex-plus-shared-window-button';
+  /* Usage Dashboard disabled: keep the previous UI wiring here for easy restoration.
   const DASHBOARD_BUTTON_ATTR = 'data-codex-plus-usage-dashboard-button';
   const DASHBOARD_URL = 'http://127.0.0.1:3000/';
+  */
   const PROJECT_BUTTON_ATTR = 'data-codex-plus-project-window-button';
   const PENDING_PROJECT_WINDOWS_KEY = 'codexPlusPendingProjectWindows';
 
@@ -110,6 +112,7 @@ function Get-CodexNewWindowButtonPayload {
     window.setTimeout(() => window.__CODEX_PLUS_CONTEXT_BADGE?.clearStatus(), 5000);
   }
 
+  /* Usage Dashboard disabled: the local dashboard server is no longer started.
   function openUsageDashboard() {
     const link = document.createElement('a');
     link.href = DASHBOARD_URL;
@@ -121,6 +124,7 @@ function Get-CodexNewWindowButtonPayload {
     link.click();
     window.setTimeout(() => link.remove(), 1000);
   }
+  */
 
   function installProjectButtons() {
     for (const row of document.querySelectorAll('[data-app-action-sidebar-project-row]')) {
@@ -181,6 +185,7 @@ function Get-CodexNewWindowButtonPayload {
         menuGroup.appendChild(button);
       }
 
+      /* Usage Dashboard disabled: do not add the dashboard button to the application menu.
       if (!menuGroup.querySelector('[' + DASHBOARD_BUTTON_ATTR + ']')) {
         const nativeButton = menuGroup.querySelector('button');
         const dashboardButton = document.createElement('button');
@@ -197,6 +202,7 @@ function Get-CodexNewWindowButtonPayload {
         });
         menuGroup.appendChild(dashboardButton);
       }
+      */
     }
   }
 

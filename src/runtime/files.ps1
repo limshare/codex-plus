@@ -87,13 +87,13 @@ preferredPort = 0
 portFromEnvironment = shell.Environment("Process")("CODEX_PLUS_REQUESTED_PORT")
 If portFromEnvironment <> "" Then
     On Error Resume Next
-    preferredPort = CInt(portFromEnvironment)
+    preferredPort = CLng(portFromEnvironment)
     On Error GoTo 0
 End If
 For argumentIndex = 1 To WScript.Arguments.Count - 1
     If IsNumeric(WScript.Arguments(argumentIndex)) Then
         On Error Resume Next
-        preferredPort = CInt(WScript.Arguments(argumentIndex))
+        preferredPort = CLng(WScript.Arguments(argumentIndex))
         On Error GoTo 0
         Exit For
     End If

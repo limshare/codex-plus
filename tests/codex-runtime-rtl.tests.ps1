@@ -110,6 +110,9 @@ Assert-True ($launcherScript.Contains('WScript.Arguments(0)')) 'VBS launcher sho
 Assert-True ($launcherScript.Contains('For argumentIndex = 1 To WScript.Arguments.Count - 1')) 'VBS launcher should accept an installer-selected port regardless of shortcut argument position.'
 Assert-True ($launcherScript.Contains('-PreferredPort')) 'VBS launcher should forward an installer-selected port to PowerShell.'
 Assert-True ($launcherScript.Contains('CODEX_PLUS_REQUESTED_PORT')) 'VBS launcher should inherit an installer-selected port from the Desktop launch environment.'
+Assert-True ($launcherScript.Contains('CLng(portFromEnvironment)')) 'VBS launcher should accept environment-selected ports above the signed 16-bit CInt range.'
+Assert-True ($launcherScript.Contains('CLng(WScript.Arguments(argumentIndex))')) 'VBS launcher should accept argument-selected ports above the signed 16-bit CInt range.'
+Assert-True (-not $launcherScript.Contains('CInt(')) 'VBS launcher should not truncate valid TCP ports to the signed 16-bit CInt range.'
 Assert-True ($launcherScript.Contains('CODEX_PLUS_LAUNCHER_KEY')) 'VBS launcher should pass the launcher identity through the process environment.'
 Assert-True ($launcherScript -match 'command = command & .* -LauncherKey') 'VBS launcher should pass the scoped launcher identity to the main launch command.'
 Assert-True ($launcherScript.Contains('WScript.Arguments(0)')) 'VBS launcher should forward the shortcut-specific launcher identity.'
@@ -868,6 +871,9 @@ Assert-True ($splitSelectorPayload.Contains('LIGHTNING_FULL')) 'Split selector s
 Assert-True ($splitSelectorPayload.Contains('data-codex-plus-speed-active')) 'Speed control should expose an active-state marker.'
 Assert-True ($splitSelectorPayload.Contains('stroke="#facc15"')) 'Fast speed should use a yellow lightning-shaped border.'
 Assert-True ($splitSelectorPayload.Contains('supportedReasoningEfforts')) 'Split selector should derive effort options from the selected live model.'
+Assert-True ($splitSelectorPayload.Contains('function getLiveSelector()')) 'Split selector should resolve the active trigger and controller together across composer replacements.'
+Assert-True ($splitSelectorPayload.Contains('!nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR)')) 'Split selector should prefer a newly mounted native trigger over the hidden trigger from the previous chat.'
+Assert-True ($splitSelectorPayload.Contains('const liveSelector = getLiveSelector()')) 'Split selector rendering should use the active trigger/controller pair instead of the first DOM match.'
 Assert-True ($splitSelectorPayload.Contains('function getLiveController')) 'Split selector should resolve the current React controller across re-renders.'
 Assert-True ($splitSelectorPayload.Contains('const latest = getLiveController()')) 'Split selector actions should use the current React controller.'
 Assert-True ($splitSelectorPayload.Contains('latest.onSelectModel(model.model || model.id, nextEffort)')) 'Split selector should use Codex native model and effort callback arguments.'
@@ -878,6 +884,9 @@ Assert-True ($splitSelectorPayload.Contains('records.some(mutationTouchesSelecto
 Assert-True ($splitSelectorPayload.Contains('hideNativeTrigger')) 'Split selector should hide the original Codex model and effort trigger.'
 Assert-True ($splitSelectorPayload.Contains('data-codex-plus-native-selector-hidden')) 'Split selector should mark the hidden native trigger for runtime verification.'
 Assert-True ($splitSelectorPayload.Contains('role="listbox"')) 'Split selector should expose an in-app listbox menu.'
+Assert-True ($splitSelectorPayload.Contains('toggleMenu(event.currentTarget, modelMenu)')) 'Model button should open its owned menu rather than the first stale DOM match.'
+Assert-True ($splitSelectorPayload.Contains('toggleMenu(event.currentTarget, effortMenu)')) 'Effort button should open its owned menu rather than the first stale DOM match.'
+Assert-True (-not $splitSelectorPayload.Contains("toggleMenu(event.currentTarget, document.querySelector('[data-codex-plus-model-menu]'))")) 'Model button should not target a stale menu from a previous chat.'
 
 $projectSelectorGuardPayload = Get-CodexProjectSelectorGuardPayload
 Assert-True ($projectSelectorGuardPayload.Contains('data-composer-navigation-target="workspace-project"')) 'Project selector guard should target the native composer project control.'
@@ -1279,13 +1288,15 @@ Assert-True ($reminderHiderPayload.Contains('createTreeWalker')) 'Reminder hidin
 Assert-True ($reminderHiderPayload.Contains('normalize(textNode.nodeValue)')) 'Reminder hiding should avoid layout-forcing innerText reads.'
 Assert-True (-not ($reminderHiderPayload.Contains('element.innerText'))) 'Reminder hiding should never force layout for every element after a composer mutation.'
 $newWindowPayload = Get-CodexNewWindowButtonPayload
+$activeNewWindowPayload = [regex]::Replace($newWindowPayload, '/\*[\s\S]*?\*/', '')
 Assert-True ($newWindowPayload.Contains('data-codex-plus-shared-window-button')) 'New window payload should expose a dedicated shared-window marker.'
-Assert-True ($newWindowPayload.Contains('data-codex-plus-usage-dashboard-button')) 'New window payload should expose a dedicated dashboard marker.'
+Assert-True ($newWindowPayload.Contains('Usage Dashboard disabled')) 'New window payload should document that the dashboard UI is disabled.'
+Assert-True (-not ($activeNewWindowPayload.Contains('data-codex-plus-usage-dashboard-button'))) 'New window payload should not expose an active dashboard marker.'
 Assert-True (-not ($newWindowPayload.Contains('data-codex-plus-new-chat-button'))) 'New window payload should not own the composer new-chat control.'
 Assert-True (-not ($newWindowPayload.Contains('Composer utility bar'))) 'New window payload should stay focused on the window controls.'
 Assert-True (-not ($newWindowPayload.Contains('installComposerNewChatButtons'))) 'New window payload should not install composer-specific controls.'
-Assert-True ($newWindowPayload.Contains("dashboardButton.textContent = 'Usage Dashboard'")) 'Dashboard button should use an ASCII-only label without a glyph prefix.'
-Assert-True ($newWindowPayload.Contains("http://127.0.0.1:3000/")) 'Dashboard button should open the local PowerShell service URL.'
+Assert-True (-not ($activeNewWindowPayload.Contains("dashboardButton.textContent = 'Usage Dashboard'"))) 'New window payload should not create the dashboard button.'
+Assert-True (-not ($activeNewWindowPayload.Contains("http://127.0.0.1:3000/"))) 'New window payload should not expose the disabled local dashboard URL.'
 Assert-True ($newWindowPayload.Contains('records.some(mutationTouchesInstallSurface)')) 'Window controls should ignore mutations outside their header and sidebar surfaces.'
 Assert-True ($newWindowPayload.Contains('hasInstalledButtons()')) 'New window payload should recover when its installed flag is stale but the DOM buttons are missing.'
 Assert-True ($newWindowPayload.Contains('open-in-new-window')) 'New window payload should use Codex''s supported open-in-new-window message.'
@@ -1305,8 +1316,18 @@ Assert-True ($newWindowPayload.Contains("setStatus('- Launching '")) 'New-window
 Assert-True (-not ($newWindowPayload.Contains('New Plus'))) 'New window payload should not expose the removed independent Plus button.'
 $launchSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\launch.ps1')
 $managerSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\global-manager.ps1')
+$managerTokens = $null
+$managerParseErrors = $null
+$managerAst = [System.Management.Automation.Language.Parser]::ParseInput($managerSource, [ref]$managerTokens, [ref]$managerParseErrors)
+$activeDashboardStartCommands = @($managerAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Start-ManagerDashboard'
+}, $true))
 $autoContinuePayload = Get-CodexAutoContinuePayload
 Assert-True ($managerSource.Contains('$elapsedBoundary = $windowStart.AddSeconds')) 'Usage title should refresh at the next elapsed-percentage boundary for each rate-limit window.'
+Assert-True ($managerSource.Contains('Usage Dashboard disabled')) 'Global manager should document that the dashboard server is disabled.'
+Assert-True ($managerParseErrors.Count -eq 0) 'Global manager should remain valid PowerShell after disabling the dashboard server.'
+Assert-True ($activeDashboardStartCommands.Count -eq 0) 'Global manager should not contain an active dashboard server start command.'
 $dashboardSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\dashboard-server.ps1')
 Assert-True ($launchSource.Contains('Get-Content -LiteralPath $indexPath -Encoding UTF8')) 'Session display names should be read as UTF-8 so Hebrew names remain intact.'
 Assert-True ($launchSource.Contains('name = Get-CodexSessionDisplayName -SessionId $sessionId')) 'Premature-session alerts should resolve the session display name from the session index.'

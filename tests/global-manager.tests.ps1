@@ -10,6 +10,13 @@ function Assert-True {
 }
 
 $managerSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\global-manager.ps1')
+$managerTokens = $null
+$managerParseErrors = $null
+$managerAst = [System.Management.Automation.Language.Parser]::ParseInput($managerSource, [ref]$managerTokens, [ref]$managerParseErrors)
+$activeDashboardStartCommands = @($managerAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Start-ManagerDashboard'
+}, $true))
 $launcherSource = New-CodexRtlLauncherScriptContent -PatchScriptPath (Join-Path (Get-CodexRtlRuntimeRoot) 'patch.ps1')
 $dashboardSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\dashboard-server.ps1')
 $launchSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\launch.ps1')
@@ -60,6 +67,9 @@ Assert-True ($managerSource.Contains("`$method -eq 'Target.targetInfoChanged'"))
 Assert-True (-not $managerSource.Contains("Set-ManagerTask -Key 'session-scan' -DelayMilliseconds 30000")) 'Session diagnostics should not run as a blocking manager timer.'
 Assert-True (-not $launcherSource.Contains('-StartCloseWatchdog')) 'Launcher should not create one watchdog per window.'
 Assert-True (-not $launcherSource.Contains('dashboard-server.ps1')) 'Launcher should not create one dashboard server per window.'
+Assert-True ($managerSource.Contains('Usage Dashboard disabled')) 'Global manager should document that the dashboard server is disabled.'
+Assert-True ($managerParseErrors.Count -eq 0) 'Global manager should remain valid PowerShell after disabling the dashboard server.'
+Assert-True ($activeDashboardStartCommands.Count -eq 0) 'Global manager should not contain an active dashboard server start command.'
 Assert-True ($dashboardSource.Contains('$listener.GetContext()')) 'Dashboard should block on incoming HTTP requests.'
 Assert-True ($launchSource.Contains('$cancellation.CancelAfter([Math]::Max(250, $TimeoutMilliseconds))')) 'One-shot CDP commands should be bounded so one target cannot freeze the global manager.'
 

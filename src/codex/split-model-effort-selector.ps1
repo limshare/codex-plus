@@ -99,12 +99,32 @@ function Get-CodexSplitModelEffortSelectorPayload {
     return null;
   }
 
-  function getLiveController() {
-    for (const trigger of document.querySelectorAll(NATIVE_TRIGGER_SELECTOR)) {
-      const controller = getController(trigger);
-      if (controller) return controller;
+  function getLiveSelector() {
+    const entries = [];
+    for (const nativeTrigger of document.querySelectorAll(NATIVE_TRIGGER_SELECTOR)) {
+      const controller = getController(nativeTrigger);
+      if (controller) entries.push({ nativeTrigger, controller });
     }
-    return null;
+    if (entries.length === 0) return null;
+
+    // Existing chats can briefly retain a hidden composer while mounting the
+    // current one. Prefer the new, unowned trigger so the custom buttons do
+    // not stay attached to a stale composer after navigation.
+    const visible = entries.find(({ nativeTrigger }) => {
+      return !nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR)
+        && !nativeTrigger.hidden
+        && getComputedStyle(nativeTrigger).display !== 'none';
+    });
+    if (visible) return visible;
+
+    const unowned = entries.find(({ nativeTrigger }) => !nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR));
+    if (unowned) return unowned;
+
+    return entries.find(({ nativeTrigger }) => nativeTrigger === hiddenNativeTrigger) || entries[0];
+  }
+
+  function getLiveController() {
+    return getLiveSelector()?.controller || null;
   }
 
   function getVisibleModels(controller) {
@@ -389,11 +409,11 @@ function Get-CodexSplitModelEffortSelectorPayload {
 
     host.querySelector('[data-codex-plus-model-button]').addEventListener('click', (event) => {
       event.stopPropagation();
-      toggleMenu(event.currentTarget, document.querySelector('[data-codex-plus-model-menu]'));
+      toggleMenu(event.currentTarget, modelMenu);
     });
     host.querySelector('[data-codex-plus-effort-button]').addEventListener('click', (event) => {
       event.stopPropagation();
-      toggleMenu(event.currentTarget, document.querySelector('[data-codex-plus-effort-menu]'));
+      toggleMenu(event.currentTarget, effortMenu);
     });
 
     host.querySelector('[data-codex-plus-speed-button]').addEventListener('click', () => {
@@ -422,8 +442,9 @@ function Get-CodexSplitModelEffortSelectorPayload {
   function apply() {
     if (destroyed) return;
     ensureStyle();
-    const nativeTrigger = document.querySelector(NATIVE_TRIGGER_SELECTOR);
-    const controller = getController(nativeTrigger);
+    const liveSelector = getLiveSelector();
+    const nativeTrigger = liveSelector?.nativeTrigger;
+    const controller = liveSelector?.controller;
     if (!nativeTrigger || !controller) {
       if (host) host.hidden = true;
       removeMenus();

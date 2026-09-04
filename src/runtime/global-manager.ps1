@@ -890,6 +890,7 @@ try {
             }
         }
 
+        <# Usage Dashboard disabled: retain the server startup implementation for easy restoration.
         function Start-ManagerDashboard {
             if ($dashboard.PowerShell -and -not $dashboard.Async.IsCompleted) { return }
             if (-not (Test-TcpPortAvailable -Port 3000)) {
@@ -906,6 +907,7 @@ try {
             $dashboard.State = 'starting'
             Set-ManagerTask -Key 'dashboard-check' -DelayMilliseconds 500 -Kind 'dashboard-check' -Data $null
         }
+        #>
 
         function Get-ManagerStatus {
             $instanceStatus = foreach ($instance in @($instances.Values)) {
@@ -988,7 +990,7 @@ try {
                     Start-CdpWorker -Instance $instance
                     Set-ManagerTask -Key ("refresh:$key") -DelayMilliseconds 100 -Kind 'refresh' -Data $key
                     Set-ManagerTask -Key ("startup:$key") -DelayMilliseconds 30000 -Kind 'close-check' -Data $key
-                    Start-ManagerDashboard
+                    # Usage Dashboard disabled: Start-ManagerDashboard
                     Add-EventCount 'instance_registered'
                     Write-ManagerLog -Event 'instance-registered' -Fields @{
                         launcher_key=$key
@@ -1061,9 +1063,11 @@ try {
                     if (-not $script:ManagerChangedPaths) { $script:ManagerChangedPaths = @{} }
                     if ($Message.path) { $script:ManagerChangedPaths[[string]$Message.path] = $true }
                     Set-ManagerTask -Key 'usage-debounce' -DelayMilliseconds 150 -Kind 'usage-refresh' -Data $null
+                    <# Usage Dashboard disabled: do not retry starting the local server.
                     if ($dashboard.State -eq 'external-transition') {
                         Set-ManagerTask -Key 'dashboard-retry' -DelayMilliseconds 250 -Kind 'dashboard-start' -Data $null
                     }
+                    #>
                 }
                 'process-event' {
                     Write-ManagerLog -Event 'process-event' -Fields @{
@@ -1072,9 +1076,11 @@ try {
                         process_id=[int]$Message.process_id
                     }
                     if ([string]$Message.process_name -ieq 'powershell.exe') {
+                        <# Usage Dashboard disabled: do not retry starting the local server.
                         if ($dashboard.State -eq 'external-transition') {
                             Set-ManagerTask -Key 'dashboard-retry' -DelayMilliseconds 250 -Kind 'dashboard-start' -Data $null
                         }
+                        #>
                         break
                     }
                     foreach ($instance in @($instances.Values)) {
@@ -1273,6 +1279,7 @@ try {
                     $key = [string]$Task.Data
                     if ($instances.ContainsKey($key)) { Reconcile-CdpTargets -Instance $instances[$key] }
                 }
+                <# Usage Dashboard disabled: dashboard tasks are not dispatched.
                 'dashboard-start' { Start-ManagerDashboard }
                 'dashboard-check' {
                     if ($dashboard.PowerShell -and -not $dashboard.Async.IsCompleted -and -not (Test-TcpPortAvailable -Port 3000)) {
@@ -1283,6 +1290,7 @@ try {
                         $dashboard.State = 'stopped'
                     }
                 }
+                #>
                 'manager-idle' { if ($instances.Count -eq 0) { $managerState.Stopping = $true } }
             }
         }
@@ -1301,7 +1309,7 @@ try {
         } catch {
             Write-ManagerLog -Event 'native-window-hook-error' -Fields @{ error=$_.Exception.ToString() }
         }
-        Start-ManagerDashboard
+        # Usage Dashboard disabled: Start-ManagerDashboard
         Set-ManagerTask -Key 'usage-startup' -DelayMilliseconds 500 -Kind 'usage-refresh' -Data $null
         # Session diagnostics are intentionally deferred until after startup.
         # The scan reads recent JSONL history and can be expensive enough to
