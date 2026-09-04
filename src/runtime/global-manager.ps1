@@ -21,13 +21,34 @@ function Get-CodexPlusRuntimeVersion {
 function Get-CodexPlusRuntimeFingerprint {
     param([Parameter(Mandatory)][string]$RuntimeRoot)
 
+    function Get-ManagedFileSha256 {
+        param([Parameter(Mandatory)][string]$Path)
+
+        $hashCommand = Get-Command -Name Get-FileHash -ErrorAction SilentlyContinue
+        if ($hashCommand) {
+            return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+        }
+
+        # Some restricted PowerShell runspaces do not load the Utility module,
+        # so keep manager startup independent of the optional Get-FileHash
+        # command while preserving the same SHA-256 fingerprint format.
+        $algorithm = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            return ([BitConverter]::ToString(
+                $algorithm.ComputeHash([System.IO.File]::ReadAllBytes($Path))
+            )).Replace('-', '')
+        } finally {
+            $algorithm.Dispose()
+        }
+    }
+
     $files = @(
         Get-Item -LiteralPath (Join-Path $RuntimeRoot 'patch.ps1') -ErrorAction SilentlyContinue
         Get-ChildItem -LiteralPath (Join-Path $RuntimeRoot 'src') -Recurse -File -Filter '*.ps1' -ErrorAction SilentlyContinue
     ) | Where-Object { $_ } | Sort-Object FullName
     $manifest = foreach ($file in $files) {
         $relativePath = $file.FullName.Substring($RuntimeRoot.Length).TrimStart('\').Replace('\', '/')
-        '{0}:{1}' -f $relativePath, (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        '{0}:{1}' -f $relativePath, (Get-ManagedFileSha256 -Path $file.FullName)
     }
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
     try {
@@ -214,6 +235,7 @@ function Start-CodexPlusGlobalManager {
         $dashboard = [pscustomobject]@{ State = 'stopped'; PowerShell = $null; Async = $null; Root = $null }
         $managerState = [pscustomobject]@{ UsageRevision = 0; UsageSource = $null; Stopping = $false }
         $script:CodexPlusGlobalUsageAuthority = $true
+        $script:CodexPlusTargetInjectionPayload = $null
         $eventCounters = @{}
         $startedAt = [DateTimeOffset]::UtcNow
 
@@ -293,13 +315,19 @@ function Publish($Message) {
 $client = $null
 $disconnectPublished = $false
 $disconnectReason = 'unknown'
+function Send-CdpJson {
+    param($Value)
+    $json = $Value | ConvertTo-Json -Compress -Depth 20
+    $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+    $client.SendAsync([ArraySegment[byte]]::new($bytes), [Net.WebSockets.WebSocketMessageType]::Text, $true, $Cancellation.Token).GetAwaiter().GetResult()
+}
 try {
     $version = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/json/version" -f $Port) -TimeoutSec 2
     if (-not $version.webSocketDebuggerUrl) { throw 'Browser WebSocket URL was not published.' }
     $client = [Net.WebSockets.ClientWebSocket]::new()
     $client.ConnectAsync([Uri]$version.webSocketDebuggerUrl, $Cancellation.Token).GetAwaiter().GetResult()
-    $command = [Text.Encoding]::UTF8.GetBytes('{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true}}')
-    $client.SendAsync([ArraySegment[byte]]::new($command), [Net.WebSockets.WebSocketMessageType]::Text, $true, $Cancellation.Token).GetAwaiter().GetResult()
+    Send-CdpJson ([ordered]@{ id = 1; method = 'Target.setDiscoverTargets'; params = [ordered]@{ discover = $true } })
+    Send-CdpJson ([ordered]@{ id = 2; method = 'Target.setAutoAttach'; params = [ordered]@{ autoAttach = $true; waitForDebuggerOnStart = $false; flatten = $true } })
     Publish ([pscustomobject]@{ kind='cdp-connected'; launcher_key=$LauncherKey; port=$Port })
     $buffer = New-Object byte[] 65536
     while (-not $Cancellation.IsCancellationRequested -and $client.State -eq [Net.WebSockets.WebSocketState]::Open) {
@@ -315,7 +343,40 @@ try {
         if ($result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) { break }
         if ($bytes.Count -eq 0) { continue }
         try { $message = [Text.Encoding]::UTF8.GetString($bytes.ToArray()) | ConvertFrom-Json } catch { continue }
-        if ([string]$message.method -like 'Target.*') {
+        if ([string]$message.method -eq 'Target.attachedToTarget') {
+            $attachedTargetInfo = $message.params.targetInfo
+            Publish ([pscustomobject]@{
+                kind='cdp-target'
+                launcher_key=$LauncherKey
+                method=[string]$message.method
+                target_id=if ($attachedTargetInfo) { [string]$attachedTargetInfo.targetId } else { '' }
+                target_type=if ($attachedTargetInfo) { [string]$attachedTargetInfo.type } else { '' }
+                target_url=if ($attachedTargetInfo) { [string]$attachedTargetInfo.url } else { '' }
+                params=$message.params
+            })
+        } elseif ([string]$message.method -eq 'Target.targetInfoChanged') {
+            $changedTargetInfo = $message.params.targetInfo
+            Publish ([pscustomobject]@{
+                kind='cdp-target'
+                launcher_key=$LauncherKey
+                method=[string]$message.method
+                target_id=if ($changedTargetInfo) { [string]$changedTargetInfo.targetId } else { '' }
+                target_type=if ($changedTargetInfo) { [string]$changedTargetInfo.type } else { '' }
+                target_url=if ($changedTargetInfo) { [string]$changedTargetInfo.url } else { '' }
+                params=$message.params
+            })
+        } elseif ([string]$message.method -eq 'Target.targetDestroyed') {
+            $destroyedTargetId = [string]$message.params.targetId
+            Publish ([pscustomobject]@{
+                kind='cdp-target'
+                launcher_key=$LauncherKey
+                method=[string]$message.method
+                target_id=$destroyedTargetId
+                target_type=''
+                target_url=''
+                params=$message.params
+            })
+        } elseif ([string]$message.method -like 'Target.*') {
             $targetInfo = $message.params.targetInfo
             Publish ([pscustomobject]@{
                 kind='cdp-target'
@@ -367,6 +428,71 @@ try {
             $Instance.RefreshRunning = $false
         }
 
+        function Start-CdpTargetInjection {
+            param(
+                $Instance,
+                [string]$TargetId,
+                [string]$TargetUrl
+            )
+            if (-not $Instance -or [string]::IsNullOrWhiteSpace($TargetId)) { return }
+            if ($Instance.InjectedTargetIds.ContainsKey($TargetId) -or $Instance.InjectingTargetIds.ContainsKey($TargetId)) { return }
+
+            $Instance.InjectingTargetIds[$TargetId] = $true
+            $worker = [PowerShell]::Create()
+            $workerScript = @'
+param($Shared, [string]$LauncherKey, [int]$Port, [string]$TargetId, [string]$TargetUrl, [string]$Payload, [string]$PatchScript)
+$errorMessage = $null
+try {
+    . $PatchScript -SkipMain
+    $target = [pscustomobject]@{
+        id = $TargetId
+        type = 'page'
+        url = $TargetUrl
+        title = ''
+        webSocketDebuggerUrl = "ws://127.0.0.1:$Port/devtools/page/$TargetId"
+    }
+    Invoke-CodexRtlInjectionForTarget -Target $target -Payload $Payload
+} catch {
+    $errorMessage = $_.Exception.Message
+} finally {
+    [void]$Shared.Queue.Enqueue([pscustomobject]@{
+        kind = 'cdp-injection-complete'
+        launcher_key = $LauncherKey
+        target_id = $TargetId
+        error = $errorMessage
+    })
+    [void]$Shared.Signal.Set()
+}
+'@
+            if ([string]::IsNullOrWhiteSpace([string]$script:CodexPlusTargetInjectionPayload)) {
+                $script:CodexPlusTargetInjectionPayload = Get-CodexPlusPayloadBundle
+            }
+            $payload = $script:CodexPlusTargetInjectionPayload
+            $patchScript = Join-Path $runtimeRoot 'patch.ps1'
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($TargetId).AddArgument($TargetUrl).AddArgument($payload).AddArgument($patchScript)
+            $async = $worker.BeginInvoke()
+            $Instance.InjectionWorkers[$TargetId] = [pscustomobject]@{ Worker = $worker; Async = $async }
+        }
+
+        function Reconcile-CdpTargets {
+            param([Parameter(Mandatory)]$Instance)
+            if (-not $Instance) { return }
+            # Some Codex builds announce the short-lived avatar target but omit
+            # the newly opened top-level page from Target.targetCreated. This is
+            # a single event-triggered reconciliation, never a timer or poll.
+            $targets = @(Get-CodexDevToolsTargets -Port $Instance.Port)
+            Write-ManagerLog -Event 'target-reconcile' -Fields @{ launcher_key=$Instance.Key; port=$Instance.Port; target_count=$targets.Count }
+            foreach ($target in @($targets | Where-Object { Test-CodexDevToolsTarget -Target $_ })) {
+                $targetId = [string]$target.id
+                $targetUrl = [string]$target.url
+                if (-not $targetId -or [string]::IsNullOrWhiteSpace($targetUrl)) { continue }
+                Start-CdpTargetInjection -Instance $Instance -TargetId $targetId -TargetUrl $targetUrl
+                if (-not $Instance.KnownTargetUrls.ContainsKey($targetId) -or [string]$Instance.KnownTargetUrls[$targetId] -ne $targetUrl) {
+                    $Instance.KnownTargetUrls[$targetId] = $targetUrl
+                }
+            }
+        }
+
         function Refresh-ManagerInstance {
             param($Instance)
             if (-not $Instance) { return }
@@ -403,23 +529,11 @@ try {
         $Instance.HasSeenWindow = $true
     }
 
-    $targets = @(Get-CodexDevToolsTargets -Port $Instance.Port | Where-Object { Test-CodexDevToolsTarget -Target $_ })
-    if ($targets.Count -gt 0) {
-        $Instance.HasSeenTarget = $true
-    }
-    # Rebuild the payload on every refresh so an already-running manager picks
-    # up installed runtime changes before injecting newly created targets.
-    $Instance.Payload = Get-CodexPlusPayloadBundle
-    foreach ($target in $targets) {
-        $targetId = [string]$target.id
-        if ($targetId -and $Instance.InjectedTargetIds.ContainsKey($targetId)) { continue }
-        try {
-            Invoke-CodexRtlInjectionForTarget -Target $target -Payload $Instance.Payload
-            if ($targetId) { $Instance.InjectedTargetIds[$targetId] = $true }
-        } catch { }
-    }
+    # Page injection is owned by the persistent CDP worker. Refreshes only
+    # reconcile native process/window state and never scan or open page sockets.
     Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key | Out-Null
-    Update-CodexWindowTitles -Port $Instance.Port -LauncherKey $Instance.Key | Out-Null
+    # Auto-attached targets are owned by the persistent browser CDP session;
+    # do not enumerate or open a second websocket from this event handler.
     $Instance.InjectedTargetIds = $script:CodexPlusInjectedTargetIds
     $Instance.KnownWindowHandles = $script:CodexPlusKnownWindowHandles
     $Instance.PrimaryWindowHandles = $script:CodexPlusPrimaryWindowHandles
@@ -457,6 +571,12 @@ try {
                     Stop-CodexDesktopProcesses -Port $instance.Port -LauncherKey $instance.Key -CurrentInstanceOnly -KnownProcessIds $knownProcessIds
                 } catch { }
             }
+            foreach ($workerState in @($instance.InjectionWorkers.Values)) {
+                try { if ($workerState.Worker) { $workerState.Worker.Stop() } } catch { }
+                try { if ($workerState.Worker) { $workerState.Worker.Dispose() } } catch { }
+            }
+            $instance.InjectionWorkers.Clear()
+            $instance.InjectingTargetIds.Clear()
             Stop-RefreshWorker -Instance $instance
             Stop-CdpWorker -Instance $instance
             $instances.Remove($Key)
@@ -668,7 +788,6 @@ try {
                 $delay = [Math]::Max(1, [int][Math]::Min([int]::MaxValue, ($due - [DateTime]::UtcNow).TotalMilliseconds))
                 Set-ManagerTask -Key ("session-alert:$path") -DelayMilliseconds $delay -Kind 'session-alert' -Data $path
             }
-            Set-ManagerTask -Key 'session-scan' -DelayMilliseconds 30000 -Kind 'session-scan' -Data $null
         }
 
         function Publish-PrematureAlert {
@@ -824,6 +943,7 @@ try {
                         ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(30)
                         CdpAttempt = 0
                         CdpConnected = $false
+                        CdpAutoAttach = $true
                         CdpStarting = $false
                         CdpPowerShell = $null
                         CdpCancellation = $null
@@ -833,6 +953,8 @@ try {
                         HasSeenWindow = $false
                         SeenProcessIds = [hashtable]::Synchronized(@{})
                         InjectedTargetIds = [hashtable]::Synchronized(@{})
+                        InjectingTargetIds = [hashtable]::Synchronized(@{})
+                        InjectionWorkers = [hashtable]::Synchronized(@{})
                         KnownWindowHandles = [hashtable]::Synchronized(@{})
                         PrimaryWindowHandles = [hashtable]::Synchronized(@{})
                         WindowProjectNames = [hashtable]::Synchronized(@{})
@@ -952,6 +1074,7 @@ try {
                     $key = [string]$Message.launcher_key
                     if ($instances.ContainsKey($key)) {
                         $instances[$key].CdpConnected = $true
+                        $instances[$key].CdpAutoAttach = $true
                         $instances[$key].CdpStarting = $false
                         $instances[$key].CdpAttempt = 0
                         Set-ManagerTask -Key ("refresh:$key") -DelayMilliseconds 0 -Kind 'refresh' -Data $key
@@ -967,6 +1090,7 @@ try {
                     if ($instances.ContainsKey($key)) {
                         $instance = $instances[$key]
                         $instance.CdpConnected = $false
+                        $instance.CdpAutoAttach = $false
                         $instance.CdpStarting = $false
                         $instance.ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(30)
                         Set-ManagerTask -Key ("cdp-retry:$key") -DelayMilliseconds 100 -Kind 'cdp-retry' -Data $key
@@ -1002,6 +1126,15 @@ try {
                                 child_id=$childId
                                 launcher_key=$instance.Key
                             }
+                            if ($eventType -eq 32770 -or $eventType -eq 32771) {
+                                # A new Codex window can create its content page
+                                # after the avatar target announces itself. A
+                                # show/hide event is the precise trigger for a
+                                # one-shot target reconciliation.
+                                foreach ($delay in @(100,500,1000,2000)) {
+                                    Set-ManagerTask -Key ("target-reconcile:$($instance.Key):$delay") -DelayMilliseconds $delay -Kind 'target-reconcile' -Data $instance.Key
+                                }
+                            }
                             Set-ManagerTask -Key ("close:$($instance.Key)") -DelayMilliseconds 250 -Kind 'close-check' -Data $instance.Key
                         }
                     }
@@ -1023,20 +1156,50 @@ try {
                         if ($targetId) {
                             $instance.KnownTargetUrls.Remove($targetId)
                             $instance.InjectedTargetIds.Remove($targetId)
+                            $instance.InjectingTargetIds.Remove($targetId)
                         }
                         return
                     }
                     $targetInfo = $Message.params.targetInfo
                     if (-not $targetInfo -or [string]$targetInfo.type -ne 'page' -or [string]$targetInfo.url -notlike 'app://*') { return }
+                    $instance.HasSeenTarget = $true
                     $targetId = [string]$targetInfo.targetId
                     $targetUrl = [string]$targetInfo.url
+                    Start-CdpTargetInjection -Instance $instance -TargetId $targetId -TargetUrl $targetUrl
                     if ($method -eq 'Target.targetInfoChanged' -and $targetId -and $instance.KnownTargetUrls.ContainsKey($targetId) -and [string]$instance.KnownTargetUrls[$targetId] -eq $targetUrl) {
                         return
                     }
                     if ($targetId) { $instance.KnownTargetUrls[$targetId] = $targetUrl }
+                    foreach ($delay in @(100,500,1000,2000)) {
+                        Set-ManagerTask -Key ("target-reconcile:${key}:$delay") -DelayMilliseconds $delay -Kind 'target-reconcile' -Data $key
+                    }
                     Set-ManagerTask -Key ("refresh:$key") -DelayMilliseconds 0 -Kind 'refresh' -Data $key
                     foreach ($delay in @(100,250,500,1000)) {
                         Set-ManagerTask -Key ("settle:${key}:$delay") -DelayMilliseconds $delay -Kind 'refresh' -Data $key
+                    }
+                }
+                'cdp-injection-complete' {
+                    $key = [string]$Message.launcher_key
+                    if ($instances.ContainsKey($key) -and $Message.target_id) {
+                        $instance = $instances[$key]
+                        $targetId = [string]$Message.target_id
+                        $workerState = $instance.InjectionWorkers[$targetId]
+                        # The worker publishes completion from its finally
+                        # block. Never synchronously EndInvoke a pipeline that
+                        # has not reported IsCompleted; doing so can freeze
+                        # the coordinator exactly when a new window is ready.
+                        if ($workerState -and $workerState.Async -and $workerState.Async.IsCompleted) {
+                            try { if ($workerState.Worker) { $workerState.Worker.EndInvoke($workerState.Async) | Out-Null } } catch { }
+                            try { if ($workerState.Worker) { $workerState.Worker.Dispose() } } catch { }
+                        }
+                        $instance.InjectionWorkers.Remove($targetId)
+                        $instance.InjectingTargetIds.Remove($targetId)
+                        if ($Message.error) {
+                            Write-ManagerLog -Event 'cdp-injection-error' -Fields @{ launcher_key=$key; target_id=$targetId; error=[string]$Message.error }
+                        } else {
+                            $instance.InjectedTargetIds[$targetId] = $true
+                            Write-ManagerLog -Event 'cdp-injected' -Fields @{ launcher_key=$key; target_id=$targetId }
+                        }
                     }
                 }
                 'refresh-complete' {
@@ -1090,6 +1253,10 @@ try {
                 }
                 'session-alert' { Publish-PrematureAlert -Path ([string]$Task.Data) }
                 'session-scan' { Refresh-PrematureSessionWatchdog }
+                'target-reconcile' {
+                    $key = [string]$Task.Data
+                    if ($instances.ContainsKey($key)) { Reconcile-CdpTargets -Instance $instances[$key] }
+                }
                 'dashboard-start' { Start-ManagerDashboard }
                 'dashboard-check' {
                     if ($dashboard.PowerShell -and -not $dashboard.Async.IsCompleted -and -not (Test-TcpPortAvailable -Port 3000)) {
@@ -1124,7 +1291,6 @@ try {
         # The scan reads recent JSONL history and can be expensive enough to
         # delay the manager pipe, which would prevent renderer registration and
         # Codex Plus injection during launch.
-        Set-ManagerTask -Key 'session-scan' -DelayMilliseconds 30000 -Kind 'session-scan' -Data $null
         Set-ManagerTask -Key 'manager-idle' -DelayMilliseconds 10000 -Kind 'manager-idle' -Data $null
 
         $pipe = New-CodexPlusManagerPipeServer -Identity $identity

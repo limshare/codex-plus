@@ -347,6 +347,7 @@ JSON.stringify((() => {
     return { closed: !expanded, present: true, expanded };
   };
   const rows = Array.from(document.querySelectorAll('[data-codex-plus-sidebar-synthetic-row="threads"]'));
+  let collapse = null;
   for (const row of rows) {
     const threadId = normalize(row.getAttribute('data-codex-plus-thread-id'));
     const projectId = row.getAttribute('data-codex-plus-source-project-id') || '';
@@ -354,6 +355,28 @@ JSON.stringify((() => {
     const projectState = isProjectClosed(projectId);
     const button = row.querySelector('[role="button"]');
     const rect = button?.getBoundingClientRect();
+    if (
+      !collapse
+      && threadId
+      && projectId
+      && sourceText
+      && projectState.present
+      && projectState.expanded
+      && !row.hidden
+      && rect
+      && rect.width > 0
+      && rect.height > 0
+    ) {
+      const projectRow = projectRows.find((candidate) => {
+        const direct = candidate.getAttribute('data-app-action-sidebar-project-id');
+        const nested = candidate.querySelector('[data-app-action-sidebar-project-id]')?.getAttribute('data-app-action-sidebar-project-id');
+        return normalize(direct || nested) === normalize(projectId);
+      });
+      const projectRect = projectRow?.getBoundingClientRect();
+      if (projectRect && projectRect.width > 0 && projectRect.height > 0) {
+        collapse = { x: projectRect.x + projectRect.width / 2, y: projectRect.y + projectRect.height / 2 };
+      }
+    }
     if (
       threadId
       && projectId
@@ -373,7 +396,8 @@ JSON.stringify((() => {
         rowText: row.innerText,
         x: rect.x + rect.width / 2,
         y: rect.y + rect.height / 2,
-        beforeMainText: document.querySelector('main')?.innerText || ''
+         beforeConversationText: document.querySelector('[data-thread-find-target="conversation"]')?.innerText || '',
+         beforeConversationHtmlLength: document.querySelector('[data-thread-find-target="conversation"]')?.innerHTML.length || 0
       };
     }
   }
@@ -383,6 +407,7 @@ JSON.stringify((() => {
   const pagerRect = showMore?.getBoundingClientRect();
   return {
     threadId: '',
+    collapse,
     pager: pagerRect && pagerRect.width > 0 && pagerRect.height > 0
       ? { x: pagerRect.x + pagerRect.width / 2, y: pagerRect.y + pagerRect.height / 2 }
       : null
@@ -393,6 +418,11 @@ JSON.stringify((() => {
     for ($attempt = 0; $attempt -lt 8; $attempt++) {
         $result = (Invoke-CodexLiveExpression -DebugPort $DebugPort -TargetId $TargetId -Expression $expression) | ConvertFrom-Json
         if ($result.threadId) { return $result }
+        if ($result.collapse) {
+            Invoke-CodexLiveMouseClick -DebugPort $DebugPort -TargetId $TargetId -X $result.collapse.x -Y $result.collapse.y
+            Start-Sleep -Milliseconds 300
+            continue
+        }
         if (-not $result.pager) { break }
         Invoke-CodexLiveMouseClick -DebugPort $DebugPort -TargetId $TargetId -X $result.pager.x -Y $result.pager.y
         Start-Sleep -Milliseconds 300
@@ -417,7 +447,9 @@ JSON.stringify((() => {
   const row = Array.from(document.querySelectorAll('[data-codex-plus-sidebar-synthetic-row]'))
     .filter((candidate) => candidate.getAttribute('data-codex-plus-sidebar-synthetic-row') === 'threads')
     .find((candidate) => normalize(candidate.getAttribute('data-codex-plus-thread-id')) === normalize(target.threadId));
-  const mainText = document.querySelector('main')?.innerText || '';
+  const conversation = document.querySelector('[data-thread-find-target="conversation"]');
+  const conversationText = conversation?.innerText || '';
+  const conversationHtmlLength = conversation?.innerHTML.length || 0;
   const projectRows = Array.from(document.querySelectorAll('[data-app-action-sidebar-project-row]'));
   const projectRow = projectRows.find((candidate) => {
     const direct = candidate.getAttribute('data-app-action-sidebar-project-id');
@@ -429,18 +461,29 @@ JSON.stringify((() => {
     || projectRow.getAttribute('data-app-action-sidebar-project-collapsed') === 'false'
   );
   const active = row?.getAttribute('data-app-action-sidebar-thread-active') === 'true';
-  const mainChanged = mainText.trim() && mainText !== target.beforeMainText;
-  const titleVisible = mainText.toLowerCase().includes(String(target.sourceText || '').toLowerCase());
+  const conversationChanged = (
+    conversationText !== target.beforeConversationText
+    || conversationHtmlLength !== Number(target.beforeConversationHtmlLength || 0)
+  );
+  // The conversation viewport is virtualized in current Codex builds, so a
+  // mounted conversation can have useful rendered children while innerText
+  // is empty because its visible rows are outside the viewport.
+  const conversationRendered = Boolean(
+    conversation
+    && conversation.children.length > 0
+    && conversationHtmlLength > 0
+  );
   const projectStayedClosed = target.projectState.present
     ? Boolean(projectRow) && !projectExpanded
     : !projectRow;
   return {
-    ready: Boolean(active && mainChanged && titleVisible && projectStayedClosed),
+    ready: Boolean(active && conversationChanged && conversationRendered && projectStayedClosed),
     active,
-    mainChanged: Boolean(mainChanged),
-    titleVisible,
+    conversationChanged: Boolean(conversationChanged),
+    conversationRendered,
     projectStayedClosed,
-    mainText: mainText.slice(0, 800)
+    conversationText: conversationText.slice(0, 800),
+    conversationHtmlLength
   };
 })())
 "@

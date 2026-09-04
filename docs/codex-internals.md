@@ -184,7 +184,11 @@ The record includes both the installed Codex package version and a fingerprint o
 
 Native thread rows expose their React `statusState` through the live row fibers. A thread that is currently working has `statusState.type === "loading"`; this is independent of whether that thread is the currently selected route. The native row may therefore be working while `isActive` is false.
 
-Synthetic rows still mirror selection with `data-app-action-sidebar-thread-active="true"` and `aria-current="page"`, but `syncSyntheticThreadActiveState()` builds a separate working-thread set from native sidebar rows and their React fibers. It preserves Codex's native `.animate-spin` indicator and adds the Plus fallback spinner when a working native row has no indicator; the same working ID drives the synthetic mirror, so changing the selected synthetic thread does not move the spinner.
+Synthetic rows still mirror selection with `data-app-action-sidebar-thread-active="true"` and `aria-current="page"`, but `syncSyntheticThreadActiveState()` builds a separate working-thread set from native sidebar rows and their React fibers. Native `.animate-spin` indicators remain in their source rows; cloned native status rails are removed from Recents, which then gets at most one Plus-owned fallback spinner. Runtime status records are resolved by source priority so a terminal update can clear an older `loading` record; the same working ID drives the synthetic mirror, so changing the selected synthetic thread does not move the spinner.
+
+Synthetic Recents classify a thread as a project thread only when Codex explicitly places its normalized thread key in a `projectGroups` entry. A matching working directory alone is not ownership: projectless tasks may intentionally run from a project's checkout and must remain under Tasks.
+
+Native project child lists also mirror the rendered visibility of their owning project row. If paging or Codex hydration hides the row (through `hidden`, `aria-hidden`, or CSS on a wrapper), Plus hides the complete child list so a task cannot appear as an orphan directly beneath the Projects heading.
 
 Both indicators are attached to the inner thread button, not the outer drag/list wrapper. The Plus fallback uses the native `52px` right-side indicator geometry and remains visible while the row is hovered. Synthetic labels prefer the matching native row's rendered title by thread ID, with the live Codex conversation title used only as a fallback.
 

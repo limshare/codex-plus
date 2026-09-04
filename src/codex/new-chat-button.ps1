@@ -287,6 +287,11 @@ function Get-CodexNewChatButtonPayload {
     return normalizeText(root?.querySelector('[' + CONVERSATION_ID_ATTR + ']')?.getAttribute(CONVERSATION_ID_ATTR));
   }
 
+  function isBlankComposer() {
+    const root = findComposerRoot();
+    return Boolean(root && !currentComposerConversationId(root));
+  }
+
   function readUtilityBarSnapshots() {
     try {
       const stored = JSON.parse(window.sessionStorage.getItem(UTILITY_BAR_STORAGE_KEY) || '{}');
@@ -621,6 +626,15 @@ function Get-CodexNewChatButtonPayload {
     const directContext = normalizeText(window.__CODEX_PLUS_PROJECT_WINDOW_CONTEXT?.name);
     if (directContext) return directContext;
 
+    // The live composer is authoritative after the user chooses a project.
+    // Synthetic sidebar rows can remain active while a blank/new chat is
+    // being composed, so consulting them first would restore the old project
+    // over the user's current selection.
+    const currentButton = findCurrentProjectButton();
+    const selectedName = readProjectButtonName(currentButton);
+    if (selectedName) return selectedName;
+    if (isBlankComposer() && findProjectChooserButton()) return '';
+
     const activeSyntheticThread = document.querySelector('[data-codex-plus-sidebar-synthetic-row="threads"][data-app-action-sidebar-thread-active="true"]');
     if (activeSyntheticThread) {
       const activeProjectName = normalizeText(activeSyntheticThread.getAttribute('data-codex-plus-thread-project-title'));
@@ -628,9 +642,6 @@ function Get-CodexNewChatButtonPayload {
       if (normalizeText(activeSyntheticThread.getAttribute('data-codex-plus-source-list-label')) === 'Tasks') return '';
     }
 
-    const currentButton = findCurrentProjectButton();
-    const selectedName = readProjectButtonName(currentButton);
-    if (selectedName) return selectedName;
     if (findProjectChooserButton()) return '';
 
     if (selectedThreadProjectKnown && selectedThreadIsTask) return '';
@@ -646,9 +657,10 @@ function Get-CodexNewChatButtonPayload {
     const projectName = normalizeText(currentProjectName());
     const label = projectName || (selectedThreadIsTask ? 'Task' : 'Choose project');
     for (const button of document.querySelectorAll(PROJECT_BUTTON_SELECTOR)) {
+      if (!button.closest('[' + PERSISTENT_UTILITY_BAR_ATTR + ']')) continue;
       const value = button.querySelector('[data-tooltip-overflow-target]') || button.querySelector('._dropdownLabelValueContent_2l838_2');
       if (value) value.textContent = label;
-      else if (button.closest('[' + PERSISTENT_UTILITY_BAR_ATTR + ']')) button.textContent = label;
+      else button.textContent = label;
       button.setAttribute('aria-label', projectName ? 'Change project: ' + projectName : (selectedThreadIsTask ? 'Task' : 'Choose project'));
     }
   }
@@ -671,6 +683,7 @@ function Get-CodexNewChatButtonPayload {
   }
 
   function syncSelectedThreadFromDom() {
+    if (isBlankComposer()) return;
     const row = document.querySelector('[data-codex-plus-sidebar-synthetic-row="threads"][data-app-action-sidebar-thread-active="true"]');
     if (!row) return;
     const projectName = normalizeText(row.getAttribute('data-codex-plus-thread-project-title'));
