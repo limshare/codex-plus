@@ -72,6 +72,9 @@ Assert-True ($managerParseErrors.Count -eq 0) 'Global manager should remain vali
 Assert-True ($activeDashboardStartCommands.Count -eq 0) 'Global manager should not contain an active dashboard server start command.'
 Assert-True ($dashboardSource.Contains('$listener.GetContext()')) 'Dashboard should block on incoming HTTP requests.'
 Assert-True ($launchSource.Contains('$cancellation.CancelAfter([Math]::Max(250, $TimeoutMilliseconds))')) 'One-shot CDP commands should be bounded so one target cannot freeze the global manager.'
+Assert-True ($managerSource.Contains('New-CodexPlusJobObject')) 'Manager should create Job Object for each registered instance.'
+Assert-True ($managerSource.Contains('Stop-CodexPlusJobObject')) 'Manager should terminate Job Object on instance removal.'
+Assert-True ($managerSource.Contains('Stop-CodexAlertProcesses')) 'Manager should clean alert dialog processes.'
 
 $managerProcess = $null
 $contractKey = 'codex-plus-manager-contract-test'

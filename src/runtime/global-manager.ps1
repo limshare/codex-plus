@@ -291,7 +291,6 @@ function Start-CodexPlusGlobalManager {
             param($Instance)
             if (-not $Instance) { return }
             try { if ($Instance.CdpCancellation) { $Instance.CdpCancellation.Cancel() } } catch { }
-            try { if ($Instance.CdpPowerShell) { $Instance.CdpPowerShell.Stop() } } catch { }
             try { if ($Instance.CdpPowerShell) { $Instance.CdpPowerShell.Dispose() } } catch { }
             try { if ($Instance.CdpCancellation) { $Instance.CdpCancellation.Dispose() } } catch { }
             $Instance.CdpPowerShell = $null
@@ -421,7 +420,6 @@ try {
         function Stop-RefreshWorker {
             param($Instance)
             if (-not $Instance) { return }
-            try { if ($Instance.RefreshPowerShell) { $Instance.RefreshPowerShell.Stop() } } catch { }
             try { if ($Instance.RefreshPowerShell) { $Instance.RefreshPowerShell.Dispose() } } catch { }
             $Instance.RefreshPowerShell = $null
             $Instance.RefreshAsync = $null
@@ -520,6 +518,9 @@ try {
     })
     foreach ($process in $matching) {
         $Instance.SeenProcessIds[[string]$process.ProcessId] = $true
+        if ($Instance.JobHandle -and $Instance.JobHandle -ne [IntPtr]::Zero) {
+            try { Add-CodexPlusProcessToJob -JobHandle $Instance.JobHandle -ProcessId ([int]$process.ProcessId) | Out-Null } catch { }
+        }
         if ($Shared.Watcher) {
             try { $Shared.Watcher.AddWatchedProcessId([int]$process.ProcessId) } catch { }
         }
@@ -566,13 +567,21 @@ try {
                 }
             }
             if ($StopProcesses) {
+                if ($instance.JobHandle -and $instance.JobHandle -ne [IntPtr]::Zero) {
+                    try { Stop-CodexPlusJobObject -JobHandle $instance.JobHandle | Out-Null } catch { }
+                    $instance.JobHandle = [IntPtr]::Zero
+                }
                 $knownProcessIds = @($instance.SeenProcessIds.Keys | ForEach-Object { [int]$_ })
                 try {
                     Stop-CodexDesktopProcesses -Port $instance.Port -LauncherKey $instance.Key -CurrentInstanceOnly -KnownProcessIds $knownProcessIds
                 } catch { }
+            } else {
+                if ($instance.JobHandle -and $instance.JobHandle -ne [IntPtr]::Zero) {
+                    try { [CodexPlusJobObject]::CloseHandle($instance.JobHandle) | Out-Null } catch { }
+                    $instance.JobHandle = [IntPtr]::Zero
+                }
             }
             foreach ($workerState in @($instance.InjectionWorkers.Values)) {
-                try { if ($workerState.Worker) { $workerState.Worker.Stop() } } catch { }
                 try { if ($workerState.Worker) { $workerState.Worker.Dispose() } } catch { }
             }
             $instance.InjectionWorkers.Clear()
@@ -583,7 +592,7 @@ try {
             Add-EventCount 'instance_removed'
             Write-ManagerLog -Event 'instance-removed' -Fields @{ launcher_key=$Key; stop_processes=[bool]$StopProcesses }
             if ($instances.Count -eq 0) {
-                Set-ManagerTask -Key 'manager-idle' -DelayMilliseconds 5000 -Kind 'manager-idle' -Data $null
+                Set-ManagerTask -Key 'manager-idle' -DelayMilliseconds 500 -Kind 'manager-idle' -Data $null
             }
         }
 
@@ -593,7 +602,12 @@ try {
             $matching = @(Get-CodexDesktopProcesses | Where-Object {
                 Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Instance.Port -LauncherKey $Instance.Key
             })
-            foreach ($process in $matching) { $Instance.SeenProcessIds[[string]$process.ProcessId] = $true }
+            foreach ($process in $matching) {
+                $Instance.SeenProcessIds[[string]$process.ProcessId] = $true
+                if ($Instance.JobHandle -and $Instance.JobHandle -ne [IntPtr]::Zero) {
+                    try { Add-CodexPlusProcessToJob -JobHandle $Instance.JobHandle -ProcessId ([int]$process.ProcessId) | Out-Null } catch { }
+                }
+            }
             $visible = Get-CodexVisibleProcessCount -Port $Instance.Port -LauncherKey $Instance.Key
             $windowSnapshot = @(
                 foreach ($process in $matching) {
@@ -626,7 +640,7 @@ try {
                 Remove-ManagerInstance -Key $Instance.Key -StopProcesses
                 return
             }
-            if ($visible -gt 0) {
+            if ($visible -gt 0 -or $visibleWindowCount -gt 0) {
                 $Instance.HasSeenWindow = $true
                 Write-ManagerLog -Event 'close-check' -Fields @{
                     launcher_key=$Instance.Key
@@ -956,6 +970,7 @@ try {
                         Key = $key
                         Port = [int]$Request.port
                         UserDataDirectory = [string]$Request.user_data_dir
+                        JobHandle = (New-CodexPlusJobObject)
                         RegisteredAt = [DateTimeOffset]::UtcNow
                         StartupDeadline = [DateTime]::UtcNow.AddSeconds(30)
                         ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(30)
@@ -1088,6 +1103,11 @@ try {
                             $instance.ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(30)
                             if (-not $instance.CdpConnected) { Set-ManagerTask -Key ("cdp-retry:$($instance.Key)") -DelayMilliseconds 100 -Kind 'cdp-retry' -Data $instance.Key }
                             Set-ManagerTask -Key ("refresh:$($instance.Key)") -DelayMilliseconds 100 -Kind 'refresh' -Data $instance.Key
+                        } elseif ($Message.trace_class -eq 'Win32_ProcessStopTrace') {
+                            if ($instance.SeenProcessIds.ContainsKey([string]$Message.process_id)) {
+                                $instance.SeenProcessIds.Remove([string]$Message.process_id)
+                                Set-ManagerTask -Key ("close:$($instance.Key)") -DelayMilliseconds 50 -Kind 'close-check' -Data $instance.Key
+                            }
                         }
                     }
                 }
@@ -1114,8 +1134,14 @@ try {
                         $instance.CdpConnected = $false
                         $instance.CdpAutoAttach = $false
                         $instance.CdpStarting = $false
-                        $instance.ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(30)
-                        Set-ManagerTask -Key ("cdp-retry:$key") -DelayMilliseconds 100 -Kind 'cdp-retry' -Data $key
+                        $visibleCount = Get-CodexVisibleProcessCount -Port $instance.Port -LauncherKey $key
+                        if ($instance.HasSeenWindow -and $visibleCount -eq 0) {
+                            $instance.ReconnectDeadline = [DateTime]::UtcNow
+                            Set-ManagerTask -Key ("close:$key") -DelayMilliseconds 50 -Kind 'close-check' -Data $key
+                        } else {
+                            $instance.ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(5)
+                            Set-ManagerTask -Key ("cdp-retry:$key") -DelayMilliseconds 100 -Kind 'cdp-retry' -Data $key
+                        }
                     }
                 }
                 'cdp-inspector-detached' {
@@ -1300,6 +1326,7 @@ try {
             runtime_version=$runtimeVersion
             runtime_fingerprint=$runtimeFingerprint
         }
+        try { Stop-CodexAlertProcesses } catch { }
         Register-ManagerEvents
         try {
             $nativeWindowWatcher = Start-CodexNativeWindowEventWatcher -Queue $shared.Queue -Signal $shared.Signal
@@ -1434,6 +1461,7 @@ try {
         try { if ($shared -and $shared.Signal) { $shared.Signal.Dispose() } } catch { }
         try { if ($ownsMutex) { $mutex.ReleaseMutex() } } catch { }
         try { $mutex.Dispose() } catch { }
+        try { Stop-CodexAlertProcesses } catch { }
         try { Write-ManagerLog -Event 'manager-stop' } catch { }
     }
 }

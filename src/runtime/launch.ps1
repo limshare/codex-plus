@@ -795,7 +795,13 @@ $form.AcceptButton = $button
 '@
     $popupScript = $popupScript.Replace('__CODEX_MESSAGE__', ($message | ConvertTo-Json -Compress))
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($popupScript))
-    try { Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) | Out-Null } catch { }
+    try {
+        $alertProc = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -PassThru -ErrorAction SilentlyContinue
+        if ($alertProc) {
+            if (-not $script:CodexPlusActiveAlertProcesses) { $script:CodexPlusActiveAlertProcesses = [Collections.ArrayList]::new() }
+            [void]$script:CodexPlusActiveAlertProcesses.Add([int]$alertProc.Id)
+        }
+    } catch { }
     $literal = (@{ name=$Alert.name; session=$Alert.session; turn=$Alert.turn; project=$Alert.project; path=$Alert.path; last_type=$Alert.last_type; age_seconds=$Alert.age_seconds; trigger='A new turn started after monitor startup and remained without task_complete or turn_aborted for at least 120 seconds.' } | ConvertTo-Json -Compress).Replace('\\', '\\\\').Replace('`"', '\\`"')
     $script:CodexPlusPrematureAlertPayload = $literal
     $trigger = if ($Alert.shell_error) { 'The terminal task_complete event contained an error.' } else { 'A new turn started after monitor startup and remained without task_complete or turn_aborted for at least 120 seconds.' }
@@ -850,7 +856,40 @@ $form.AcceptButton = $button
     $popupScript = $popupScript.Replace('__CODEX_BACKGROUND__', $background)
     $popupScript = $popupScript.Replace('__CODEX_MESSAGE__', ($fullMessage | ConvertTo-Json -Compress))
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($popupScript))
-    try { Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) | Out-Null } catch { }
+    try {
+        $alertProc = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -PassThru -ErrorAction SilentlyContinue
+        if ($alertProc) {
+            if (-not $script:CodexPlusActiveAlertProcesses) { $script:CodexPlusActiveAlertProcesses = [Collections.ArrayList]::new() }
+            [void]$script:CodexPlusActiveAlertProcesses.Add([int]$alertProc.Id)
+        }
+    } catch { }
+}
+
+function Stop-CodexAlertProcesses {
+    if ($script:CodexPlusActiveAlertProcesses) {
+        foreach ($pidVal in @($script:CodexPlusActiveAlertProcesses)) {
+            try { Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        $script:CodexPlusActiveAlertProcesses.Clear()
+    }
+    try {
+        $staleAlerts = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.CommandLine -match '-EncodedCommand' -and
+                $_.CommandLine.Length -gt 100
+            })
+        foreach ($p in $staleAlerts) {
+            try {
+                if ($p.CommandLine -match '-EncodedCommand\s+([A-Za-z0-9+/=]+)') {
+                    $bytes = [Convert]::FromBase64String($matches[1])
+                    $decoded = [Text.Encoding]::Unicode.GetString($bytes)
+                    if ($decoded -match "Text\s*=\s*'Codex Plus (session monitor|auto-continue)'") {
+                        Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            } catch { }
+        }
+    } catch { }
 }
 
 function Get-CodexLatestRateLimitSummary {
@@ -1019,6 +1058,145 @@ public static class CodexPlusNativeWindows {
     }
 
     return [CodexPlusNativeWindows]::GetWindowTitle($WindowHandle)
+}
+
+function New-CodexPlusJobObject {
+    if (-not ('CodexPlusJobObject' -as [type])) {
+        Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CodexPlusJobObject {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetInformationJobObject(IntPtr hJob, int JobObjectInfoClass, IntPtr lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+    private const uint PROCESS_SET_QUOTA = 0x0100;
+    private const uint PROCESS_TERMINATE = 0x0001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_COUNTERS {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryLimit;
+        public UIntPtr PeakJobMemoryLimit;
+    }
+
+    public static IntPtr CreateAutoKillJob() {
+        IntPtr hJob = CreateJobObject(IntPtr.Zero, null);
+        if (hJob == IntPtr.Zero) return IntPtr.Zero;
+
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        int length = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        IntPtr pInfo = Marshal.AllocHGlobal(length);
+        try {
+            Marshal.StructureToPtr(info, pInfo, false);
+            if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, pInfo, (uint)length)) {
+                CloseHandle(hJob);
+                return IntPtr.Zero;
+            }
+        } finally {
+            Marshal.FreeHGlobal(pInfo);
+        }
+        return hJob;
+    }
+
+    public static bool AssignProcessById(IntPtr hJob, int processId) {
+        if (hJob == IntPtr.Zero || processId <= 0) return false;
+        IntPtr hProcess = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, processId);
+        if (hProcess == IntPtr.Zero) return false;
+        try {
+            return AssignProcessToJobObject(hJob, hProcess);
+        } finally {
+            CloseHandle(hProcess);
+        }
+    }
+
+    public static bool TerminateJob(IntPtr hJob) {
+        if (hJob == IntPtr.Zero) return false;
+        try {
+            TerminateJobObject(hJob, 0);
+            return true;
+        } finally {
+            CloseHandle(hJob);
+        }
+    }
+}
+'@
+    }
+    try {
+        return [CodexPlusJobObject]::CreateAutoKillJob()
+    } catch {
+        return [IntPtr]::Zero
+    }
+}
+
+function Add-CodexPlusProcessToJob {
+    param(
+        [Parameter(Mandatory)][IntPtr]$JobHandle,
+        [Parameter(Mandatory)][int]$ProcessId
+    )
+
+    if ($JobHandle -eq [IntPtr]::Zero -or $ProcessId -le 0) { return $false }
+    try {
+        return [CodexPlusJobObject]::AssignProcessById($JobHandle, $ProcessId)
+    } catch {
+        return $false
+    }
+}
+
+function Stop-CodexPlusJobObject {
+    param([Parameter(Mandatory)][IntPtr]$JobHandle)
+
+    if ($JobHandle -eq [IntPtr]::Zero) { return $false }
+    try {
+        return [CodexPlusJobObject]::TerminateJob($JobHandle)
+    } catch {
+        return $false
+    }
 }
 
 function Start-CodexNativeWindowEventWatcher {
@@ -1829,6 +2007,32 @@ function Stop-CodexDesktopProcesses {
                 }
             }
         } while ($added)
+
+        # In live environments, also discover any non-Codex descendant processes
+        # (e.g. conhost.exe, node.exe for MCP) whose parent is in $selectedIds.
+        if (-not $script:MockCodexProcesses) {
+            try {
+                $allSystemProcs = @(Get-CimInstance Win32_Process -Filter "Name = 'conhost.exe' OR Name = 'node.exe' OR Name = 'cmd.exe' OR Name = 'git.exe' OR Name = 'powershell.exe'" -ErrorAction SilentlyContinue)
+                if ($allSystemProcs.Count -gt 0) {
+                    do {
+                        $childAdded = $false
+                        foreach ($sysProc in $allSystemProcs) {
+                            $sysPid = [int]$sysProc.ProcessId
+                            $sysPpid = try { [int]$sysProc.ParentProcessId } catch { 0 }
+                            if (-not $selectedIds.ContainsKey([string]$sysPid) -and
+                                $sysPpid -gt 0 -and
+                                $selectedIds.ContainsKey([string]$sysPpid)) {
+                                $selectedIds[[string]$sysPid] = $true
+                                $childAdded = $true
+                                if (-not ($processes | Where-Object { [int]$_.ProcessId -eq $sysPid })) {
+                                    $processes += $sysProc
+                                }
+                            }
+                        }
+                    } while ($childAdded)
+                }
+            } catch { }
+        }
     }
 
     $parentById = @{}
@@ -1857,6 +2061,10 @@ function Stop-CodexDesktopProcesses {
         } catch {
             Write-Warn "Could not stop Codex process $($process.ProcessId): $($_.Exception.Message)"
         }
+    }
+
+    if (-not $script:MockCodexProcesses) {
+        try { Stop-CodexAlertProcesses } catch { }
     }
 }
 
