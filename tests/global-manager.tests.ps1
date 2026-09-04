@@ -53,6 +53,8 @@ Assert-True (-not $managerSource.Contains('PollMilliseconds')) 'Manager should n
 Assert-True ($managerSource.Contains('$script:CodexPlusGlobalUsageAuthority = $true')) 'Only the manager should be authoritative for the shared usage cache.'
 Assert-True ($managerSource.Contains('FileSystemWatcher can report the write before the token_count')) 'Usage refresh should tolerate an early file notification.'
 Assert-True ($managerSource.Contains("Set-ManagerTask -Key 'usage-retry' -DelayMilliseconds 500")) 'Usage refresh should retry after an early file notification.'
+Assert-True ($managerSource.Contains('primary = $candidate.RateLimits.primary')) 'Usage refresh should cache the primary rate-limit window.'
+Assert-True ($managerSource.Contains('secondary = $candidate.RateLimits.secondary')) 'Usage refresh should cache the secondary rate-limit window when present.'
 Assert-True ($managerSource.Contains('$instance.CdpStarting -and $instance.CdpAsync')) 'Manager should not duplicate an in-flight persistent CDP connection.'
 Assert-True ($managerSource.Contains("`$method -eq 'Target.targetInfoChanged'")) 'CDP target-info events should be deduplicated instead of creating a title-refresh feedback loop.'
 Assert-True (-not $managerSource.Contains("Set-ManagerTask -Key 'session-scan' -DelayMilliseconds 30000")) 'Session diagnostics should not run as a blocking manager timer.'

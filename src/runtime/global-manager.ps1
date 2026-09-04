@@ -703,16 +703,16 @@ try {
             ) | Where-Object { $_ } |
                 Sort-Object FullName -Unique | Sort-Object LastWriteTime -Descending
             foreach ($file in $files) {
-                $primary = $null
+                $rateLimits = $null
                 foreach ($line in Get-Content -LiteralPath $file.FullName -Tail 10 -ErrorAction SilentlyContinue) {
                     try { $object = $line | ConvertFrom-Json } catch { continue }
                     $payload = if ($object.payload -is [pscustomobject]) { $object.payload } elseif ($object.event_msg -is [pscustomobject]) { $object.event_msg } else { $null }
                     if ($payload -and $payload.rate_limits -and $payload.rate_limits.primary) {
-                        $primary = $payload.rate_limits.primary
+                        $rateLimits = $payload.rate_limits
                     }
                 }
-                if ($primary -and $null -ne $primary.used_percent -and $null -ne $primary.resets_at) {
-                    return [pscustomobject]@{ Primary = $primary; Path = $file.FullName; LastWriteTime = $file.LastWriteTimeUtc }
+                if ($rateLimits -and $rateLimits.primary -and $null -ne $rateLimits.primary.used_percent -and $null -ne $rateLimits.primary.resets_at) {
+                    return [pscustomobject]@{ RateLimits = $rateLimits; Path = $file.FullName; LastWriteTime = $file.LastWriteTimeUtc }
                 }
             }
             return $null
@@ -721,25 +721,41 @@ try {
         function Schedule-UsageBoundary {
             Remove-ManagerTask -Key 'usage-boundary'
             $cache = $script:CodexPlusRateLimitTitleCache
-            if (-not $cache -or $null -eq $cache.resets_at) { return }
+            if (-not $cache) { return }
             $now = [DateTimeOffset]::UtcNow
-            $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$cache.resets_at)
-            $remaining = $reset - $now
-            if ($remaining.TotalSeconds -le 0) { return }
-            if ($remaining.TotalDays -ge 1) {
-                $units = [Math]::Round($remaining.TotalDays, 0, [MidpointRounding]::AwayFromZero)
-                $next = $reset.AddDays(-($units - 0.5)).AddMilliseconds(50)
-            } elseif ($remaining.TotalHours -ge 1) {
-                $units = [Math]::Ceiling($remaining.TotalHours)
-                $next = $reset.AddHours(-($units - 1)).AddMilliseconds(50)
-            } else {
-                $units = [Math]::Ceiling($remaining.TotalMinutes)
-                $next = $reset.AddMinutes(-($units - 1)).AddMilliseconds(50)
+            $next = $null
+            foreach ($window in @($cache.primary, $cache.secondary)) {
+                if (-not $window -or $null -eq $window.resets_at) { continue }
+                $reset = [DateTimeOffset]::FromUnixTimeSeconds([long]$window.resets_at)
+                $remaining = $reset - $now
+                if ($remaining.TotalSeconds -le 0) { continue }
+                if ($remaining.TotalDays -ge 1) {
+                    $units = [Math]::Round($remaining.TotalDays, 0, [MidpointRounding]::AwayFromZero)
+                    $countdownBoundary = $reset.AddDays(-($units - 0.5)).AddMilliseconds(50)
+                } elseif ($remaining.TotalHours -ge 1) {
+                    $units = [Math]::Ceiling($remaining.TotalHours)
+                    $countdownBoundary = $reset.AddHours(-($units - 1)).AddMilliseconds(50)
+                } else {
+                    $units = [Math]::Ceiling($remaining.TotalMinutes)
+                    $countdownBoundary = $reset.AddMinutes(-($units - 1)).AddMilliseconds(50)
+                }
+                if ($countdownBoundary -gt $now -and ($null -eq $next -or $countdownBoundary -lt $next)) {
+                    $next = $countdownBoundary
+                }
+
+                $windowMinutes = if ($null -ne $window.window_minutes -and [int]$window.window_minutes -gt 0) { [int]$window.window_minutes } else { 10080 }
+                $windowStart = $reset.AddMinutes(-$windowMinutes)
+                $windowSeconds = [double]($windowMinutes * 60)
+                $elapsedSeconds = [Math]::Max(0, [Math]::Min($windowSeconds, ($now - $windowStart).TotalSeconds))
+                $elapsedPercent = [Math]::Floor(($elapsedSeconds / $windowSeconds) * 100)
+                if ($elapsedPercent -lt 100) {
+                    $elapsedBoundary = $windowStart.AddSeconds($windowSeconds * (($elapsedPercent + 1) / 100)).AddMilliseconds(50)
+                    if ($elapsedBoundary -gt $now -and ($null -eq $next -or $elapsedBoundary -lt $next)) {
+                        $next = $elapsedBoundary
+                    }
+                }
             }
-            # Refresh the published title hourly so the elapsed-time percentage
-            # stays current even when the usage data itself has not changed.
-            $hourly = $now.AddHours(1)
-            if ($hourly -lt $next) { $next = $hourly }
+            if ($null -eq $next) { return }
             $delay = [Math]::Max(1, [int][Math]::Min([int]::MaxValue, ($next - $now).TotalMilliseconds))
             Set-ManagerTask -Key 'usage-boundary' -DelayMilliseconds $delay -Kind 'usage-boundary' -Data $null
         }
@@ -750,8 +766,8 @@ try {
             if ($candidate) {
                 $script:CodexPlusRateLimitTitleCache = [pscustomobject]@{
                     fetched_at = [DateTimeOffset]::UtcNow
-                    used_percent = $candidate.Primary.used_percent
-                    resets_at = $candidate.Primary.resets_at
+                    primary = $candidate.RateLimits.primary
+                    secondary = $candidate.RateLimits.secondary
                 }
                 $managerState.UsageRevision += 1
                 $managerState.UsageSource = $candidate.Path

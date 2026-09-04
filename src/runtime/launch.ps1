@@ -377,22 +377,24 @@ function Get-CodexNextWindowTitleOrdinal {
     return [Math]::Max($managedBrowserProcesses.Count, $maxOrdinal) + 1
 }
 
-function Format-CodexUsageWindowTitle {
+function Format-CodexUsageWindowDetail {
     param(
         [Parameter(Mandatory)][double]$UsedPercent,
         [Parameter(Mandatory)][long]$ResetsAt,
+        [int]$WindowMinutes = 10080,
         [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
     )
 
     $resetAt = [DateTimeOffset]::FromUnixTimeSeconds($ResetsAt)
-    $windowStart = $resetAt.AddDays(-7)
+    $effectiveWindowMinutes = if ($WindowMinutes -gt 0) { $WindowMinutes } else { 10080 }
+    $windowStart = $resetAt.AddMinutes(-$effectiveWindowMinutes)
     $windowDuration = ($resetAt - $windowStart).TotalSeconds
     $elapsedSeconds = [Math]::Max(0, [Math]::Min($windowDuration, ($Now - $windowStart).TotalSeconds))
     # Round down so the percentage reaches 100 only once the reset time has arrived.
     $elapsedPercent = [Math]::Floor(($elapsedSeconds / $windowDuration) * 100)
     $remaining = $resetAt - $Now
     if ($remaining.TotalSeconds -le 0) {
-        return ('Plus Codex - {0}% used · resets now, {1}% passed' -f $UsedPercent.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture), $elapsedPercent)
+        return ('{0}% used · resets now, {1}% passed' -f $UsedPercent.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture), $elapsedPercent)
     }
 
     if ($remaining.TotalDays -ge 1) {
@@ -406,11 +408,57 @@ function Format-CodexUsageWindowTitle {
         $unit = if ($value -eq 1) { 'minute' } else { 'minutes' }
     }
 
-    return ('Plus Codex - {0}% used · resets in {1} {2}, {3}% passed' -f
+    return ('{0}% used · resets in {1} {2}, {3}% passed' -f
         $UsedPercent.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture),
         $value,
         $unit,
         $elapsedPercent)
+}
+
+function Format-CodexUsageWindowTitle {
+    param(
+        [Parameter(Mandatory)][double]$UsedPercent,
+        [Parameter(Mandatory)][long]$ResetsAt,
+        [int]$WindowMinutes = 10080,
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
+
+    $detail = Format-CodexUsageWindowDetail -UsedPercent $UsedPercent -ResetsAt $ResetsAt -WindowMinutes $WindowMinutes -Now $Now
+    return "Plus Codex - $detail"
+}
+
+function Format-CodexUsageWindowsTitle {
+    param(
+        $PrimaryWindow,
+        $SecondaryWindow,
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
+
+    $windows = @(@($PrimaryWindow, $SecondaryWindow) | Where-Object {
+        $_ -and $null -ne $_.used_percent -and $null -ne $_.resets_at
+    })
+    if ($windows.Count -eq 0) { return 'Plus Codex' }
+
+    if ($windows.Count -eq 1) {
+        $windowMinutes = if ($null -ne $windows[0].window_minutes) { [int]$windows[0].window_minutes } else { 10080 }
+        return Format-CodexUsageWindowTitle -UsedPercent ([double]$windows[0].used_percent) -ResetsAt ([long]$windows[0].resets_at) -WindowMinutes $windowMinutes -Now $Now
+    }
+
+    $details = @($windows | Sort-Object @{ Expression = {
+        if ($null -ne $_.window_minutes) { [int]$_.window_minutes } else { [int]::MaxValue }
+    } } | ForEach-Object {
+        $windowMinutes = if ($null -ne $_.window_minutes) { [int]$_.window_minutes } else { 10080 }
+        $label = if ($windowMinutes -eq 300) {
+            '5h'
+        } elseif ($windowMinutes -eq 10080) {
+            'Weekly'
+        } else {
+            "${windowMinutes}m"
+        }
+        $detail = Format-CodexUsageWindowDetail -UsedPercent ([double]$_.used_percent) -ResetsAt ([long]$_.resets_at) -WindowMinutes $windowMinutes -Now $Now
+        "${label}: $detail"
+    })
+    return 'Plus Codex - ' + ($details -join ' | ')
 }
 
 $script:CodexPlusRateLimitTitleCache = $null
@@ -817,7 +865,7 @@ function Get-CodexLatestRateLimitSummary {
     }
     if (-not $latest) { return $null }
 
-    $primary = $null
+    $rateLimits = $null
     # Usage refreshes inspect only the newest changed session and its last
     # ten JSONL records. Keep the previous usage cache when no token_count is
     # present in that bounded window.
@@ -825,44 +873,38 @@ function Get-CodexLatestRateLimitSummary {
         try { $obj = $line | ConvertFrom-Json } catch { continue }
         $payload = if ($obj.payload -is [pscustomobject]) { $obj.payload } elseif ($obj.event_msg -is [pscustomobject]) { $obj.event_msg } else { $null }
         if ($payload -and $payload.rate_limits -and $payload.rate_limits.primary) {
-            $primary = $payload.rate_limits.primary
+            $rateLimits = $payload.rate_limits
         }
     }
-    return $primary
+    return $rateLimits
 }
 
 function Get-CodexUsageWindowTitle {
     $now = [DateTimeOffset]::UtcNow
     $cache = $script:CodexPlusRateLimitTitleCache
     if ($script:CodexPlusGlobalUsageAuthority) {
-        if ($cache -and $null -ne $cache.used_percent -and $null -ne $cache.resets_at) {
-            return Format-CodexUsageWindowTitle -UsedPercent ([double]$cache.used_percent) -ResetsAt ([long]$cache.resets_at) -Now $now
-        }
-        return 'Plus Codex'
+        return Format-CodexUsageWindowsTitle -PrimaryWindow $cache.primary -SecondaryWindow $cache.secondary -Now $now
     }
     if ($cache -and ($now - $cache.fetched_at).TotalSeconds -lt 30) {
-        if ($null -ne $cache.used_percent -and $null -ne $cache.resets_at) {
-            return Format-CodexUsageWindowTitle -UsedPercent ([double]$cache.used_percent) -ResetsAt ([long]$cache.resets_at) -Now $now
-        }
-        return 'Plus Codex'
+        return Format-CodexUsageWindowsTitle -PrimaryWindow $cache.primary -SecondaryWindow $cache.secondary -Now $now
     }
 
     try {
         $changedPaths = @($script:CodexPlusUsageChangedPaths)
         $script:CodexPlusUsageChangedPaths = @()
-        $primary = Get-CodexLatestRateLimitSummary -Paths $changedPaths
+        $rateLimits = Get-CodexLatestRateLimitSummary -Paths $changedPaths
         $cache = [pscustomobject]@{
             fetched_at = $now
-            used_percent = if ($primary) { $primary.used_percent } else { $null }
-            resets_at = if ($primary) { $primary.resets_at } else { $null }
+            primary = if ($rateLimits) { $rateLimits.primary } else { $null }
+            secondary = if ($rateLimits) { $rateLimits.secondary } else { $null }
         }
         $script:CodexPlusRateLimitTitleCache = $cache
     } catch {
         if (-not $cache) {
             $script:CodexPlusRateLimitTitleCache = [pscustomobject]@{
                 fetched_at = $now
-                used_percent = $null
-                resets_at = $null
+                primary = $null
+                secondary = $null
             }
             return 'Plus Codex'
         }
@@ -870,10 +912,7 @@ function Get-CodexUsageWindowTitle {
         $script:CodexPlusRateLimitTitleCache = $cache
     }
 
-    if ($null -ne $cache.used_percent -and $null -ne $cache.resets_at) {
-        return Format-CodexUsageWindowTitle -UsedPercent ([double]$cache.used_percent) -ResetsAt ([long]$cache.resets_at) -Now $now
-    }
-    return 'Plus Codex'
+    return Format-CodexUsageWindowsTitle -PrimaryWindow $cache.primary -SecondaryWindow $cache.secondary -Now $now
 }
 
 function Get-CodexDesiredWindowTitle {

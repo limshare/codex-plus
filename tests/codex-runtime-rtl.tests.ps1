@@ -624,6 +624,12 @@ Assert-Equal 'Plus Codex - 67% used · resets in 6 days, 14% passed' (Format-Cod
 Assert-Equal 'Plus Codex - 67% used · resets in 4 hours, 98% passed' (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $hourReset -Now $fixedNow) 'Primary title should show hours when the reset is less than a day away.'
 Assert-Equal 'Plus Codex - 67% used · resets in 13 minutes, 99% passed' (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $minuteReset -Now $fixedNow) 'Primary title should round elapsed time down before the reset boundary.'
 Assert-Equal 'Plus Codex - 67% used · resets now, 100% passed' (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $minuteReset -Now $fixedNow.AddMinutes(13.5)) 'Primary title should clamp elapsed time at the reset boundary.'
+$fiveHourReset = $fixedNow.AddHours(5).ToUnixTimeSeconds()
+Assert-Equal 'Plus Codex - 20% used · resets in 3 hours, 50% passed' (Format-CodexUsageWindowTitle -UsedPercent 20 -ResetsAt $fiveHourReset -WindowMinutes 300 -Now $fixedNow.AddHours(2.5)) 'Five-hour title should calculate elapsed time from its actual window duration.'
+$weeklyWindow = [pscustomobject]@{ used_percent = 32; window_minutes = 10080; resets_at = $sevenDayReset }
+$fiveHourWindow = [pscustomobject]@{ used_percent = 5; window_minutes = 300; resets_at = $fiveHourReset }
+Assert-Equal 'Plus Codex - 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -Now $fixedNow) 'Weekly-only mode should preserve the original single-window title.'
+Assert-Equal 'Plus Codex - 5h: 5% used · resets in 5 hours, 0% passed | Weekly: 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -SecondaryWindow $fiveHourWindow -Now $fixedNow) 'Five-hour mode should show both windows in duration order even when the API order is reversed.'
 
 $script:MockCodexProcesses = @(
     [pscustomobject]@{
@@ -1300,7 +1306,7 @@ Assert-True (-not ($newWindowPayload.Contains('New Plus'))) 'New window payload 
 $launchSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\launch.ps1')
 $managerSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\global-manager.ps1')
 $autoContinuePayload = Get-CodexAutoContinuePayload
-Assert-True ($managerSource.Contains('$hourly = $now.AddHours(1)')) 'Usage title should refresh hourly so elapsed-time percentage stays current.'
+Assert-True ($managerSource.Contains('$elapsedBoundary = $windowStart.AddSeconds')) 'Usage title should refresh at the next elapsed-percentage boundary for each rate-limit window.'
 $dashboardSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\dashboard-server.ps1')
 Assert-True ($launchSource.Contains('Get-Content -LiteralPath $indexPath -Encoding UTF8')) 'Session display names should be read as UTF-8 so Hebrew names remain intact.'
 Assert-True ($launchSource.Contains('name = Get-CodexSessionDisplayName -SessionId $sessionId')) 'Premature-session alerts should resolve the session display name from the session index.'
