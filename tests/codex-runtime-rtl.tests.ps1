@@ -157,6 +157,8 @@ Assert-True (-not $installBody.Contains('Invoke-CodexRtlInjection')) 'Patch flow
 $launchBody = (Get-Command -Name Launch-CodexRtl -CommandType Function).ScriptBlock.ToString()
 Assert-True ($launchBody.Contains('Start-CodexForRtl')) 'Codex launch should delegate to the approved-verb launch helper.'
 Assert-True ($launchBody.Contains('Register-CodexPlusManagerInstance')) 'Codex launch should register with the independent manager before starting the app.'
+Assert-True ($launchBody.Contains('Wait-CodexPlusManagerInstanceTarget')) 'Codex launch should verify that the manager survives until the renderer target appears.'
+Assert-True ($launchBody.Contains('using one-shot launch injection')) 'Codex launch should fall back to one-shot injection when manager readiness is lost.'
 Assert-True ($launchBody.Contains('Invoke-CodexPlusInjection -Port $port -LauncherKey $LauncherKey')) 'Codex launch should fall back to direct Plus injection when manager registration is unavailable.'
 Assert-True (-not [bool](Get-Command -Name Watch-CodexCloseToQuit -CommandType Function -ErrorAction SilentlyContinue)) 'The retired per-window polling watchdog should not be loaded.'
 $devToolsBody = (Get-Command -Name Get-CodexDevToolsTargets -CommandType Function).ScriptBlock.ToString()
@@ -205,6 +207,8 @@ Assert-True ($sidebarPayload.Contains("resolvedTitle || (isUnread ? 'Unread thre
 Assert-True ($sidebarPayload.Contains('projectGroups')) 'Sidebar payload should use live project groups for project ordering.'
 Assert-True ($sidebarPayload.Contains('threadRecencyAtByKey')) 'Sidebar payload should use live thread recency for timestamp fallbacks.'
 Assert-True ($sidebarPayload.Contains('conversation.updatedAt')) 'Sidebar payload should use live conversation update times.'
+Assert-True ($sidebarPayload.Contains('getLiveThreadTimestampMsById')) 'Native task timestamps should resolve the matching live thread record.'
+Assert-True ($sidebarPayload.Contains('const liveTimestamp = getLiveThreadTimestampMsById(catalog, threadId);')) 'Native Tasks should use the same live update time source as synthetic Recents.'
 Assert-True ($sidebarPayload.Contains('NATIVE_TIMESTAMP_ELEMENT_ATTR')) 'Sidebar payload should render timestamps as dedicated row elements.'
 Assert-True ($sidebarPayload.Contains('inline-flex shrink-0 items-center whitespace-nowrap text-xs text-token-text-tertiary')) 'Sidebar payload should match the task timestamp flex styling.'
 Assert-True ($sidebarPayload.Contains("titleHost.classList.toggle('pr-6'")) 'Sidebar payload should keep thread and task timestamps inset from the row edge.'
@@ -632,7 +636,9 @@ Assert-Equal 'Plus Codex - 20% used · resets in 3 hours, 50% passed' (Format-Co
 $weeklyWindow = [pscustomobject]@{ used_percent = 32; window_minutes = 10080; resets_at = $sevenDayReset }
 $fiveHourWindow = [pscustomobject]@{ used_percent = 5; window_minutes = 300; resets_at = $fiveHourReset }
 Assert-Equal 'Plus Codex - 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -Now $fixedNow) 'Weekly-only mode should preserve the original single-window title.'
-Assert-Equal 'Plus Codex - 5h: 5% used · resets in 5 hours, 0% passed | Weekly: 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -SecondaryWindow $fiveHourWindow -Now $fixedNow) 'Five-hour mode should show both windows in duration order even when the API order is reversed.'
+Assert-Equal 'Plus Codex - 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -SecondaryWindow $fiveHourWindow -Now $fixedNow) 'The top bar should hide the five-hour reset when the weekly window is also available.'
+Assert-Equal 'Plus Codex - 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $fiveHourWindow -SecondaryWindow $weeklyWindow -Now $fixedNow) 'The top bar should select the weekly window regardless of API ordering.'
+Assert-Equal 'Plus Codex' (Format-CodexUsageWindowsTitle -PrimaryWindow $fiveHourWindow -Now $fixedNow) 'The top bar should not fall back to showing the hidden five-hour reset.'
 
 $script:MockCodexProcesses = @(
     [pscustomobject]@{
@@ -746,6 +752,11 @@ try {
         [pscustomobject]@{ ok=$true }
     }
 
+    function Wait-CodexPlusManagerInstanceTarget {
+        param([string]$LauncherKey, [int]$Port, [int]$TimeoutMilliseconds = 12000)
+        return $true
+    }
+
     function Read-CodexRtlState {
         [pscustomobject]@{
             Port = 18317
@@ -807,9 +818,24 @@ Assert-True ($payload.Contains('function getMeaningfulText')) 'Payload should st
 Assert-True ($payload.Contains('function applyBlockDirection')) 'Payload should apply block direction through one helper.'
 Assert-True ($payload.Contains('function processInlineTechnicalIslands')) 'Payload should isolate inline technical fragments explicitly.'
 Assert-True ($payload.Contains('REQUEST_CARD_SELECTOR')) 'Payload should target native request cards.'
+Assert-True ($payload.Contains('[data-codex-composer-request-navigation]')) 'Request cards should prefer the stable native navigation marker.'
+Assert-True ($payload.Contains('REQUEST_CARD_FALLBACK_SELECTOR')) 'Request cards should retain a class-based fallback for older Codex versions.'
 Assert-True ($payload.Contains('REQUEST_CARD_QUESTION_SELECTOR')) 'Request cards should expose a dedicated question selector.'
-Assert-True ($payload.Contains('REQUEST_CARD_DESCRIPTION_SELECTOR')) 'Request cards should expose a dedicated option-description selector.'
-Assert-True ($payload.Contains('function processRequestCards')) 'Payload should process request-card text direction separately from card layout.'
+Assert-True ($payload.Contains('''[role="radio"], [role="checkbox"]''')) 'Request cards should support both single-select and multi-select choices.'
+Assert-True ($payload.Contains('data-codex-rtl-request-card')) 'Request cards should mark tool-owned layout direction separately from text direction.'
+Assert-True ($payload.Contains('const requestCardOriginalState = new WeakMap()')) 'Request cards should preserve native direction and inline styles before applying RTL layout.'
+Assert-True ($payload.Contains('function getRequestCards')) 'Request-card discovery should filter broad fallback matches to the outer card.'
+Assert-True ($payload.Contains('candidate.parentElement?.closest(REQUEST_CARD_FALLBACK_SELECTOR)')) 'Request-card fallback discovery should reject nested request-card utility classes.'
+Assert-True ($payload.Contains('function cleanupRequestCardDirection')) 'Request cards should clean only Codex Plus-owned RTL layout state.'
+Assert-True ($payload.Contains('requestCardOriginalState.delete(card)')) 'Request-card cleanup should restore native state and discard the saved snapshot.'
+Assert-True ($payload.Contains('function applyRequestCardDirection')) 'Request cards should apply layout direction from the active question.'
+Assert-True ($payload.Contains('function processRequestCardLeafText')) 'Request cards should isolate leaf text such as English badges, progress, and actions.'
+Assert-True ($payload.Contains('processRequestCardLeafText(option)')) 'Request-card choices should isolate text without changing the option flex direction.'
+Assert-True ($payload.Contains('processRequestCardLeafText(card, REQUEST_CARD_OPTION_SELECTOR)')) 'Request-card controls should be processed without reclassifying option layout wrappers.'
+Assert-True ($payload.Contains('applyBlockDirection(textElement, classifyDirection(textElement), { forceLtr: true })')) 'Request-card leaf text should preserve explicit LTR islands inside RTL layout.'
+Assert-True ($payload.Contains('REQUEST_CARD_ACTION_ICON_SELECTOR')) 'RTL request cards should target the advancing-choice arrow for mirroring.'
+Assert-True ($payload.Contains("'  transform: none !important;'")) 'RTL request cards should point the advancing-choice arrow toward the mirrored action edge.'
+Assert-True ($payload.Contains('function processRequestCards')) 'Payload should process request-card layout and text direction together.'
 Assert-True ($payload.Contains('processRequestCards()')) 'Payload should apply RTL handling to request cards.'
 Assert-True ($payload.Contains('TOOLTIP_SELECTOR')) 'Payload should target visible tooltips.'
 Assert-True ($payload.Contains('function processTooltips')) 'Payload should process tooltip text direction.'
@@ -953,6 +979,10 @@ Assert-True ($sidebarPagingPayload.Contains('getNativePinnedThreadIds')) 'Synthe
 Assert-True ($sidebarPagingPayload.Contains('[data-app-action-sidebar-thread-pinned="true"]')) 'Pinned detection should query Codex''s explicit pinned marker.'
 Assert-True ($sidebarPagingPayload.Contains('const isPinned = nativePinnedThreadIds.has(id);')) 'Synthetic Recents should resolve native pinned state for each thread.'
 Assert-True ($sidebarPagingPayload.Contains('if (isPinned) continue;')) 'Pinned threads should be excluded from synthetic Recents.'
+Assert-True ($sidebarPagingPayload.Contains('getSuppressedArchivedThreadIds')) 'Synthetic Recents should read Codex archive suppression state.'
+Assert-True ($sidebarPagingPayload.Contains('getSuppressedArchivedConversationIds')) 'Archived-thread detection should use Codex''s canonical suppressed conversation list.'
+Assert-True ($sidebarPagingPayload.Contains('if (suppressedArchivedThreadIds.has(id)) continue;')) 'Archived threads should be excluded from synthetic Recents.'
+Assert-True ($sidebarPagingPayload.Contains('if (threadId && suppressedArchivedThreadIds.has(threadId)) row.remove();')) 'The final archived row should be removed even while empty-catalog gap protection is active.'
 Assert-True ($sidebarPagingPayload.Contains('const entriesByThreadId = new Map();')) 'Synthetic Recents should deduplicate catalog records by thread id.'
 Assert-True ($sidebarPagingPayload.Contains("kind === 'project' && existing.kind === 'task'")) 'Project classification should win when one thread is reported as both project and task.'
 Assert-True ($sidebarPagingPayload.Contains('Array.from(entriesByThreadId.values())')) 'Synthetic Recents should render the deduplicated thread entries.'
@@ -1217,8 +1247,12 @@ Assert-True ($newChatPayload.Contains('restorePendingNewChatContext')) 'Composer
 Assert-True ($newChatPayload.Contains('data-codex-plus-persistent-composer-utility-bar')) 'Composer context row should expose a dedicated marker after the native row is removed.'
 Assert-True ($newChatPayload.Contains('data-composer-utility-bar-scroll-area')) 'Composer context persistence should capture the native utility bar before the first message hides it.'
 Assert-True ($newChatPayload.Contains('data-above-composer-conversation-id')) 'Composer context persistence should key captured utility bars to the created conversation.'
-Assert-True ($newChatPayload.Contains('codex-plus-composer-utility-bars-v5')) 'Composer context persistence should use a new storage version after changing snapshot structure.'
+Assert-True ($newChatPayload.Contains('codex-plus-composer-utility-bars-v6')) 'Composer context persistence should use a new storage version after changing snapshot structure.'
 Assert-True ($newChatPayload.Contains('createPersistentUtilityBarSnapshot')) 'Composer context persistence should clone the native row without moving React-owned nodes.'
+Assert-True ($newChatPayload.Contains('stylePersistentUtilityBar')) 'Persistent composer rows should normalize their detached surface styling.'
+Assert-True ($newChatPayload.Contains("bar.style.borderTopLeftRadius = '32px'")) 'Persistent composer rows should match the rounded top of the blank-chat composer.'
+Assert-True ($newChatPayload.Contains('PERSISTENT_UTILITY_BAR_BACKGROUND')) 'Persistent composer rows should use an explicit solid surface background.'
+Assert-True ($newChatPayload.Contains("bar.style.opacity = '1'")) 'Persistent composer rows should remain fully opaque.'
 Assert-True ($newChatPayload.Contains('isComposerUtilityBarReady')) 'Composer context persistence should wait for the native utility row to finish rendering before cloning it.'
 Assert-True ($newChatPayload.Contains('getComposerUtilityBarSignature')) 'Composer context persistence should detect changes while the native utility row is still assembling.'
 Assert-True ($newChatPayload.Contains('persistentSnapshotStableSince')) 'Composer context persistence should wait for the native utility row to remain stable before cloning it.'
@@ -1331,6 +1365,7 @@ Assert-True ($activeDashboardStartCommands.Count -eq 0) 'Global manager should n
 $dashboardSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\dashboard-server.ps1')
 Assert-True ($launchSource.Contains('Get-Content -LiteralPath $indexPath -Encoding UTF8')) 'Session display names should be read as UTF-8 so Hebrew names remain intact.'
 Assert-True ($launchSource.Contains('name = Get-CodexSessionDisplayName -SessionId $sessionId')) 'Premature-session alerts should resolve the session display name from the session index.'
+Assert-True ($launchSource.Contains('function Get-CodexSessionIdFromPath')) 'Session monitoring should distinguish the conversation id from an appended task id in rollout filenames.'
 Assert-True ($launchSource.Contains('function Get-CodexSessionDiagnostic')) 'Premature-session alerts should reconstruct diagnostic context from the full JSONL session.'
 Assert-True ($launchSource.Contains('record_line')) 'Premature-session alerts should include the physical JSONL line number.'
 Assert-True ($launchSource.Contains('record_timestamp')) 'Premature-session alerts should include the last record timestamp.'
@@ -1343,6 +1378,9 @@ Assert-True ($autoContinuePayload.Contains("manager.sendRequest('turn/start'")) 
 Assert-True ($autoContinuePayload.Contains('codex-plus-auto-continue')) 'Automatic continuation should be triggered by a hidden runtime event.'
 Assert-True ($autoContinuePayload.Contains('__CODEX_PLUS_AUTO_CONTINUE_CAN_HANDLE_ERROR')) 'Codex Plus should expose a manager-availability probe for automatic continuation.'
 Assert-True ($autoContinuePayload.Contains('__CODEX_PLUS_AUTO_CONTINUE_PREFERS_ERROR')) 'Codex Plus should prefer the window that already owns the errored thread.'
+Assert-True ($autoContinuePayload.Contains('data-app-action-sidebar-thread-active="true"')) 'Automatic continuation should give highest priority to the window actively showing the errored thread.'
+Assert-True ($autoContinuePayload.Contains('if (activeThreadId === threadId) return 2')) 'Automatic continuation should rank an active matching thread above a merely known conversation.'
+Assert-True ($autoContinuePayload.Contains('detail?.attempt')) 'Scheduled usage-limit retries should use a reset-specific attempt token.'
 Assert-True ($autoContinuePayload.Contains('codex-plus-auto-continue-status')) 'Automatic continuation should publish a separate status event.'
 Assert-True ($autoContinuePayload.Contains('thread-resume-failed')) 'Automatic continuation should report thread-resume failures.'
 Assert-True ($autoContinuePayload.Contains('turn-start-failed')) 'Automatic continuation should report turn-start failures.'
@@ -1357,12 +1395,31 @@ Assert-True ($managerSource.Contains('auto-continue-started')) 'Successful autom
 Assert-True ($managerSource.Contains('auto-continue-failed')) 'Failed automatic continuation should be logged.'
 Assert-True ($managerSource.Contains('Show-CodexAutoContinueAlert')) 'Automatic continuation should show a distinct status alert.'
 Assert-True ($managerSource.Contains('Test-CodexAutomaticContinuationError -Alert $alert')) 'Capacity errors should be handled before any premature-session alert is shown.'
+Assert-True ($managerSource.Contains('Test-CodexUsageLimitError -Alert $alert')) 'Usage-limit errors should bypass the red premature-session error path.'
+Assert-True ($managerSource.Contains("-Kind 'usage-limit-continue'")) 'Usage-limit errors should schedule a one-shot continuation for the reset boundary.'
+Assert-True ($managerSource.Contains('function Find-CodexAutoContinueTarget')) 'Scheduled continuation should resolve one preferred or fallback Codex target at execution time.'
+Assert-True ($managerSource.Contains('session-advanced-before-reset')) 'Scheduled continuation should be skipped if the session advances before the reset.'
 $capacityCodeAlert = [pscustomobject]@{ error_code = 'server_overloaded'; error_message = 'Please try a different model.' }
 $capacityMessageAlert = [pscustomobject]@{ error_code = ''; error_message = 'Selected model is at capacity. Please try a different model.' }
 $otherErrorAlert = [pscustomobject]@{ error_code = 'internal_server_error'; error_message = 'Something went wrong.' }
 Assert-True (Test-CodexAutomaticContinuationError -Alert $capacityCodeAlert) 'server_overloaded should trigger automatic continuation.'
 Assert-True (Test-CodexAutomaticContinuationError -Alert $capacityMessageAlert) 'Capacity error text should trigger automatic continuation.'
 Assert-True (-not (Test-CodexAutomaticContinuationError -Alert $otherErrorAlert)) 'Unrelated shell errors should keep the normal alert path.'
+$usageLimitAlert = [pscustomobject]@{ error_code = 'usage_limit_exceeded'; error_message = 'Try again later.' }
+Assert-True (Test-CodexUsageLimitError -Alert $usageLimitAlert) 'usage_limit_exceeded should use the scheduled continuation path.'
+Assert-True (-not (Test-CodexUsageLimitError -Alert $otherErrorAlert)) 'Other shell errors should not be treated as usage-limit resets.'
+$fiveHourExhausted = [pscustomobject]@{ used_percent = 100; window_minutes = 300; resets_at = $fiveHourReset }
+$weeklyAvailable = [pscustomobject]@{ used_percent = 74; window_minutes = 10080; resets_at = $sevenDayReset }
+$fiveHourPlan = Get-CodexUsageLimitContinuationPlan -RateLimitCache ([pscustomobject]@{ primary=$fiveHourExhausted; secondary=$weeklyAvailable }) -Now $fixedNow
+Assert-Equal $fiveHourReset $fiveHourPlan.reset_at 'A five-hour usage limit should continue at the five-hour reset.'
+Assert-Equal '5-hour' $fiveHourPlan.window_label 'A five-hour usage limit should identify its reset window in the white notice.'
+$weeklyExhausted = [pscustomobject]@{ used_percent = 100; window_minutes = 10080; resets_at = $sevenDayReset }
+$bothExhaustedPlan = Get-CodexUsageLimitContinuationPlan -RateLimitCache ([pscustomobject]@{ primary=$fiveHourExhausted; secondary=$weeklyExhausted }) -Now $fixedNow
+Assert-Equal $sevenDayReset $bothExhaustedPlan.reset_at 'When both limits are exhausted, continuation should wait for the later weekly reset.'
+Assert-Equal 'weekly' $bothExhaustedPlan.window_label 'The later weekly reset should be identified in the notice.'
+$reportedResetPlan = Get-CodexUsageLimitContinuationPlan -RateLimitCache $null -ErrorMessage 'Please try again at 1:33 PM.' -Now ([DateTimeOffset]::Parse('2026-09-05T10:20:49Z'))
+Assert-Equal 'error-message' $reportedResetPlan.source 'The reported retry time should be used when structured rate-limit data is unavailable.'
+Assert-Equal 'Sep 5, 1:33 PM' (Format-CodexUsageLimitResetTime -ResetsAt $reportedResetPlan.reset_at) 'The fallback retry time should preserve the local reset reported by Codex.'
 $tmpSessionIndexRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-session-index-utf8-{0}" -f ([guid]::NewGuid()))
 $oldUserProfileForSessionIndex = $env:USERPROFILE
 try {
@@ -1377,6 +1434,11 @@ try {
         Set-Content -LiteralPath $sessionIndexPathForNameTest -Encoding UTF8
     $env:USERPROFILE = $tmpSessionIndexRoot
     Assert-Equal $sessionNameForEncodingTest (Get-CodexSessionDisplayName -SessionId $sessionIdForNameTest) 'Session display name lookup should preserve Hebrew UTF-8 text.'
+    $taskIdForNameTest = '019fc831-7bc2-75ba-9b18-729b91f81b03'
+    $pairedRolloutPath = Join-Path $tmpSessionIndexRoot "rollout-2026-09-05T12-31-53-${sessionIdForNameTest}_${taskIdForNameTest}.jsonl"
+    Assert-Equal $sessionIdForNameTest (Get-CodexSessionIdFromPath -Path $pairedRolloutPath) 'Rollout filenames with an appended task id should resolve the conversation id used by the session index.'
+    $singleRolloutPath = Join-Path $tmpSessionIndexRoot "rollout-2026-09-05T12-31-53-${sessionIdForNameTest}.jsonl"
+    Assert-Equal $sessionIdForNameTest (Get-CodexSessionIdFromPath -Path $singleRolloutPath) 'Legacy rollout filenames should continue to resolve their single session id.'
 } finally {
     $env:USERPROFILE = $oldUserProfileForSessionIndex
     if (Test-Path -LiteralPath $tmpSessionIndexRoot) { Remove-Item -LiteralPath $tmpSessionIndexRoot -Recurse -Force }
@@ -1472,8 +1534,8 @@ Assert-True ($managerSource.Contains('[Threading.WaitHandle]::WaitAny')) 'The ma
 Assert-True ($managerSource.Contains('-MessageData $shared')) 'File and process event handlers should receive the shared synchronized state explicitly.'
 Assert-True ($managerSource.Contains('[Collections.Concurrent.ConcurrentQueue[object]]')) 'Event callbacks should publish into one thread-safe queue.'
 Assert-True ($managerSource.Contains('Target.setDiscoverTargets')) 'Each managed instance should maintain browser-level CDP target discovery.'
-Assert-True ($managerSource.Contains('Target.setAutoAttach')) 'Manager should attach to newly created page targets without polling.'
-Assert-True ($managerSource.Contains('waitForDebuggerOnStart')) 'New page targets should be attached before they need a delayed runtime refresh.'
+Assert-True (-not $managerSource.Contains('Target.setAutoAttach')) 'Target discovery must not occupy the debugger session used by Codex browser annotations.'
+Assert-True ($managerSource.Contains("[string]`$message.method -like 'Target.*'")) 'New page target discovery should still trigger event-driven runtime injection.'
 Assert-True ($managerSource.Contains("DelayMilliseconds 250 -Kind 'close-check'")) 'Native window destruction should use one event-triggered grace check.'
 Assert-True ($managerSource.Contains("'native-window-event'")) 'Native window events should drive close handling.'
 Assert-True (-not $managerSource.Contains('PollMilliseconds')) 'The global manager should not expose a recurring polling interval.'
@@ -1481,6 +1543,9 @@ Assert-True ($dashboardSource.Contains('$listener.GetContext()')) 'The dashboard
 Assert-True (-not $dashboardSource.Contains('.Wait($PollMilliseconds)')) 'The dashboard should not wake on a polling timer.'
 Assert-True ($launchSource.Contains('ShowWindow(IntPtr hWnd, int command)')) 'Native window handling should expose the Windows maximize operation.'
 Assert-True ($launchSource.Contains('MaximizeWindow(IntPtr hWnd)')) 'Native window handling should maximize only the managed window handle.'
+Assert-True ($launchSource.Contains('GetWindow(IntPtr hWnd, uint command)')) 'Native window discovery should inspect the owner of each top-level handle.'
+Assert-True ($launchSource.Contains('const uint GW_OWNER = 4')) 'Native window discovery should use the Win32 owner relationship to distinguish app windows from popups.'
+Assert-True ($launchSource.Contains('GetWindow(hWnd, GW_OWNER) == IntPtr.Zero')) 'Native window discovery should exclude owned select and menu popup windows.'
 Assert-True ($launchSource.Contains('function Maximize-CodexPlusWindows')) 'The Plus runtime should have a managed-window maximize helper.'
 Assert-True ($managerSource.Contains('Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key')) 'The global manager should maximize newly event-discovered Plus windows.'
 Assert-True ($launchSource.Contains('$script:CodexPlusKnownWindowHandles')) 'Window maximization should retain per-handle state.'
@@ -1515,6 +1580,10 @@ Assert-True ($launchSource.Contains('ShowDialog')) 'Windows session alert should
 $contextBadgePayload = Get-CodexContextBadgePayload
 Assert-True ($contextBadgePayload.Contains('data-codex-plus-auto-continue-alert')) 'Automatic continuation should render a distinct alert.'
 Assert-True ($contextBadgePayload.Contains('#166534')) 'Successful automatic continuation should use a green alert.'
+Assert-True ($contextBadgePayload.Contains('codex-plus-usage-limit-scheduled')) 'Usage-limit scheduling should render a dedicated informational notice.'
+Assert-True ($contextBadgePayload.Contains('data-codex-plus-usage-limit-alert')) 'The usage-limit notice should be independently dismissible.'
+Assert-True ($contextBadgePayload.Contains("background:'#fff', color:'#111827'")) 'The usage-limit notice should use a white informational style instead of the red error style.'
+Assert-True ($launchSource.Contains('$form.BackColor = [Drawing.Color]::White')) 'The native fallback usage-limit notice should also use a white background.'
 Assert-True ($contextBadgePayload.Contains('readWindowTitle')) 'Context badge should read the current window title context.'
 Assert-True ($contextBadgePayload.Contains('__CODEX_PLUS_NATIVE_WINDOW_TITLE')) 'Context badge should display the synchronized native window title.'
 Assert-True ($contextBadgePayload.Contains('__CODEX_PLUS_PROJECT_WINDOW_CONTEXT')) 'Context badge should include the project title in project windows.'

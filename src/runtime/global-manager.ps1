@@ -15,7 +15,7 @@ function Get-CodexPlusManagerLogPath {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.08.03.3'
+    '2026.09.05.3'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -87,6 +87,60 @@ function Send-CodexPlusManagerCommand {
     }
 }
 
+function Wait-CodexPlusManagerStatus {
+    param(
+        [int]$TimeoutMilliseconds = 1000,
+        [int]$ConnectTimeoutMilliseconds = 200
+    )
+
+    $identity = Get-CodexPlusManagerIdentity
+    $runtimeVersion = Get-CodexPlusRuntimeVersion
+    $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $TimeoutMilliseconds))
+    do {
+        try {
+            $status = Send-CodexPlusManagerCommand `
+                -Command @{ action = 'status' } `
+                -ConnectTimeoutMilliseconds $ConnectTimeoutMilliseconds
+            if ($status.ok -and
+                [int]$status.protocol_version -eq $identity.ProtocolVersion -and
+                [string]$status.runtime_version -eq $runtimeVersion) {
+                return $status
+            }
+        } catch {
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds 75
+    } while ($true)
+
+    return $null
+}
+
+function Wait-CodexPlusManagerInstanceTarget {
+    param(
+        [AllowEmptyString()][string]$LauncherKey,
+        [Parameter(Mandatory)][int]$Port,
+        [int]$TimeoutMilliseconds = 12000
+    )
+
+    $resolvedKey = if ([string]::IsNullOrWhiteSpace($LauncherKey)) { 'default' } else { $LauncherKey }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $TimeoutMilliseconds))
+    do {
+        $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 500 -ConnectTimeoutMilliseconds 200
+        if ($status) {
+            $instance = @($status.instances | Where-Object {
+                [string]$_.launcher_key -eq $resolvedKey -and [int]$_.port -eq $Port
+            } | Select-Object -First 1)
+            if ($instance.Count -gt 0 -and [bool]$instance[0].targets_seen) {
+                return $true
+            }
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds 150
+    } while ($true)
+
+    return $false
+}
+
 function Get-CodexPlusGlobalManagerProcesses {
     $scriptPath = Get-CodexRtlPatchScriptPath
     $normalizedScriptPath = ([string]$scriptPath).Replace('/', '\')
@@ -118,13 +172,12 @@ function Ensure-CodexPlusGlobalManager {
     param([int]$StartupTimeoutMilliseconds = 7000)
 
     $identity = Get-CodexPlusManagerIdentity
-    try {
-        $status = Send-CodexPlusManagerCommand -Command @{ action = 'status' } -ConnectTimeoutMilliseconds 150
-        if ($status.ok -and [int]$status.protocol_version -eq $identity.ProtocolVersion) {
-            return $status
-        }
-    } catch {
-    }
+    # A healthy single-pipe manager can be briefly busy replying to another
+    # launcher. Retry the handshake before treating its process as stale; a
+    # second near-simultaneous launch must not kill the manager that owns the
+    # first window's renderer injection.
+    $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 1000 -ConnectTimeoutMilliseconds 200
+    if ($status) { return $status }
 
     # A manager can remain alive after its named pipe has stopped accepting
     # connections. Its mutex then prevents the replacement manager from
@@ -149,17 +202,10 @@ function Ensure-CodexPlusGlobalManager {
     Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList $arguments | Out-Null
 
     # This is a bounded startup handshake, not a recurring runtime poll.
-    $deadline = [DateTime]::UtcNow.AddMilliseconds($StartupTimeoutMilliseconds)
-    do {
-        try {
-            $status = Send-CodexPlusManagerCommand -Command @{ action = 'status' } -ConnectTimeoutMilliseconds 150
-            if ($status.ok -and [int]$status.protocol_version -eq $identity.ProtocolVersion) {
-                return $status
-            }
-        } catch {
-        }
-        Start-Sleep -Milliseconds 75
-    } while ([DateTime]::UtcNow -lt $deadline)
+    $status = Wait-CodexPlusManagerStatus `
+        -TimeoutMilliseconds $StartupTimeoutMilliseconds `
+        -ConnectTimeoutMilliseconds 200
+    if ($status) { return $status }
 
     throw 'The independent Codex Plus manager did not become ready.'
 }
@@ -325,8 +371,11 @@ try {
     if (-not $version.webSocketDebuggerUrl) { throw 'Browser WebSocket URL was not published.' }
     $client = [Net.WebSockets.ClientWebSocket]::new()
     $client.ConnectAsync([Uri]$version.webSocketDebuggerUrl, $Cancellation.Token).GetAwaiter().GetResult()
+    # Target discovery reports page creation without attaching a debugger to
+    # every renderer. Keep the browser session observational: Codex's browser
+    # annotation flow owns the debugger for the selected page, and a competing
+    # automatic target attachment can leave that page paused after selection.
     Send-CdpJson ([ordered]@{ id = 1; method = 'Target.setDiscoverTargets'; params = [ordered]@{ discover = $true } })
-    Send-CdpJson ([ordered]@{ id = 2; method = 'Target.setAutoAttach'; params = [ordered]@{ autoAttach = $true; waitForDebuggerOnStart = $false; flatten = $true } })
     Publish ([pscustomobject]@{ kind='cdp-connected'; launcher_key=$LauncherKey; port=$Port })
     $buffer = New-Object byte[] 65536
     while (-not $Cancellation.IsCancellationRequested -and $client.State -eq [Net.WebSockets.WebSocketState]::Open) {
@@ -492,16 +541,19 @@ try {
         }
 
         function Refresh-ManagerInstance {
-            param($Instance)
+            param($Instance, [switch]$PublishUsage)
             if (-not $Instance) { return }
             if ($Instance.RefreshRunning -and $Instance.RefreshAsync -and -not $Instance.RefreshAsync.IsCompleted) {
+                if ($PublishUsage) { $Instance.UsagePublishPending = $true }
                 $Instance.RefreshPending = $true
                 return
             }
             Stop-RefreshWorker -Instance $Instance
+            $publishUsageNow = [bool]$PublishUsage -or [bool]$Instance.UsagePublishPending
+            $Instance.UsagePublishPending = $false
             $worker = [PowerShell]::Create()
             $workerScript = @'
-param($Shared, $Instance, $UsageCache, [string]$PatchScript)
+param($Shared, $Instance, $UsageCache, [string]$PatchScript, [bool]$PublishUsage)
 $errorMessage = $null
 try {
     . $PatchScript -SkipMain
@@ -530,11 +582,16 @@ try {
         $Instance.HasSeenWindow = $true
     }
 
-    # Page injection is owned by the persistent CDP worker. Refreshes only
-    # reconcile native process/window state and never scan or open page sockets.
+    # Page injection is owned by the persistent CDP worker. Ordinary refreshes
+    # only reconcile native process/window state. A usage refresh also publishes
+    # the new cached title to every live Codex page so the header is not stale.
     Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key | Out-Null
-    # Auto-attached targets are owned by the persistent browser CDP session;
-    # do not enumerate or open a second websocket from this event handler.
+    if ($PublishUsage) {
+        Update-CodexWindowTitles -Port $Instance.Port -LauncherKey $Instance.Key | Out-Null
+    }
+    # Discovered target injection remains owned by the persistent browser CDP
+    # session. It opens a bounded page socket only for the injection itself; the
+    # usage-only call above performs one additional bounded Runtime.evaluate.
     $Instance.InjectedTargetIds = $script:CodexPlusInjectedTargetIds
     $Instance.KnownWindowHandles = $script:CodexPlusKnownWindowHandles
     $Instance.PrimaryWindowHandles = $script:CodexPlusPrimaryWindowHandles
@@ -549,7 +606,7 @@ try {
 }
 '@
             $patchScript = Join-Path $runtimeRoot 'patch.ps1'
-            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument($Instance).AddArgument($script:CodexPlusRateLimitTitleCache).AddArgument($patchScript)
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument($Instance).AddArgument($script:CodexPlusRateLimitTitleCache).AddArgument($patchScript).AddArgument($publishUsageNow)
             $Instance.RefreshPowerShell = $worker
             $Instance.RefreshRunning = $true
             $Instance.RefreshPending = $false
@@ -716,20 +773,50 @@ try {
                 @($recentFiles)
             ) | Where-Object { $_ } |
                 Sort-Object FullName -Unique | Sort-Object LastWriteTime -Descending
+            $bestCandidate = $null
             foreach ($file in $files) {
                 $rateLimits = $null
-                foreach ($line in Get-Content -LiteralPath $file.FullName -Tail 10 -ErrorAction SilentlyContinue) {
+                $rateLimitTimestamp = $null
+                $tailLines = if ($file.Length -gt 65536) {
+                    Get-CodexFastTailLines -Path $file.FullName -MaxLines 10
+                } else {
+                    Get-Content -LiteralPath $file.FullName -Tail 10 -ErrorAction SilentlyContinue
+                }
+                foreach ($line in $tailLines) {
                     try { $object = $line | ConvertFrom-Json } catch { continue }
                     $payload = if ($object.payload -is [pscustomobject]) { $object.payload } elseif ($object.event_msg -is [pscustomobject]) { $object.event_msg } else { $null }
                     if ($payload -and $payload.rate_limits -and $payload.rate_limits.primary) {
-                        $rateLimits = $payload.rate_limits
+                        $recordTimestamp = [DateTimeOffset]$file.LastWriteTimeUtc
+                        if ($object.timestamp) {
+                            try {
+                                $recordTimestamp = [DateTimeOffset]::Parse(
+                                    [string]$object.timestamp,
+                                    [Globalization.CultureInfo]::InvariantCulture,
+                                    [Globalization.DateTimeStyles]::AssumeUniversal
+                                )
+                            } catch { }
+                        }
+                        if ($null -eq $rateLimitTimestamp -or $recordTimestamp -ge $rateLimitTimestamp) {
+                            $rateLimits = $payload.rate_limits
+                            $rateLimitTimestamp = $recordTimestamp
+                        }
                     }
                 }
                 if ($rateLimits -and $rateLimits.primary -and $null -ne $rateLimits.primary.used_percent -and $null -ne $rateLimits.primary.resets_at) {
-                    return [pscustomobject]@{ RateLimits = $rateLimits; Path = $file.FullName; LastWriteTime = $file.LastWriteTimeUtc }
+                    $candidate = [pscustomobject]@{
+                        RateLimits = $rateLimits
+                        Path = $file.FullName
+                        LastWriteTime = $file.LastWriteTimeUtc
+                        RecordTimestamp = $rateLimitTimestamp
+                    }
+                    if (-not $bestCandidate -or
+                        $candidate.RecordTimestamp -gt $bestCandidate.RecordTimestamp -or
+                        ($candidate.RecordTimestamp -eq $bestCandidate.RecordTimestamp -and $candidate.LastWriteTime -gt $bestCandidate.LastWriteTime)) {
+                        $bestCandidate = $candidate
+                    }
                 }
             }
-            return $null
+            return $bestCandidate
         }
 
         function Schedule-UsageBoundary {
@@ -786,7 +873,7 @@ try {
                 $managerState.UsageRevision += 1
                 $managerState.UsageSource = $candidate.Path
                 Add-EventCount 'usage_revision'
-                foreach ($instance in @($instances.Values)) { Refresh-ManagerInstance -Instance $instance }
+                foreach ($instance in @($instances.Values)) { Refresh-ManagerInstance -Instance $instance -PublishUsage }
                 Schedule-UsageBoundary
             } elseif (@($Paths).Count -gt 0) {
                 # The write notification may have preceded the flush. Retry
@@ -820,74 +907,161 @@ try {
             }
         }
 
+        function Find-CodexAutoContinueTarget {
+            param([Parameter(Mandatory)][string]$Session)
+            $detail = (@{ session = $Session } | ConvertTo-Json -Compress)
+            $probe = New-CodexCdpCommand -Id 91 -Method 'Runtime.evaluate' -Params @{
+                expression = "JSON.stringify((()=>{const detail=$detail;return {can:Boolean(window.__CODEX_PLUS_AUTO_CONTINUE_CAN_HANDLE_ERROR?.(detail)),preference:Number(window.__CODEX_PLUS_AUTO_CONTINUE_PREFERS_ERROR?.(detail)||0)}})())"
+                returnByValue = $true
+            }
+            $fallbackTarget = $null
+            $bestTarget = $null
+            $bestPreference = -1
+            foreach ($instance in @($instances.Values)) {
+                foreach ($target in @(Get-CodexDevToolsTargets -Port $instance.Port | Where-Object { Test-CodexDevToolsTarget -Target $_ })) {
+                    try {
+                        $probeResponse = Invoke-CodexCdpCommand -WebSocketDebuggerUrl $target.webSocketDebuggerUrl -Command $probe
+                        $probePayload = $probeResponse | ConvertFrom-Json
+                        $probeResult = $probePayload.result.result.value | ConvertFrom-Json
+                        if (-not [bool]$probeResult.can) { continue }
+                        if (-not $fallbackTarget) { $fallbackTarget = $target }
+                        $preference = [int]$probeResult.preference
+                        if ($preference -gt $bestPreference) {
+                            $bestPreference = $preference
+                            $bestTarget = $target
+                        }
+                    } catch { }
+                }
+            }
+            if ($bestTarget -and $bestPreference -gt 0) { return $bestTarget }
+            return $fallbackTarget
+        }
+
+        function Publish-CodexUsageLimitNotice {
+            param(
+                [Parameter(Mandatory)]$Alert,
+                [Parameter(Mandatory)][string]$Message
+            )
+            $notice = @{
+                session = [string]$Alert.session
+                name = [string]$Alert.name
+                project = [string]$Alert.project
+                message = $Message
+            }
+            $noticeJson = $notice | ConvertTo-Json -Compress
+            $target = Find-CodexAutoContinueTarget -Session ([string]$Alert.session)
+            if ($target) {
+                $command = New-CodexCdpCommand -Id 93 -Method 'Runtime.evaluate' -Params @{
+                    expression = "window.dispatchEvent(new CustomEvent('codex-plus-usage-limit-scheduled',{detail:$noticeJson}));"
+                }
+                try {
+                    Invoke-CodexCdpCommand -WebSocketDebuggerUrl $target.webSocketDebuggerUrl -Command $command | Out-Null
+                    return
+                } catch { }
+            }
+            Show-CodexUsageLimitScheduledAlert -Alert $Alert -Message $Message
+        }
+
+        function Invoke-CodexAutoContinuation {
+            param(
+                [Parameter(Mandatory)]$Alert,
+                [Parameter(Mandatory)][string]$AttemptKey,
+                [ValidateSet('model-capacity','usage-limit')][string]$Trigger = 'model-capacity'
+            )
+            if ($script:CodexPlusAutoContinuationAttempted.ContainsKey($AttemptKey)) { return }
+            $script:CodexPlusAutoContinuationAttempted[$AttemptKey] = $true
+            $detail = (@{ session = [string]$Alert.session; attempt = $AttemptKey } | ConvertTo-Json -Compress)
+            $selectedTarget = Find-CodexAutoContinueTarget -Session ([string]$Alert.session)
+            $continuationStatus = 'failed'
+            $continuationReason = 'no-live-codex-page'
+            $continuationMessage = 'Auto-continue could not start because no live Codex page was available.'
+            if ($selectedTarget) {
+                $command = New-CodexCdpCommand -Id 92 -Method 'Runtime.evaluate' -Params @{
+                    expression = "(async()=>{const detail=$detail;window.dispatchEvent(new CustomEvent('codex-plus-auto-continue',{detail}));const result=await window.__CODEX_PLUS_AUTO_CONTINUE_LAST_PROMISE;return JSON.stringify(result||{ok:false,reason:'handler-did-not-report'});})()"
+                    awaitPromise = $true
+                    returnByValue = $true
+                }
+                try {
+                    $response = Invoke-CodexCdpCommand -WebSocketDebuggerUrl $selectedTarget.webSocketDebuggerUrl -Command $command
+                    $value = $response.result.result.value
+                    $result = if ($value -is [string]) { $value | ConvertFrom-Json } else { $value }
+                    if ([bool]$result.ok) {
+                        $continuationStatus = 'started'
+                        $continuationReason = 'started'
+                        $continuationMessage = if ($Trigger -eq 'usage-limit') {
+                            'Auto-continue started a new turn after the usage-limit reset.'
+                        } else {
+                            'Auto-continue started a new turn after the model-capacity error.'
+                        }
+                    } elseif ($result.reason) {
+                        $continuationReason = [string]$result.reason
+                        $continuationMessage = if ($result.error) { "Auto-continue failed: $($result.error)" } elseif ($result.message) { [string]$result.message } else { "Auto-continue failed: $continuationReason." }
+                    }
+                } catch {
+                    $continuationReason = 'cdp-dispatch-failed'
+                    $continuationMessage = "Auto-continue could not reach the Codex page: $($_.Exception.Message)"
+                }
+            }
+            Write-ManagerLog -Event (if ($continuationStatus -eq 'started') { 'auto-continue-started' } else { 'auto-continue-failed' }) -Fields @{
+                session=[string]$Alert.session
+                trigger=$Trigger
+                reason=$continuationReason
+                target_id=if ($selectedTarget) { [string]$selectedTarget.id } else { '' }
+            }
+            Show-CodexAutoContinueAlert -Status $continuationStatus -Message $continuationMessage -Session ([string]$Alert.session)
+        }
+
+        function Schedule-CodexUsageLimitContinuation {
+            param([Parameter(Mandatory)]$Alert)
+            $plan = Get-CodexUsageLimitContinuationPlan -RateLimitCache $script:CodexPlusRateLimitTitleCache -ErrorMessage ([string]$Alert.error_message)
+            if (-not $plan) {
+                $message = 'Auto-continue could not be scheduled because the reset time was unavailable.'
+                Publish-CodexUsageLimitNotice -Alert $Alert -Message $message
+                Write-ManagerLog -Event 'usage-limit-schedule-failed' -Fields @{ session=[string]$Alert.session; reason='reset-time-unavailable' }
+                return
+            }
+            $resetText = Format-CodexUsageLimitResetTime -ResetsAt ([long]$plan.reset_at)
+            $message = "Auto-continue is scheduled for $resetText ($($plan.window_label) reset)."
+            $due = [DateTimeOffset]::FromUnixTimeSeconds([long]$plan.reset_at).UtcDateTime.AddSeconds(1)
+            $delay = [Math]::Max(1, [int][Math]::Min([int]::MaxValue, ($due - [DateTime]::UtcNow).TotalMilliseconds))
+            $taskKey = "usage-limit-continue:$([string]$Alert.session)"
+            Set-ManagerTask -Key $taskKey -DelayMilliseconds $delay -Kind 'usage-limit-continue' -Data ([pscustomobject]@{ alert=$Alert; plan=$plan })
+            Publish-CodexUsageLimitNotice -Alert $Alert -Message $message
+            Write-ManagerLog -Event 'usage-limit-scheduled' -Fields @{
+                session=[string]$Alert.session
+                reset_at=[long]$plan.reset_at
+                window_label=[string]$plan.window_label
+                source=[string]$plan.source
+            }
+        }
+
+        function Invoke-CodexUsageLimitContinuation {
+            param([Parameter(Mandatory)]$Data)
+            $alert = $Data.alert
+            $plan = $Data.plan
+            $diagnostic = Get-CodexSessionDiagnostic -Path ([string]$alert.path)
+            if (-not $diagnostic -or -not (Test-CodexUsageLimitError -Alert $diagnostic)) {
+                Write-ManagerLog -Event 'usage-limit-continuation-skipped' -Fields @{ session=[string]$alert.session; reason='session-advanced-before-reset' }
+                return
+            }
+            $attemptKey = "usage-limit:$([string]$alert.session):$([long]$plan.reset_at)"
+            Invoke-CodexAutoContinuation -Alert $alert -AttemptKey $attemptKey -Trigger 'usage-limit'
+        }
+
         function Publish-PrematureAlert {
             param([string]$Path)
             Update-CodexPrematureSessionState -Paths @($Path)
             foreach ($alert in @(Get-CodexPrematureSessionAlerts)) {
+                if (Test-CodexUsageLimitError -Alert $alert) {
+                    Schedule-CodexUsageLimitContinuation -Alert $alert
+                    $script:CodexPlusPrematurePending.Remove($Path)
+                    continue
+                }
                 if (Test-CodexAutomaticContinuationError -Alert $alert) {
-                    # The manager is process-global for all Plus windows. Key by
-                    # thread, rather than by target/window or retry record, so a
-                    # failed continuation cannot recursively create another one.
-                    $attemptKey = [string]$alert.session
-                    if (-not $script:CodexPlusAutoContinuationAttempted.ContainsKey($attemptKey)) {
-                        $script:CodexPlusAutoContinuationAttempted[$attemptKey] = $true
-                        $detail = (@{ session = [string]$alert.session } | ConvertTo-Json -Compress)
-                        $probe = New-CodexCdpCommand -Id 91 -Method 'Runtime.evaluate' -Params @{
-                            expression = "JSON.stringify((()=>{const detail=$detail;return {can:Boolean(window.__CODEX_PLUS_AUTO_CONTINUE_CAN_HANDLE_ERROR?.(detail)),preferred:Boolean(window.__CODEX_PLUS_AUTO_CONTINUE_PREFERS_ERROR?.(detail))}})())"
-                            returnByValue = $true
-                        }
-                        $fallbackTarget = $null
-                        $preferredTarget = $null
-                        foreach ($instance in @($instances.Values)) {
-                            if ($preferredTarget) { break }
-                            foreach ($target in @(Get-CodexDevToolsTargets -Port $instance.Port | Where-Object { Test-CodexDevToolsTarget -Target $_ })) {
-                                try {
-                                    $probeResponse = Invoke-CodexCdpCommand -WebSocketDebuggerUrl $target.webSocketDebuggerUrl -Command $probe
-                                    $probePayload = $probeResponse | ConvertFrom-Json
-                                    $probeResult = $probePayload.result.result.value | ConvertFrom-Json
-                                    if (-not [bool]$probeResult.can) { continue }
-                                    if (-not $fallbackTarget) { $fallbackTarget = $target }
-                                    if ([bool]$probeResult.preferred) {
-                                        $preferredTarget = $target
-                                        break
-                                    }
-                                } catch { }
-                            }
-                        }
-                        $selectedTarget = if ($preferredTarget) { $preferredTarget } else { $fallbackTarget }
-                        $continuationStatus = 'failed'
-                        $continuationReason = 'no-live-codex-page'
-                        $continuationMessage = 'Auto-continue could not start because no live Codex page was available.'
-                        if ($selectedTarget) {
-                            $command = New-CodexCdpCommand -Id 92 -Method 'Runtime.evaluate' -Params @{
-                                expression = "(async()=>{const detail=$detail;window.dispatchEvent(new CustomEvent('codex-plus-auto-continue',{detail}));const result=await window.__CODEX_PLUS_AUTO_CONTINUE_LAST_PROMISE;return JSON.stringify(result||{ok:false,reason:'handler-did-not-report'});})()"
-                                awaitPromise = $true
-                                returnByValue = $true
-                            }
-                            try {
-                                $response = Invoke-CodexCdpCommand -WebSocketDebuggerUrl $selectedTarget.webSocketDebuggerUrl -Command $command
-                                $value = $response.result.result.value
-                                $result = if ($value -is [string]) { $value | ConvertFrom-Json } else { $value }
-                                if ([bool]$result.ok) {
-                                    $continuationStatus = 'started'
-                                    $continuationReason = 'started'
-                                    $continuationMessage = 'Auto-continue started a new turn after the model-capacity error.'
-                                } elseif ($result.reason) {
-                                    $continuationReason = [string]$result.reason
-                                    $continuationMessage = if ($result.error) { "Auto-continue failed: $($result.error)" } elseif ($result.message) { [string]$result.message } else { "Auto-continue failed: $continuationReason." }
-                                }
-                            } catch {
-                                $continuationReason = 'cdp-dispatch-failed'
-                                $continuationMessage = "Auto-continue could not reach the Codex page: $($_.Exception.Message)"
-                            }
-                        }
-                        Write-ManagerLog -Event (if ($continuationStatus -eq 'started') { 'auto-continue-started' } else { 'auto-continue-failed' }) -Fields @{
-                            session=[string]$alert.session
-                            reason=$continuationReason
-                            target_id=if ($selectedTarget) { [string]$selectedTarget.id } else { '' }
-                        }
-                        Show-CodexAutoContinueAlert -Status $continuationStatus -Message $continuationMessage -Session ([string]$alert.session)
-                    }
+                    # The manager is process-global for all Plus windows. Keep
+                    # capacity retries keyed by thread so a failed continuation
+                    # cannot recursively create another immediate attempt.
+                    Invoke-CodexAutoContinuation -Alert $alert -AttemptKey ([string]$alert.session) -Trigger 'model-capacity'
                     $script:CodexPlusPrematurePending.Remove($Path)
                     continue
                 }
@@ -940,6 +1114,7 @@ try {
             [ordered]@{
                 ok = $true
                 protocol_version = $identity.ProtocolVersion
+                runtime_version = $runtimeVersion
                 manager_pid = $PID
                 started_at = $startedAt.ToString('o')
                 instance_count = $instances.Count
@@ -999,6 +1174,7 @@ try {
                         RefreshAsync = $null
                         RefreshRunning = $false
                         RefreshPending = $false
+                        UsagePublishPending = $false
                     }
                     $instances[$key] = $instance
                     Remove-ManagerTask -Key 'manager-idle'
@@ -1138,8 +1314,12 @@ try {
                         if ($instance.HasSeenWindow -and $visibleCount -eq 0) {
                             $instance.ReconnectDeadline = [DateTime]::UtcNow
                             Set-ManagerTask -Key ("close:$key") -DelayMilliseconds 50 -Kind 'close-check' -Data $key
-                        } else {
+                        } elseif ($instance.HasSeenWindow) {
                             $instance.ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(5)
+                            Set-ManagerTask -Key ("cdp-retry:$key") -DelayMilliseconds 100 -Kind 'cdp-retry' -Data $key
+                        } else {
+                            # During initial launch, allow retrying until startup settles so a slow launch does not lose injection
+                            $instance.ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(30)
                             Set-ManagerTask -Key ("cdp-retry:$key") -DelayMilliseconds 100 -Kind 'cdp-retry' -Data $key
                         }
                     }
@@ -1276,7 +1456,7 @@ try {
                     Refresh-GlobalUsage -Paths $paths
                 }
                 'usage-boundary' {
-                    foreach ($instance in @($instances.Values)) { Refresh-ManagerInstance -Instance $instance }
+                    foreach ($instance in @($instances.Values)) { Refresh-ManagerInstance -Instance $instance -PublishUsage }
                     Schedule-UsageBoundary
                 }
                 'refresh' { if ($instances.ContainsKey([string]$Task.Data)) { Refresh-ManagerInstance -Instance $instances[[string]$Task.Data] } }
@@ -1300,6 +1480,7 @@ try {
                     Set-ManagerTask -Key ("cdp-retry:$key") -DelayMilliseconds $delays[$delayIndex] -Kind 'cdp-retry' -Data $key
                 }
                 'session-alert' { Publish-PrematureAlert -Path ([string]$Task.Data) }
+                'usage-limit-continue' { Invoke-CodexUsageLimitContinuation -Data $Task.Data }
                 'session-scan' { Refresh-PrematureSessionWatchdog }
                 'target-reconcile' {
                     $key = [string]$Task.Data

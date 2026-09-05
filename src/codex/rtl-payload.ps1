@@ -23,10 +23,14 @@ function Get-CodexRtlPayload {
   const TABLE_ALIGNMENT_ATTRIBUTE = 'data-codex-rtl-table-align';
   const INLINE_TECHNICAL_SELECTOR = 'code, kbd, samp';
   const TASK_CHECKBOX_SELECTOR = 'input[type="checkbox"]';
-  const REQUEST_CARD_SELECTOR = '[class*="request-card"]';
-  const REQUEST_CARD_QUESTION_SELECTOR = '[class*="text-size-chat"]';
-  const REQUEST_CARD_OPTION_SELECTOR = '[role="radio"]';
-  const REQUEST_CARD_DESCRIPTION_SELECTOR = '[data-tooltip-visibility-target="true"]';
+  const REQUEST_CARD_PRIMARY_SELECTOR = '[data-codex-composer-request-navigation]';
+  const REQUEST_CARD_FALLBACK_SELECTOR = '[class*="request-card"]';
+  const REQUEST_CARD_SELECTOR = REQUEST_CARD_PRIMARY_SELECTOR + ', ' + REQUEST_CARD_FALLBACK_SELECTOR;
+  const REQUEST_CARD_QUESTION_SELECTOR = '[class~="text-size-chat"]';
+  const REQUEST_CARD_OPTION_SELECTOR = '[role="radio"], [role="checkbox"]';
+  const REQUEST_CARD_DIRECTION_ATTRIBUTE = 'data-codex-rtl-request-card';
+  const REQUEST_CARD_ACTION_ICON_SELECTOR = '[role="radio"] svg[aria-hidden="true"][class~="ms-auto"][class~="rotate-180"]';
+  const requestCardOriginalState = new WeakMap();
   const TOOLTIP_SELECTOR = '[role="tooltip"]';
   const TEXT_BLOCK_SELECTOR = [
     'p',
@@ -178,6 +182,13 @@ function Get-CodexRtlPayload {
       '  padding-inline-start: 1.5rem !important;',
       '  padding-inline-end: 0 !important;',
       '}',
+      '[' + REQUEST_CARD_DIRECTION_ATTRIBUTE + '="rtl"] {',
+      '  direction: rtl !important;',
+      '  text-align: start !important;',
+      '}',
+      '[' + REQUEST_CARD_DIRECTION_ATTRIBUTE + '="rtl"] ' + REQUEST_CARD_ACTION_ICON_SELECTOR + ' {',
+      '  transform: none !important;',
+      '}',
       '[class*="bg-token-input-validation-error-background"]:has(.text-xs.font-semibold) {',
       '  display: none !important;',
       '}'
@@ -262,18 +273,82 @@ function Get-CodexRtlPayload {
     }
   }
 
+  function getRequestCards() {
+    return Array.from(document.querySelectorAll(REQUEST_CARD_SELECTOR)).filter((candidate) => {
+      if (candidate.matches(REQUEST_CARD_PRIMARY_SELECTOR)) return true;
+      if (candidate.parentElement?.closest(REQUEST_CARD_PRIMARY_SELECTOR)) return false;
+      return !candidate.parentElement?.closest(REQUEST_CARD_FALLBACK_SELECTOR);
+    });
+  }
+
+  function cleanupRequestCardDirection(card) {
+    if (!card || !card.hasAttribute(REQUEST_CARD_DIRECTION_ATTRIBUTE)) return;
+    const originalState = requestCardOriginalState.get(card);
+    card.removeAttribute(REQUEST_CARD_DIRECTION_ATTRIBUTE);
+    if (originalState && originalState.dir !== null) {
+      card.setAttribute('dir', originalState.dir);
+    } else {
+      card.removeAttribute('dir');
+    }
+    card.style.textAlign = originalState?.textAlign || '';
+    card.style.unicodeBidi = originalState?.unicodeBidi || '';
+    requestCardOriginalState.delete(card);
+  }
+
+  function applyRequestCardDirection(card, direction) {
+    if (direction !== 'rtl') {
+      cleanupRequestCardDirection(card);
+      return;
+    }
+
+    if (!card.hasAttribute(REQUEST_CARD_DIRECTION_ATTRIBUTE)) {
+      requestCardOriginalState.set(card, {
+        dir: card.getAttribute('dir'),
+        textAlign: card.style.textAlign,
+        unicodeBidi: card.style.unicodeBidi
+      });
+    }
+    if (card.getAttribute(REQUEST_CARD_DIRECTION_ATTRIBUTE) !== 'rtl') {
+      card.setAttribute(REQUEST_CARD_DIRECTION_ATTRIBUTE, 'rtl');
+    }
+    if (card.getAttribute('dir') !== 'rtl') {
+      card.setAttribute('dir', 'rtl');
+    }
+    if (card.style.textAlign !== 'start') {
+      card.style.textAlign = 'start';
+    }
+    if (card.style.unicodeBidi !== 'plaintext') {
+      card.style.unicodeBidi = 'plaintext';
+    }
+  }
+
+  function processRequestCardLeafText(root, excludeSelector) {
+    for (const textElement of root.querySelectorAll('span')) {
+      if (excludeSelector && textElement.closest(excludeSelector)) continue;
+      if (textElement.getAttribute('aria-hidden') === 'true') continue;
+      if (textElement.closest(COMPOSER_SELECTOR)) continue;
+      if (textElement.querySelector('span')) continue;
+      if (!getMeaningfulText(textElement).trim()) continue;
+      applyBlockDirection(textElement, classifyDirection(textElement), { forceLtr: true });
+    }
+  }
+
   function processRequestCards() {
-    for (const card of document.querySelectorAll(REQUEST_CARD_SELECTOR)) {
+    for (const card of getRequestCards()) {
       const question = card.querySelector(REQUEST_CARD_QUESTION_SELECTOR);
-      if (question && getMeaningfulText(question).trim()) {
-        applyBlockDirection(question, classifyDirection(question));
+      const questionText = question ? getMeaningfulText(question).trim() : '';
+      const cardDirection = questionText ? classifyDirection(questionText) : 'neutral';
+      applyRequestCardDirection(card, cardDirection);
+
+      if (questionText) {
+        applyBlockDirection(question, cardDirection);
       }
 
       for (const option of card.querySelectorAll(REQUEST_CARD_OPTION_SELECTOR)) {
-        const description = option.querySelector(REQUEST_CARD_DESCRIPTION_SELECTOR);
-        if (!description || !getMeaningfulText(description).trim()) continue;
-        applyBlockDirection(description, classifyDirection(description));
+        processRequestCardLeafText(option);
       }
+
+      processRequestCardLeafText(card, REQUEST_CARD_OPTION_SELECTOR);
     }
   }
 

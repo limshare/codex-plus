@@ -18,12 +18,13 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
 - After launch, attach only to the newly created port/profile pair and its exact `app://-/index.html` target.
 - If the launcher fails to create a new renderer, reuses an existing window, or the fresh renderer exits, stop. Do not fall back to a pre-existing window.
 - A user may override this rule only by explicitly directing inspection of a specific existing window, port, profile, or ordinal. A general request to inspect or verify the app is not an override.
-- A window the agent launched earlier in the same verification remains an eligible test window. Close or replace only agent-created windows when a fresh runtime load is required.
+- A window the agent launched earlier in the same verification remains an eligible test window.
+- Never close, restart, terminate, or replace any Codex window, including a window launched by the agent. If a fresh runtime load is required, launch an additional isolated window and leave every existing window open. If that is not possible, stop and ask the user to close or restart the required window manually.
 
 ## Workflow
 
 1. Record existing Codex Plus process identities before launch, but do not attach to or inspect their debugger targets.
-2. Launch Codex Plus through the Desktop installer only when live verification actually requires a new renderer/runtime instance—most importantly after changes to the Codex payload, injected UI, or other behavior that is loaded only during startup. Do not launch a new instance merely because installer files, the session monitor, or another background/runtime script changed; those changes can be verified with source/runtime checks and tests, and already-open Plus windows will not load them until they are closed and a new one is started.
+2. Launch Codex Plus through the Desktop installer only when live verification actually requires a new renderer/runtime instance—most importantly after changes to the Codex payload, injected UI, or other behavior that is loaded only during startup. Do not launch a new instance merely because installer files, the session monitor, or another background/runtime script changed; those changes can be verified with source/runtime checks and tests. Already-open Plus windows retain their loaded code; leave them open, and use an additional isolated window when a fresh load is required.
    - Prefer the Desktop shortcut at Desktop\Codex Plus Install Local.lnk.
    - The installer runs the local checkout with `-LocalDev`, synchronizes the installed runtime, and launches a fresh Codex Plus window. Do not separately copy runtime files or inject the changed script into an existing window.
    - Run the local installer synchronously so it chooses a free random port and returns it on stdout. Capture the machine-readable `CODEX_PLUS_LAUNCH_PORT=<port>` line; do not scan the post-launch process list to discover the port:
@@ -41,7 +42,7 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
    - Before launching, record the existing Codex Plus --remote-debugging-port and --user-data-dir pairs.
    - After launch, use the returned port and attach only to the matching newly appeared port/profile pair, not to any pre-existing Codex window.
    - If you updated a Codex payload or injected renderer behavior, do not inject the script into an already-open page; launch a fresh Plus window and verify the change there.
-   - For installer, launcher, session-monitor, or other non-renderer runtime changes, do not launch or restart a Plus window unless the user explicitly requests live verification. Record that existing windows retain the old loaded code and that the change will apply to the next fresh launch.
+   - For installer, launcher, session-monitor, or other non-renderer runtime changes, do not launch another Plus window unless the user explicitly requests live verification. Never restart an existing window; record that existing windows retain the old loaded code and that the change will apply to the next fresh launch.
 3. Resolve the debug port only for the fresh agent-launched Codex instance.
    - Check the running `ChatGPT.exe` command line for `--remote-debugging-port=...`.
    - Use the launcher-scoped port for the new instance you are inspecting.
@@ -135,8 +136,8 @@ Use a consistent live-verification loop when checking UI behavior:
 5. Record the initial state using stable facts such as attributes, visibility, text, counts, or computed styles.
 6. Trigger the real interaction on the exact control you inspected.
 7. Record the resulting state using the same measurements so the before and after comparison is explicit.
-8. If runtime-installed files are involved, restart the desktop app and repeat the live check on the fresh instance.
-   - Prefer a fresh launcher-scoped Plus copy over hot script injection whenever you need to verify a local runtime change.
+8. If runtime-installed files are involved, launch an additional isolated desktop instance and repeat the live check there without closing or restarting any existing window.
+   - Prefer a fresh launcher-scoped Plus copy over hot script injection whenever you need to verify a local runtime change, and leave all existing windows open.
 
 When writing down verification results, prefer concrete observations over impressions:
 
@@ -145,7 +146,7 @@ When writing down verification results, prefer concrete observations over impres
 - what the initial state was
 - what interaction was triggered
 - what changed afterward
-- whether the result still held after restart
+- whether the result still held in an additionally launched fresh instance
 
 ### Codex Plus UI-specific checks
 
@@ -161,6 +162,7 @@ When writing down verification results, prefer concrete observations over impres
 ## Practical Rules
 
 - Prefer debugger verification in a fresh agent-launched Codex Plus window; never reuse a user window for convenience.
+- Never close, restart, terminate, or replace a Codex window. This applies equally to user-created and agent-created windows.
 - Keep the scope limited to inspection and validation.
 - If a marker or title is used for debugging, treat it as a diagnostic aid rather than the actual fix.
 - Distinguish these three questions clearly:

@@ -274,6 +274,36 @@ function Get-CodexContextBadgePayload {
     });
     (document.body || document.documentElement).appendChild(alert);
   });
+  window.addEventListener('codex-plus-usage-limit-scheduled', (event) => {
+    const detail = event?.detail || {};
+    document.querySelector('[data-codex-plus-usage-limit-alert]')?.remove();
+    const alert = document.createElement('div');
+    alert.setAttribute('data-codex-plus-usage-limit-alert', 'true');
+    alert.setAttribute('role', 'status');
+    alert.setAttribute('aria-label', 'Codex usage limit auto-continue schedule');
+    const title = document.createElement('div');
+    title.textContent = 'Usage limit reached';
+    title.style.fontWeight = '700';
+    const details = document.createElement('div');
+    details.textContent = String(detail.message || 'Auto-continue will run when usage resets.');
+    details.style.marginTop = '6px';
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.textContent = 'Dismiss';
+    dismiss.setAttribute('aria-label', 'Dismiss usage limit schedule');
+    dismiss.style.marginTop = '10px';
+    dismiss.style.padding = '4px 10px';
+    dismiss.style.cursor = 'pointer';
+    dismiss.addEventListener('click', () => alert.remove());
+    alert.append(title, details, dismiss);
+    Object.assign(alert.style, {
+      position:'fixed', top:'56px', left:'50%', transform:'translateX(-50%)', zIndex:'2147483647',
+      padding:'12px 16px', minWidth:'360px', maxWidth:'min(720px, calc(100vw - 32px))',
+      borderRadius:'8px', border:'1px solid #d1d5db', background:'#fff', color:'#111827',
+      font:'13px system-ui', boxShadow:'0 4px 18px #0003'
+    });
+    (document.body || document.documentElement).appendChild(alert);
+  });
   window.addEventListener('codex-plus-session-alert', (event) => {
     const detail = event?.detail || {};
     if (document.querySelector('[data-codex-plus-session-alert]')) return;

@@ -14,9 +14,10 @@ function Get-CodexNewChatButtonPayload {
   const UTILITY_BAR_SCROLL_SELECTOR = '[data-composer-utility-bar-scroll-area]';
   const PERSISTENT_UTILITY_BAR_ATTR = 'data-codex-plus-persistent-composer-utility-bar';
   const CONVERSATION_ID_ATTR = 'data-above-composer-conversation-id';
-  const UTILITY_BAR_STORAGE_KEY = 'codex-plus-composer-utility-bars-v5';
+  const UTILITY_BAR_STORAGE_KEY = 'codex-plus-composer-utility-bars-v6';
   const PENDING_CONTEXT_STORAGE_KEY = 'codex-plus-new-chat-pending-context-v1';
   const MAX_STORED_UTILITY_BARS = 50;
+  const PERSISTENT_UTILITY_BAR_BACKGROUND = 'var(--background-token-main-surface-secondary, #f7f7f7)';
   const RESTORE_TIMEOUT_MS = 15000;
   const RESTORE_POLL_INTERVAL_MS = 120;
   let pendingUtilityBarSnapshot = '';
@@ -311,11 +312,25 @@ function Get-CodexNewChatButtonPayload {
     }
   }
 
+  function stylePersistentUtilityBar(bar) {
+    if (!isElement(bar)) return;
+    // Existing chats render this row as a detached copy above the native
+    // composer. Give that copy the same solid, rounded top surface as the
+    // utility row on a blank/new chat, regardless of the cloned wrapper's
+    // native transparency or radius classes.
+    bar.style.borderTopLeftRadius = '32px';
+    bar.style.borderTopRightRadius = '32px';
+    bar.style.background = PERSISTENT_UTILITY_BAR_BACKGROUND;
+    bar.style.opacity = '1';
+    bar.style.backdropFilter = 'none';
+  }
+
   function createPersistentUtilityBarSnapshot(wrapper) {
     if (!isElement(wrapper)) return '';
     const snapshot = wrapper.cloneNode(true);
     snapshot.setAttribute(PERSISTENT_UTILITY_BAR_ATTR, 'true');
     snapshot.setAttribute('aria-label', 'Composer context');
+    stylePersistentUtilityBar(snapshot);
     snapshot.style.userSelect = 'none';
     // This is a non-interactive copy of the native composer row. Remove the
     // native hover affordances from the copied project control only; the live
@@ -370,6 +385,7 @@ function Get-CodexNewChatButtonPayload {
     template.innerHTML = snapshotHtml;
     const utilityBar = template.content.firstElementChild;
     if (!isElement(utilityBar) || !utilityBar.hasAttribute(PERSISTENT_UTILITY_BAR_ATTR)) return null;
+    stylePersistentUtilityBar(utilityBar);
     return utilityBar;
   }
 
@@ -378,6 +394,7 @@ function Get-CodexNewChatButtonPayload {
     bar.setAttribute(PERSISTENT_UTILITY_BAR_ATTR, 'true');
     bar.setAttribute('aria-label', 'Composer context');
     bar.className = 'z-0 relative -mb-2 flex min-w-0 items-center gap-1 rounded-t-3xl border border-b-0 border-token-border bg-token-main-surface-secondary px-4 py-2 text-base text-token-text-tertiary';
+    stylePersistentUtilityBar(bar);
     const project = document.createElement('button');
     project.type = 'button';
     project.textContent = currentProjectName() || 'Choose project';

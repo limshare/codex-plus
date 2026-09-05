@@ -59,19 +59,20 @@ function Get-CodexAutoContinuePayload {
     return null;
   };
 
-  const continueErroredThread = async (session) => {
+  const continueErroredThread = async (session, attempt) => {
     const threadId = String(session || '').trim();
+    const attemptToken = String(attempt || threadId).trim();
     if (!threadId) {
       const result = { ok: false, reason: 'missing-session' };
       emitStatus({ ...result, message: 'Auto-continue could not start: missing session id.' });
       return result;
     }
-    if (sessionStorage.getItem(AUTO_STATE_KEY) === threadId) {
+    if (sessionStorage.getItem(AUTO_STATE_KEY) === attemptToken) {
       const result = { ok: false, reason: 'already-attempted', session: threadId };
       emitStatus({ ...result, message: 'Auto-continue was already attempted for this session.' });
       return result;
     }
-    sessionStorage.setItem(AUTO_STATE_KEY, threadId);
+    sessionStorage.setItem(AUTO_STATE_KEY, attemptToken);
     const manager = getLocalManager();
     if (!manager) {
       sessionStorage.removeItem(AUTO_STATE_KEY);
@@ -115,13 +116,17 @@ function Get-CodexAutoContinuePayload {
   const prefersErroredThread = (detail) => {
     const threadId = String(detail?.session || '').trim();
     const manager = getLocalManager();
-    if (!manager || !threadId || typeof manager.getConversation !== 'function') return false;
-    try { return Boolean(manager.getConversation(threadId)); } catch { return false; }
+    if (!manager || !threadId) return 0;
+    const activeRow = document.querySelector('[data-app-action-sidebar-thread-active="true"]');
+    const activeThreadId = String(activeRow?.getAttribute('data-app-action-sidebar-thread-id') || '').trim();
+    if (activeThreadId === threadId) return 2;
+    if (typeof manager.getConversation !== 'function') return 0;
+    try { return manager.getConversation(threadId) ? 1 : 0; } catch { return 0; }
   };
 
   window.__CODEX_PLUS_AUTO_CONTINUE_CAN_HANDLE_ERROR = canHandleErroredThread;
   window.__CODEX_PLUS_AUTO_CONTINUE_PREFERS_ERROR = prefersErroredThread;
-  window.__CODEX_PLUS_AUTO_CONTINUE_HANDLE_ERROR = (detail) => continueErroredThread(detail?.session);
+  window.__CODEX_PLUS_AUTO_CONTINUE_HANDLE_ERROR = (detail) => continueErroredThread(detail?.session, detail?.attempt);
   window.__CODEX_PLUS_AUTO_CONTINUE_LAST_PROMISE = null;
   window.addEventListener(AUTO_EVENT, (event) => {
     const promise = Promise.resolve(window.__CODEX_PLUS_AUTO_CONTINUE_HANDLE_ERROR(event.detail));

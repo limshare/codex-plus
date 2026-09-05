@@ -5,7 +5,7 @@ function Get-CodexSidebarPagingPayload {
     return;
   }
 
-  const SECTION_SELECTOR = '[class*="group/nav-section-title"]';
+  const SECTION_SELECTOR = '[class*="group/nav-section-title"], [class*="group/section-toggle"], [data-app-action-sidebar-section] button, h2, h3';
   const SIDEBAR_ROOT_SELECTOR = '[data-app-action-sidebar-scroll]';
   const PAGE_SIZE = 3;
   const RECENT_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -183,15 +183,24 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function getSidebarSectionList(title) {
-    const sectionContainer = title?.parentElement?.children?.[1];
-    if (!sectionContainer) return null;
+    if (!title) return null;
+    const sectionContainer = title.closest?.('[data-app-action-sidebar-section]')
+      || title.closest?.('[class*="group/section"]')
+      || title.parentElement?.parentElement;
+    if (sectionContainer) {
+      const list = sectionContainer.querySelector('[role="list"]');
+      if (list && !list.hasAttribute(SYNTHETIC_LIST_ATTR)) return list;
+    }
 
-    const directList = sectionContainer.firstElementChild?.firstElementChild;
+    const container = title?.parentElement?.children?.[1];
+    if (!container) return null;
+
+    const directList = container.firstElementChild?.firstElementChild;
     if (directList && directList.getAttribute('role') === 'list') {
       return directList;
     }
 
-    const fallbackList = sectionContainer.querySelector('[role="list"]');
+    const fallbackList = container.querySelector('[role="list"]');
     return fallbackList && fallbackList.getAttribute('role') === 'list' ? fallbackList : null;
   }
 
@@ -205,7 +214,7 @@ function Get-CodexSidebarPagingPayload {
         if (list.hasAttribute(SYNTHETIC_LIST_ATTR)) return false;
         const rows = getSidebarRows(list);
         if (!normalizeText(list.getAttribute('aria-label'))
-          && rows.length >= 3
+          && rows.length > 0
           && !rows.some((row) => getProjectIdForRow(row))) return true;
         const shellText = normalizeText(list.parentElement?.parentElement?.innerText || '');
         return shellText.startsWith('Tasks ')
@@ -919,11 +928,17 @@ function Get-CodexSidebarPagingPayload {
     }
 
     try {
+      const value = readLiveBinding(scope, binding);
       collectLiveThreadValue(
         liveCatalogCache.records,
         liveCatalogCache.bindings,
-        readLiveBinding(scope, binding),
+        value,
         binding
+      );
+      collectLiveArchiveManagers(
+        value,
+        liveCatalogCache.archiveManagers,
+        liveCatalogCache.archiveManagerScanSeen
       );
     } catch {
     }
@@ -976,6 +991,8 @@ function Get-CodexSidebarPagingPayload {
     if (shouldScan) {
       const records = new Map();
       const bindings = new Map();
+      const archiveManagers = [];
+      const archiveManagerScanSeen = new WeakSet();
       for (const [binding] of cachedBindings.entries()) {
         let value = null;
         try {
@@ -984,11 +1001,14 @@ function Get-CodexSidebarPagingPayload {
           continue;
         }
         collectLiveThreadValue(records, bindings, value, binding);
+        collectLiveArchiveManagers(value, archiveManagers, archiveManagerScanSeen);
       }
       liveCatalogCache = {
         scope,
         records,
         bindings,
+        archiveManagers,
+        archiveManagerScanSeen,
         bindingCount: cachedBindings.size
       };
       liveCatalogThreadSignature = threadSignature;
@@ -1064,6 +1084,7 @@ function Get-CodexSidebarPagingPayload {
       // unread thread is still eligible for the synthetic Recents list.
       threadKeys,
       records: liveCatalogCache?.records || new Map(),
+      archiveManagers: liveCatalogCache?.archiveManagers || [],
       projectGroups: Array.isArray(stateResult.state.projectGroups) ? stateResult.state.projectGroups : [],
       cachedBindings: stateResult.cachedBindings
     };
@@ -1097,6 +1118,44 @@ function Get-CodexSidebarPagingPayload {
       hasUnreadTurn: attentionState === 'unread',
       unreadCount: attentionState === 'unread' ? Math.max(1, Number(record?.unreadCount || 0)) : 0
     };
+  }
+
+  function getLiveThreadTimestampMsById(catalog, threadId) {
+    const normalizedThreadId = normalizeThreadId(threadId);
+    if (!normalizedThreadId) return 0;
+
+    let newestTimestampMs = 0;
+
+    // Check synthetic recentThreadEntries first: ensures exact timestamp consistency with Recents
+    const recentEntries = getRecentThreadEntries();
+    for (const entry of recentEntries || []) {
+      if (normalizeThreadId(entry.id) === normalizedThreadId) {
+        newestTimestampMs = Math.max(newestTimestampMs, Number(entry.lastModifiedMs || 0));
+      }
+    }
+
+    for (const [key, record] of catalog?.records?.entries?.() || []) {
+      if (normalizeThreadId(record?.id || key) !== normalizedThreadId) continue;
+      newestTimestampMs = Math.max(
+        newestTimestampMs,
+        getLiveThreadTimestampMs(record, catalog)
+      );
+    }
+
+    const recency = catalog?.state?.threadRecencyAtByKey;
+    if (recency && typeof recency.get === 'function') {
+      const candidates = [
+        recency.get(threadId),
+        recency.get(normalizedThreadId),
+        recency.get('local:' + normalizedThreadId),
+        recency.get('remote:' + normalizedThreadId)
+      ];
+      for (const cand of candidates) {
+        newestTimestampMs = Math.max(newestTimestampMs, toTimestampMs(cand));
+      }
+    }
+
+    return newestTimestampMs;
   }
 
   function getLiveThreadRecordKeyById(catalog, threadId) {
@@ -1145,6 +1204,85 @@ function Get-CodexSidebarPagingPayload {
       }
     }
     return managers;
+  }
+
+  function collectLiveArchiveManagers(value, managers, seen, depth = 0) {
+    if (!value || (typeof value !== 'object' && typeof value !== 'function') || seen.has(value) || depth > 2) {
+      return;
+    }
+    seen.add(value);
+
+    if (
+      typeof value.getSuppressedArchivedConversationIds === 'function'
+      || typeof value.isConversationSuppressed === 'function'
+      || typeof value.isConversationSuppressedAfterArchive === 'function'
+      || value.archiveStateByConversationId instanceof Map
+    ) {
+      managers.push(value);
+    }
+
+    for (const key of [
+      'manager',
+      'conversationManager',
+      'threadManager',
+      'appServerManager',
+      'threadStore',
+      'localManager',
+      'remoteManager',
+      'durableManager',
+      'client'
+    ]) {
+      try {
+        collectLiveArchiveManagers(value[key], managers, seen, depth + 1);
+      } catch {
+      }
+    }
+  }
+
+  function getSuppressedArchivedThreadIds(catalog) {
+    return getReconciliationValue('suppressedArchivedThreadIds', () => {
+      const archivedThreadIds = new Set();
+      const managers = catalog?.archiveManagers || [];
+
+      for (const manager of managers) {
+        try {
+          if (typeof manager.getSuppressedArchivedConversationIds === 'function') {
+            for (const conversationId of manager.getSuppressedArchivedConversationIds() || []) {
+              const threadId = normalizeThreadId(conversationId);
+              if (threadId) archivedThreadIds.add(threadId);
+            }
+          }
+        } catch {
+        }
+
+        try {
+          if (manager.archiveStateByConversationId instanceof Map) {
+            for (const [conversationId, archiveState] of manager.archiveStateByConversationId.entries()) {
+              if (!archiveState?.archived) continue;
+              const threadId = normalizeThreadId(conversationId);
+              if (threadId) archivedThreadIds.add(threadId);
+            }
+          }
+        } catch {
+        }
+
+        for (const record of catalog?.records?.values?.() || []) {
+          const threadId = normalizeThreadId(record?.id);
+          if (!threadId || archivedThreadIds.has(threadId)) continue;
+          try {
+            const isSuppressed = typeof manager.isConversationSuppressed === 'function'
+              ? manager.isConversationSuppressed(threadId)
+              : typeof manager.isConversationSuppressedAfterArchive === 'function'
+                ? manager.isConversationSuppressedAfterArchive(threadId)
+                : false;
+            if (isSuppressed) archivedThreadIds.add(threadId);
+          } catch {
+          }
+        }
+      }
+
+      return archivedThreadIds;
+    });
   }
 
   function getManagerHostId(manager) {
@@ -2123,10 +2261,17 @@ function Get-CodexSidebarPagingPayload {
     if (!record) return 0;
 
     const threadKey = normalizeLiveThreadKey(record.key);
+    const normalizedId = normalizeThreadId(record.id || record.key);
     const recency = catalog?.state?.threadRecencyAtByKey;
-    const recencyValue = recency && typeof recency.get === 'function'
-      ? (recency.get(threadKey) || recency.get(record.key))
-      : 0;
+    let recencyValue = 0;
+    if (recency && typeof recency.get === 'function') {
+      recencyValue = recency.get(threadKey)
+        || recency.get(record.key)
+        || (normalizedId ? recency.get('local:' + normalizedId) : 0)
+        || (normalizedId ? recency.get('remote:' + normalizedId) : 0)
+        || (normalizedId ? recency.get(normalizedId) : 0)
+        || 0;
+    }
 
     return Math.max(
       toTimestampMs(record.updatedAt),
@@ -2905,9 +3050,15 @@ function Get-CodexSidebarPagingPayload {
   function getThreadTimestampMsForRow(row) {
     if (!row) return 0;
     return getReconciliationRowValue('threadTimestampForRow', row, () => {
+      const threadId = getThreadIdForRow(row);
       const explicit = getExplicitUpdatedTimestampMs(row);
-      if (explicit > 0) return explicit;
-      return parseThreadTimestampMs(getThreadIdForRow(row));
+      const catalog = getLiveSidebarCatalog();
+      const liveTimestamp = getLiveThreadTimestampMsById(catalog, threadId);
+      return Math.max(
+        explicit,
+        liveTimestamp,
+        parseThreadTimestampMs(threadId)
+      );
     });
   }
 
@@ -3064,6 +3215,16 @@ function Get-CodexSidebarPagingPayload {
       if (!hasProjectRows && !hasThreadRows) continue;
 
       if (hasProjectRows) suppressProjectHoverCards(rows);
+
+      for (const row of rows) {
+        if (getThreadIdForRow(row) && !getProjectIdForRow(row)) {
+          const timestampMs = getThreadTimestampMsForRow(row);
+          if (timestampMs > 0) {
+            const nextLabel = formatThreadLabel(row, 'threads', null, timestampMs);
+            setThreadLabel(row, nextLabel, nextLabel, timestampMs);
+          }
+        }
+      }
 
       sortSidebarRows(list, rows, hasProjectRows ? 'projects' : 'threads');
       if (hasProjectRows) sortSidebarRowsByRenderedTimestamp(list, rows);
@@ -3614,6 +3775,7 @@ function Get-CodexSidebarPagingPayload {
     const projectTitleMap = getProjectTitleMap();
     const nativeThreadTitleMap = getNativeThreadTitleMap();
     const nativePinnedThreadIds = getNativePinnedThreadIds();
+    const suppressedArchivedThreadIds = getSuppressedArchivedThreadIds(catalog);
     const projectGroupByThreadId = new Map();
     for (const group of catalog.projectGroups || []) {
       for (const threadKey of Array.isArray(group?.threadKeys) ? group.threadKeys : []) {
@@ -3642,6 +3804,7 @@ function Get-CodexSidebarPagingPayload {
       const kind = projectGroup ? 'project' : 'task';
       const isPinned = nativePinnedThreadIds.has(id);
       if (isPinned) continue;
+      if (suppressedArchivedThreadIds.has(id)) continue;
       const liveTitle = normalizeText(record.title);
       const nativeTitle = nativeThreadTitleMap.get(id) || '';
       const attentionState = catalog.state?.threadAttentionStateByKey?.get?.(threadKey);
@@ -3707,6 +3870,12 @@ function Get-CodexSidebarPagingPayload {
     const projectsShell = getSectionShellFromTitle(projectsHeading);
     let shell = document.querySelector('[' + SYNTHETIC_SECTION_ATTR + '="threads"]');
     let listElement = shell?.querySelector('[' + SYNTHETIC_LIST_ATTR + ']') || null;
+    const catalog = getLiveSidebarCatalog();
+    const suppressedArchivedThreadIds = getSuppressedArchivedThreadIds(catalog);
+    for (const row of getSidebarRows(listElement)) {
+      const threadId = normalizeThreadId(getThreadIdForRow(row) || row.getAttribute('data-codex-plus-thread-id'));
+      if (threadId && suppressedArchivedThreadIds.has(threadId)) row.remove();
+    }
 
     if (!projectsShell || !projectsHeading) {
       // React can temporarily unmount the native Projects heading while a

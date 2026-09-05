@@ -188,6 +188,8 @@ Synthetic rows still mirror selection with `data-app-action-sidebar-thread-activ
 
 Synthetic Recents classify a thread as a project thread only when Codex explicitly places its normalized thread key in a `projectGroups` entry. A matching working directory alone is not ownership: projectless tasks may intentionally run from a project's checkout and must remain under Tasks.
 
+Archived threads can remain hydrated in Codex's conversation cache after their native sidebar row and summary are removed. Synthetic Recents therefore consult the live managers' canonical archive-suppression state (`getSuppressedArchivedConversationIds`, with the backing archive map and suppression predicates as compatibility fallbacks) and exclude those normalized thread IDs. The empty-catalog grace path also removes known archived rows before preserving any remaining rows, so archiving the final visible recent cannot leave a stale synthetic entry behind.
+
 Native project child lists also mirror the rendered visibility of their owning project row. If paging or Codex hydration hides the row (through `hidden`, `aria-hidden`, or CSS on a wrapper), Plus hides the complete child list so a task cannot appear as an orphan directly beneath the Projects heading.
 
 Both indicators are attached to the inner thread button, not the outer drag/list wrapper. The Plus fallback uses the native `52px` right-side indicator geometry and remains visible while the row is hovered. Synthetic labels prefer the matching native row's rendered title by thread ID, with the live Codex conversation title used only as a fallback.

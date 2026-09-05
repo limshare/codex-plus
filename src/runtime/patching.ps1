@@ -184,6 +184,10 @@ function Launch-CodexRtl {
         if ($managerRegistered) { Unregister-CodexPlusManagerInstance -LauncherKey $LauncherKey | Out-Null }
         throw
     }
+    if ($managerRegistered -and -not (Wait-CodexPlusManagerInstanceTarget -LauncherKey $LauncherKey -Port $port)) {
+        Write-Warn 'Codex Plus manager did not remain ready through renderer startup; using one-shot launch injection.'
+        $managerRegistered = $false
+    }
     if (-not $managerRegistered) {
         try {
             Invoke-CodexPlusInjection -Port $port -LauncherKey $LauncherKey | Out-Null

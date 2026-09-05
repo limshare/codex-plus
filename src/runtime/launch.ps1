@@ -439,26 +439,14 @@ function Format-CodexUsageWindowsTitle {
     })
     if ($windows.Count -eq 0) { return 'Plus Codex' }
 
-    if ($windows.Count -eq 1) {
-        $windowMinutes = if ($null -ne $windows[0].window_minutes) { [int]$windows[0].window_minutes } else { 10080 }
-        return Format-CodexUsageWindowTitle -UsedPercent ([double]$windows[0].used_percent) -ResetsAt ([long]$windows[0].resets_at) -WindowMinutes $windowMinutes -Now $Now
-    }
+    $weeklyWindow = @($windows | Where-Object {
+        $null -eq $_.window_minutes -or [int]$_.window_minutes -eq 10080
+    } | Select-Object -First 1)
+    if ($weeklyWindow.Count -eq 0) { return 'Plus Codex' }
 
-    $details = @($windows | Sort-Object @{ Expression = {
-        if ($null -ne $_.window_minutes) { [int]$_.window_minutes } else { [int]::MaxValue }
-    } } | ForEach-Object {
-        $windowMinutes = if ($null -ne $_.window_minutes) { [int]$_.window_minutes } else { 10080 }
-        $label = if ($windowMinutes -eq 300) {
-            '5h'
-        } elseif ($windowMinutes -eq 10080) {
-            'Weekly'
-        } else {
-            "${windowMinutes}m"
-        }
-        $detail = Format-CodexUsageWindowDetail -UsedPercent ([double]$_.used_percent) -ResetsAt ([long]$_.resets_at) -WindowMinutes $windowMinutes -Now $Now
-        "${label}: $detail"
-    })
-    return 'Plus Codex - ' + ($details -join ' | ')
+    $weekly = $weeklyWindow[0]
+    $windowMinutes = if ($null -ne $weekly.window_minutes) { [int]$weekly.window_minutes } else { 10080 }
+    return Format-CodexUsageWindowTitle -UsedPercent ([double]$weekly.used_percent) -ResetsAt ([long]$weekly.resets_at) -WindowMinutes $windowMinutes -Now $Now
 }
 
 $script:CodexPlusRateLimitTitleCache = $null
@@ -479,12 +467,24 @@ function Get-CodexSessionDisplayName {
     return $SessionId
 }
 
+function Get-CodexSessionIdFromPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+    $uuidPattern = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    $pairedMatch = [regex]::Match($baseName, "(?<session>$uuidPattern)_$uuidPattern$", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($pairedMatch.Success) { return [string]$pairedMatch.Groups['session'].Value }
+    $singleMatch = [regex]::Match($baseName, "(?<session>$uuidPattern)$", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($singleMatch.Success) { return [string]$singleMatch.Groups['session'].Value }
+    return $baseName
+}
+
 function Get-CodexSessionDiagnostic {
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
     $file = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
     if (-not $file) { return $null }
-    $sessionId = if ($file.BaseName -match '(?<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { $Matches.id } else { $file.BaseName }
+    $sessionId = Get-CodexSessionIdFromPath -Path $file.FullName
     $cwd = ''
     $turnId = ''
     $last = $null
@@ -553,6 +553,66 @@ function Test-CodexAutomaticContinuationError {
     )
 }
 
+function Test-CodexUsageLimitError {
+    param([Parameter(Mandatory)]$Alert)
+    return ([string]$Alert.error_code -match '^(?i:usage[_-]?limit[_-]?exceeded)$')
+}
+
+function Get-CodexUsageLimitContinuationPlan {
+    param(
+        $RateLimitCache,
+        [string]$ErrorMessage = '',
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
+
+    $exhaustedWindows = @(@($RateLimitCache.primary, $RateLimitCache.secondary) | Where-Object {
+        $_ -and
+        $null -ne $_.used_percent -and [double]$_.used_percent -ge 100 -and
+        $null -ne $_.resets_at -and [long]$_.resets_at -gt $Now.ToUnixTimeSeconds()
+    })
+    if ($exhaustedWindows.Count -gt 0) {
+        # If both windows are exhausted, the later reset is the first point at
+        # which neither account-wide limit can reject the continuation.
+        $window = @($exhaustedWindows | Sort-Object { [long]$_.resets_at } -Descending | Select-Object -First 1)[0]
+        $windowMinutes = if ($null -ne $window.window_minutes) { [int]$window.window_minutes } else { 10080 }
+        $windowLabel = if ($windowMinutes -eq 300) { '5-hour' } elseif ($windowMinutes -eq 10080) { 'weekly' } else { "$windowMinutes-minute" }
+        return [pscustomobject]@{
+            reset_at = [long]$window.resets_at
+            window_minutes = $windowMinutes
+            window_label = $windowLabel
+            source = 'rate-limit-cache'
+        }
+    }
+
+    $retryMatch = [regex]::Match($ErrorMessage, '(?i)try again at\s+(?<time>\d{1,2}:\d{2}\s*(?:AM|PM))')
+    if (-not $retryMatch.Success) { return $null }
+    $parsedTime = [DateTime]::MinValue
+    if (-not [DateTime]::TryParseExact(
+        $retryMatch.Groups['time'].Value.ToUpperInvariant(),
+        'h:mm tt',
+        [Globalization.CultureInfo]::InvariantCulture,
+        [Globalization.DateTimeStyles]::AllowWhiteSpaces,
+        [ref]$parsedTime
+    )) { return $null }
+
+    $localNow = $Now.ToLocalTime()
+    $localReset = [DateTime]::new($localNow.Year, $localNow.Month, $localNow.Day, $parsedTime.Hour, $parsedTime.Minute, 0, [DateTimeKind]::Unspecified)
+    if ($localReset -le $localNow.DateTime) { $localReset = $localReset.AddDays(1) }
+    $resetOffset = [TimeZoneInfo]::Local.GetUtcOffset($localReset)
+    $resetAt = [DateTimeOffset]::new($localReset, $resetOffset)
+    return [pscustomobject]@{
+        reset_at = $resetAt.ToUnixTimeSeconds()
+        window_minutes = 0
+        window_label = 'reported'
+        source = 'error-message'
+    }
+}
+
+function Format-CodexUsageLimitResetTime {
+    param([Parameter(Mandatory)][long]$ResetsAt)
+    return [DateTimeOffset]::FromUnixTimeSeconds($ResetsAt).ToLocalTime().ToString('MMM d, h:mm tt', [Globalization.CultureInfo]::InvariantCulture)
+}
+
 function Test-CodexReasoningRecord {
     param(
         [Parameter(Mandatory)]$Record,
@@ -614,6 +674,41 @@ function Test-CodexGoalContinuationSequence {
     return $false
 }
 
+function Get-CodexFastTailLines {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [int]$MaxLines = 10,
+        [int]$MaxBytes = 131072
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $length = $fs.Length
+            if ($length -eq 0) { return @() }
+            $readBytes = [Math]::Min($length, [long]$MaxBytes)
+            $fs.Seek(-$readBytes, [System.IO.SeekOrigin]::End) | Out-Null
+            $buffer = New-Object byte[] $readBytes
+            $actualRead = $fs.Read($buffer, 0, [int]$readBytes)
+            $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $actualRead)
+            $allLines = $text -split "\r?\n"
+            if ($readBytes -lt $length -and $allLines.Count -gt 1) {
+                $allLines = $allLines[1..($allLines.Count - 1)]
+            }
+            $nonEmpty = @($allLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($nonEmpty.Count -le $MaxLines) {
+                return $nonEmpty
+            }
+            return @($nonEmpty[($nonEmpty.Count - $MaxLines)..($nonEmpty.Count - 1)])
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {
+        return @()
+    }
+}
+
 function Update-CodexPrematureSessionState {
     param([Parameter(Mandatory)][string[]]$Paths)
     $sessionsRoot = Join-Path $env:USERPROFILE '.codex\sessions'
@@ -623,7 +718,12 @@ function Update-CodexPrematureSessionState {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $script:CodexPlusPrematurePending.Remove($path); continue }
         $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
         if (-not $file -or $file.Extension -ne '.jsonl') { continue }
-        $sessionRecords = @(Get-Content -LiteralPath $file.FullName -Tail 12 -ErrorAction SilentlyContinue | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
+        $rawRecords = if ($file.Length -gt 65536) {
+            Get-CodexFastTailLines -Path $file.FullName -MaxLines 12
+        } else {
+            Get-Content -LiteralPath $file.FullName -Tail 12 -ErrorAction SilentlyContinue
+        }
+        $sessionRecords = @($rawRecords | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } })
         $last = @($sessionRecords | Where-Object { $_ -and $_.type -ne 'session_meta' -and $_.payload -and $_.payload.type -ne 'thread_settings_applied' } | Select-Object -Last 1)
         if ($last.Count -eq 0) { continue }
         $payload = $last[0].payload
@@ -636,7 +736,7 @@ function Update-CodexPrematureSessionState {
             continue
         }
         $project = if ($payload.cwd) { Split-Path -Leaf ([string]$payload.cwd) } else { 'unknown' }
-        $sessionId = if ($file.BaseName -match '(?<id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { $Matches.id } else { $file.BaseName }
+        $sessionId = Get-CodexSessionIdFromPath -Path $file.FullName
         $recordActivity = $null
         if ($last[0].timestamp) {
             try { $recordActivity = [DateTime]::Parse([string]$last[0].timestamp).ToUniversalTime() } catch { $recordActivity = $null }
@@ -865,6 +965,61 @@ $form.AcceptButton = $button
     } catch { }
 }
 
+function Show-CodexUsageLimitScheduledAlert {
+    param(
+        [Parameter(Mandatory)]$Alert,
+        [Parameter(Mandatory)][string]$Message
+    )
+    $fullMessage = @"
+Usage limit reached
+$Message
+
+Name: $($Alert.name)
+Session: $($Alert.session)
+"@
+    $popupScript = @'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$form = New-Object Windows.Forms.Form
+$form.Text = 'Codex Plus usage limit'
+$form.Size = New-Object Drawing.Size(620, 250)
+$form.StartPosition = 'CenterScreen'
+$form.TopMost = $true
+$form.MinimizeBox = $false
+$form.MaximizeBox = $false
+$form.FormBorderStyle = 'FixedDialog'
+$form.BackColor = [Drawing.Color]::White
+$label = New-Object Windows.Forms.Label
+$label.Text = __CODEX_MESSAGE__
+$label.Dock = 'Fill'
+$label.Padding = New-Object Windows.Forms.Padding(18)
+$label.Font = New-Object Drawing.Font('Segoe UI', 10)
+$label.ForeColor = [Drawing.Color]::FromArgb(17, 24, 39)
+$label.AutoSize = $false
+$label.Height = 155
+$form.Controls.Add($label)
+$button = New-Object Windows.Forms.Button
+$button.Text = 'Dismiss'
+$button.Width = 100
+$button.Height = 32
+$button.Left = 490
+$button.Top = 165
+$button.Add_Click({ $form.Close() })
+$form.Controls.Add($button)
+$form.AcceptButton = $button
+[void]$form.ShowDialog()
+'@
+    $popupScript = $popupScript.Replace('__CODEX_MESSAGE__', ($fullMessage | ConvertTo-Json -Compress))
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($popupScript))
+    try {
+        $alertProc = Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$encoded) -PassThru -ErrorAction SilentlyContinue
+        if ($alertProc) {
+            if (-not $script:CodexPlusActiveAlertProcesses) { $script:CodexPlusActiveAlertProcesses = [Collections.ArrayList]::new() }
+            [void]$script:CodexPlusActiveAlertProcesses.Add([int]$alertProc.Id)
+        }
+    } catch { }
+}
+
 function Stop-CodexAlertProcesses {
     if ($script:CodexPlusActiveAlertProcesses) {
         foreach ($pidVal in @($script:CodexPlusActiveAlertProcesses)) {
@@ -908,7 +1063,12 @@ function Get-CodexLatestRateLimitSummary {
     # Usage refreshes inspect only the newest changed session and its last
     # ten JSONL records. Keep the previous usage cache when no token_count is
     # present in that bounded window.
-    foreach ($line in Get-Content -LiteralPath $latest.FullName -Tail 10 -ErrorAction SilentlyContinue) {
+    $tailLines = if ($latest.Length -gt 65536) {
+        Get-CodexFastTailLines -Path $latest.FullName -MaxLines 10
+    } else {
+        Get-Content -LiteralPath $latest.FullName -Tail 10 -ErrorAction SilentlyContinue
+    }
+    foreach ($line in $tailLines) {
         try { $obj = $line | ConvertFrom-Json } catch { continue }
         $payload = if ($obj.payload -is [pscustomobject]) { $obj.payload } elseif ($obj.event_msg -is [pscustomobject]) { $obj.event_msg } else { $null }
         if ($payload -and $payload.rate_limits -and $payload.rate_limits.primary) {
@@ -1019,6 +1179,9 @@ public static class CodexPlusNativeWindows {
     private static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+
+    [DllImport("user32.dll")]
     private static extern bool IsZoomed(IntPtr hWnd);
 
     [DllImport("user32.dll")]
@@ -1032,7 +1195,13 @@ public static class CodexPlusNativeWindows {
         EnumWindows((hWnd, lParam) => {
             uint ownerProcessId;
             GetWindowThreadProcessId(hWnd, out ownerProcessId);
-            if (ownerProcessId == (uint)processId && IsWindowVisible(hWnd)) {
+            // Chromium renders native select/menu surfaces as visible owned
+            // top-level popup windows. They share the Codex process, but they
+            // are not application windows and must never be maximized or
+            // treated as evidence that a Codex window is still open.
+            const uint GW_OWNER = 4;
+            bool isUnownedAppWindow = GetWindow(hWnd, GW_OWNER) == IntPtr.Zero;
+            if (ownerProcessId == (uint)processId && IsWindowVisible(hWnd) && isUnownedAppWindow) {
                 handles.Add(hWnd);
             }
             return true;
@@ -1209,6 +1378,7 @@ function Start-CodexNativeWindowEventWatcher {
         Add-Type @'
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -1289,6 +1459,7 @@ public sealed class CodexPlusWindowEventWatcher : IDisposable {
 
     private readonly ConcurrentQueue<object> _queue;
     private readonly EventWaitHandle _signal;
+    private readonly ConcurrentDictionary<int, byte> _watchedProcessIds = new ConcurrentDictionary<int, byte>();
     private readonly ManualResetEventSlim _ready = new ManualResetEventSlim(false);
     private readonly WinEventDelegate _callback;
     private Thread _thread;
@@ -1300,6 +1471,17 @@ public sealed class CodexPlusWindowEventWatcher : IDisposable {
         _queue = queue;
         _signal = signal;
         _callback = OnWindowEvent;
+    }
+
+    public void AddWatchedProcessId(int processId) {
+        if (processId > 0) {
+            _watchedProcessIds.TryAdd(processId, 0);
+        }
+    }
+
+    public void RemoveWatchedProcessId(int processId) {
+        byte dummy;
+        _watchedProcessIds.TryRemove(processId, out dummy);
     }
 
     public void Start() {
@@ -1332,6 +1514,22 @@ public sealed class CodexPlusWindowEventWatcher : IDisposable {
         if (hwnd == IntPtr.Zero || idChild != ChildIdSelf) return;
         uint processId;
         GetWindowThreadProcessId(hwnd, out processId);
+        if (processId == 0) return;
+        if (_watchedProcessIds.Count > 0) {
+            if (!_watchedProcessIds.ContainsKey((int)processId)) return;
+        } else {
+            try {
+                using (var proc = Process.GetProcessById((int)processId)) {
+                    string name = proc.ProcessName;
+                    if (name.IndexOf("ChatGPT", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        name.IndexOf("Codex", StringComparison.OrdinalIgnoreCase) < 0) {
+                        return;
+                    }
+                }
+            } catch {
+                return;
+            }
+        }
         _queue.Enqueue(new CodexPlusWindowEvent("native-window-event", (int)eventType, hwnd.ToInt64(), (int)processId, idObject, idChild));
         _signal.Set();
     }
