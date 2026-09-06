@@ -1518,6 +1518,45 @@ Assert-Equal 0 $interruptedAlerts.Count 'A user-aborted session should not produ
     Update-CodexPrematureSessionState -Paths @($completedSessionPath)
     Assert-True ($null -eq $script:CodexPlusPrematurePending[$completedSessionPath]) 'Trailing session metadata must not revive a completed session as a watchdog candidate.'
     Assert-Equal 0 @($script:CodexPlusPrematurePending.Keys | Where-Object { $_ -eq $completedSessionPath }).Count 'Completed sessions with trailing metadata should remain absent from pending watchdog state.'
+
+    $lateItemSessionId = '019fe0b7-f7ad-78e3-81aa-f6e581da20ba'
+    $lateItemSessionPath = Join-Path $tmpPrematureSessionRoot ".codex\sessions\2026\08\08\rollout-2026-08-08T12-39-00-$lateItemSessionId.jsonl"
+    @(
+        (@{ type='session_meta'; payload=@{ id=$lateItemSessionId; cwd='C:\Users\Noam\Documents\code\codex-plus' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$staleTimestamp; payload=@{ type='task_started'; turn_id='turn-late-item-id' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$staleTimestamp; payload=@{ type='task_complete'; turn_id='turn-late-item-id' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$staleTimestamp; payload=@{ type='item_completed'; turn_id='turn-late-item-id'; item=@{ type='CommandExecution'; id='late-command-id' } } } | ConvertTo-Json -Depth 8 -Compress)
+    ) | Set-Content -LiteralPath $lateItemSessionPath -Encoding UTF8
+    Update-CodexPrematureSessionState -Paths @($lateItemSessionPath)
+    Assert-True ($null -eq $script:CodexPlusPrematurePending[$lateItemSessionPath]) 'A delayed item completion after task_complete must not revive a completed session.'
+    $lateItemDiagnostic = Get-CodexSessionDiagnostic -Path $lateItemSessionPath
+    Assert-True $lateItemDiagnostic.active_turn_terminal 'Session diagnostics should retain terminal state when a late item follows task_complete.'
+    Assert-Equal 'late-command-id' $lateItemDiagnostic.record_id 'Session diagnostics should report nested item ids.'
+    Assert-Equal 0 @(Get-CodexPrematureSessionAlerts | Where-Object { $_.path -eq $lateItemSessionPath }).Count 'A delayed item completion after task_complete must not trigger a watchdog alert.'
+
+    $finalItemSessionId = '019fe0b7-f7ad-78e3-81aa-f6e581da20bb'
+    $finalItemSessionPath = Join-Path $tmpPrematureSessionRoot ".codex\sessions\2026\08\08\rollout-2026-08-08T12-40-00-$finalItemSessionId.jsonl"
+    @(
+        (@{ type='session_meta'; payload=@{ id=$finalItemSessionId; cwd='C:\Users\Noam\Documents\code\codex-plus' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$staleTimestamp; payload=@{ type='task_started'; turn_id='turn-final-item-id' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$staleTimestamp; payload=@{ type='item_completed'; turn_id='turn-final-item-id'; item=@{ type='AgentMessage'; id='final-message-id'; phase='final_answer' } } } | ConvertTo-Json -Depth 8 -Compress)
+    ) | Set-Content -LiteralPath $finalItemSessionPath -Encoding UTF8
+    Update-CodexPrematureSessionState -Paths @($finalItemSessionPath)
+    Assert-True ($null -eq $script:CodexPlusPrematurePending[$finalItemSessionPath]) 'A final AgentMessage item_completed must be treated as a terminal event.'
+    $finalItemDiagnostic = Get-CodexSessionDiagnostic -Path $finalItemSessionPath
+    Assert-True $finalItemDiagnostic.active_turn_terminal 'Final item_completed diagnostics should mark the turn terminal.'
+    Assert-Equal 0 @(Get-CodexPrematureSessionAlerts | Where-Object { $_.path -eq $finalItemSessionPath }).Count 'A final item_completed must not trigger a watchdog alert.'
+
+    $intermediateItemSessionId = '019fe0b7-f7ad-78e3-81aa-f6e581da20bc'
+    $intermediateItemSessionPath = Join-Path $tmpPrematureSessionRoot ".codex\sessions\2026\08\08\rollout-2026-08-08T12-41-00-$intermediateItemSessionId.jsonl"
+    @(
+        (@{ type='session_meta'; payload=@{ id=$intermediateItemSessionId; cwd='C:\Users\Noam\Documents\code\codex-plus' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$staleTimestamp; payload=@{ type='task_started'; turn_id='turn-intermediate-item-id' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$staleTimestamp; payload=@{ type='item_completed'; turn_id='turn-intermediate-item-id'; item=@{ type='CommandExecution'; id='intermediate-command-id' } } } | ConvertTo-Json -Depth 8 -Compress)
+    ) | Set-Content -LiteralPath $intermediateItemSessionPath -Encoding UTF8
+    Update-CodexPrematureSessionState -Paths @($intermediateItemSessionPath)
+    Assert-True ($null -ne $script:CodexPlusPrematurePending[$intermediateItemSessionPath]) 'An intermediate CommandExecution item_completed must not be treated as a terminal event.'
+    Assert-Equal 1 @(Get-CodexPrematureSessionAlerts | Where-Object { $_.path -eq $intermediateItemSessionPath }).Count 'An intermediate item_completed should remain eligible for a watchdog alert.'
 } finally {
     $env:USERPROFILE = $oldUserProfileForPrematureSession
     if (Test-Path -LiteralPath $tmpPrematureSessionRoot) { Remove-Item -LiteralPath $tmpPrematureSessionRoot -Recurse -Force }

@@ -491,6 +491,17 @@ function Get-CodexSessionIdFromPath {
     return $baseName
 }
 
+function Test-CodexTerminalPayload {
+    param([Parameter(Mandatory)]$Payload)
+    if ($Payload.type -in @('task_complete', 'turn_aborted')) { return $true }
+    return (
+        $Payload.type -eq 'item_completed' -and
+        $Payload.item -and
+        $Payload.item.type -eq 'AgentMessage' -and
+        $Payload.item.phase -eq 'final_answer'
+    )
+}
+
 function Get-CodexSessionDiagnostic {
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
@@ -501,6 +512,8 @@ function Get-CodexSessionDiagnostic {
     $turnId = ''
     $last = $null
     $lineNumber = 0
+    $latestTaskStartedTurnId = ''
+    $latestTaskHasTerminalEvent = $false
     try {
         foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop) {
             $lineNumber++
@@ -514,6 +527,15 @@ function Get-CodexSessionDiagnostic {
             if ($payload -and $payload.turn_id) { $turnId = [string]$payload.turn_id }
             $payloadType = if ($payload -and $payload.type) { [string]$payload.type } else { '' }
             $recordType = if ($record.type) { [string]$record.type } else { '' }
+            if ($payloadType -eq 'task_started') {
+                $latestTaskStartedTurnId = if ($payload.turn_id) { [string]$payload.turn_id } else { '' }
+                $latestTaskHasTerminalEvent = $false
+            } elseif (Test-CodexTerminalPayload -Payload $payload) {
+                $terminalTurnId = if ($payload.turn_id) { [string]$payload.turn_id } else { '' }
+                if (-not $latestTaskStartedTurnId -or -not $terminalTurnId -or $terminalTurnId -eq $latestTaskStartedTurnId) {
+                    $latestTaskHasTerminalEvent = $true
+                }
+            }
             if ($recordType -in @('session_meta') -or $payloadType -eq 'thread_settings_applied') { continue }
             $last = [pscustomobject]@{
                 line = $lineNumber
@@ -521,7 +543,7 @@ function Get-CodexSessionDiagnostic {
                 record_type = $recordType
                 payload_type = $payloadType
                 payload_name = if ($payload -and $payload.name) { [string]$payload.name } else { '' }
-                record_id = if ($payload -and $payload.id) { [string]$payload.id } elseif ($record.id) { [string]$record.id } else { '' }
+                record_id = if ($payload -and $payload.id) { [string]$payload.id } elseif ($payload -and $payload.item -and $payload.item.id) { [string]$payload.item.id } elseif ($record.id) { [string]$record.id } else { '' }
                 error_message = if ($payload -and $payload.error -and $payload.error.message) { [string]$payload.error.message } else { '' }
                 error_code = if ($payload -and $payload.error -and $payload.error.codex_error_info) { [string]$payload.error.codex_error_info } else { '' }
             }
@@ -542,6 +564,7 @@ function Get-CodexSessionDiagnostic {
         error_message = $last.error_message
         error_code = $last.error_code
         shell_error = [bool]($last.error_message -or $last.error_code)
+        active_turn_terminal = $latestTaskHasTerminalEvent
     }
 }
 
@@ -651,14 +674,14 @@ function Test-CodexGoalContinuationSequence {
     # A terminal event after this task start means the continuation already
     # ended, so it should not suppress a later diagnostic.
     for ($index = $taskStartedIndex + 1; $index -lt $usable.Count; $index++) {
-        if ($usable[$index].type -eq 'event_msg' -and $usable[$index].payload.type -in @('task_complete', 'turn_aborted')) {
+        if ($usable[$index].type -eq 'event_msg' -and (Test-CodexTerminalPayload -Payload $usable[$index].payload)) {
             return $false
         }
     }
 
     $lastTerminalBeforeTask = -1
     for ($index = 0; $index -lt $taskStartedIndex; $index++) {
-        if ($usable[$index].type -eq 'event_msg' -and $usable[$index].payload.type -in @('task_complete', 'turn_aborted')) {
+        if ($usable[$index].type -eq 'event_msg' -and (Test-CodexTerminalPayload -Payload $usable[$index].payload)) {
             $lastTerminalBeforeTask = $index
         }
     }
@@ -740,6 +763,13 @@ function Update-CodexPrematureSessionState {
         if ($last.Count -eq 0) { continue }
         $payload = $last[0].payload
         if (-not $payload) { continue }
+        $diagnostic = Get-CodexSessionDiagnostic -Path $file.FullName
+        if ($diagnostic -and $diagnostic.active_turn_terminal) {
+            # A delayed item_completed record can be appended after the terminal
+            # event. Do not let that late record revive a completed turn.
+            $script:CodexPlusPrematurePending.Remove($path)
+            continue
+        }
         if (Test-CodexGoalContinuationSequence -Records $sessionRecords) {
             # Goal continuations can spend several minutes reconnecting before
             # the first assistant event is appended. That is expected waiting,
@@ -779,7 +809,7 @@ function Update-CodexPrematureSessionState {
             }
             continue
         }
-        if ($payload.type -in @('task_complete', 'turn_aborted') -or (Test-CodexUserInputRequest -Payload $payload)) {
+        if ((Test-CodexTerminalPayload -Payload $payload) -or (Test-CodexUserInputRequest -Payload $payload)) {
             $script:CodexPlusPrematurePending.Remove($path)
             continue
         }
@@ -814,6 +844,10 @@ function Get-CodexPrematureSessionAlerts {
         if (-not $pending) { continue }
         $diagnostic = Get-CodexSessionDiagnostic -Path $path
         if (-not $diagnostic) { continue }
+        if ($diagnostic.active_turn_terminal) {
+            $script:CodexPlusPrematurePending.Remove($path)
+            continue
+        }
         if ($diagnostic.record_type -eq 'response_item' -and $diagnostic.last_type -eq 'reasoning') {
             $script:CodexPlusPrematurePending.Remove($path)
             continue
@@ -872,7 +906,7 @@ Last event: $($Alert.last_type)
 Record: line $($Alert.record_line), $($Alert.record_type), id $($Alert.record_id)
 Record timestamp: $($Alert.record_timestamp)
 Age: $($Alert.age_seconds) seconds
-Triggered by: No new session row was written for at least 120 seconds after a turn started, and the session had no task_complete or turn_aborted event.
+Triggered by: No new session row was written for at least 120 seconds after a turn started, and the session had no task_complete, turn_aborted, or final item_completed event.
 "@
     $popupScript = @'
 Add-Type -AssemblyName System.Windows.Forms
@@ -914,9 +948,9 @@ $form.AcceptButton = $button
             [void]$script:CodexPlusActiveAlertProcesses.Add([int]$alertProc.Id)
         }
     } catch { }
-    $literal = (@{ name=$Alert.name; session=$Alert.session; turn=$Alert.turn; project=$Alert.project; path=$Alert.path; last_type=$Alert.last_type; age_seconds=$Alert.age_seconds; trigger='A new turn started after monitor startup and remained without task_complete or turn_aborted for at least 120 seconds.' } | ConvertTo-Json -Compress).Replace('\\', '\\\\').Replace('`"', '\\`"')
+    $literal = (@{ name=$Alert.name; session=$Alert.session; turn=$Alert.turn; project=$Alert.project; path=$Alert.path; last_type=$Alert.last_type; age_seconds=$Alert.age_seconds; trigger='A new turn started after monitor startup and remained without task_complete, turn_aborted, or final item_completed for at least 120 seconds.' } | ConvertTo-Json -Compress).Replace('\\', '\\\\').Replace('`"', '\\`"')
     $script:CodexPlusPrematureAlertPayload = $literal
-    $trigger = if ($Alert.shell_error) { 'The terminal task_complete event contained an error.' } else { 'A new turn started after monitor startup and remained without task_complete or turn_aborted for at least 120 seconds.' }
+    $trigger = if ($Alert.shell_error) { 'The terminal task_complete event contained an error.' } else { 'A new turn started after monitor startup and remained without task_complete, turn_aborted, or final item_completed for at least 120 seconds.' }
     $script:CodexPlusPrematureAlertPayload = (@{ name=$Alert.name; session=$Alert.session; turn=$Alert.turn; project=$Alert.project; cwd=$Alert.cwd; path=$Alert.path; last_type=$Alert.last_type; record_line=$Alert.record_line; record_timestamp=$Alert.record_timestamp; record_id=$Alert.record_id; record_type=$Alert.record_type; age_seconds=$Alert.age_seconds; shell_error=$Alert.shell_error; error_message=$Alert.error_message; error_code=$Alert.error_code; trigger=$trigger } | ConvertTo-Json -Compress).Replace('\\', '\\\\').Replace('`"', '\\\`"')
 }
 
