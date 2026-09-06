@@ -28,7 +28,6 @@ function Install-CodexRtlRuntimeFiles {
         'src/codex/payload-bundle.ps1',
         'src/codex/activity-onboarding-hider.ps1',
         'src/codex/context-badge.ps1',
-        'src/codex/full-access-reminder-hider.ps1',
         'src/codex/split-model-effort-selector.ps1',
         'src/codex/project-selector-guard.ps1',
         'src/codex/sidebar-paging.ps1',

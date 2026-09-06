@@ -1316,11 +1316,6 @@ Assert-True ($newChatPayload.Contains('onSelectModel')) 'Composer new-chat butto
 Assert-True ($newChatPayload.Contains('onSelectReasoningEffort')) 'Composer new-chat button should restore the original effort through the live selector controller.'
 Assert-True ($newChatPayload.Contains('window.setInterval(restorePendingNewChatContext, RESTORE_POLL_INTERVAL_MS)')) 'Composer new-chat button should keep retrying restoration until the new chat settles.'
 Assert-True ($newChatPayload.Contains('RESTORE_TIMEOUT_MS')) 'Composer new-chat button should abandon stale restore work after a bounded timeout.'
-$reminderHiderPayload = Get-CodexFullAccessReminderHiderPayload
-Assert-True ($reminderHiderPayload.Contains('record.addedNodes')) 'Reminder hiding should scan only newly added mutation subtrees.'
-Assert-True ($reminderHiderPayload.Contains('createTreeWalker')) 'Reminder hiding should use a linear text-node walk instead of repeatedly reading nested container text.'
-Assert-True ($reminderHiderPayload.Contains('normalize(textNode.nodeValue)')) 'Reminder hiding should avoid layout-forcing innerText reads.'
-Assert-True (-not ($reminderHiderPayload.Contains('element.innerText'))) 'Reminder hiding should never force layout for every element after a composer mutation.'
 $newWindowPayload = Get-CodexNewWindowButtonPayload
 $activeNewWindowPayload = [regex]::Replace($newWindowPayload, '/\*[\s\S]*?\*/', '')
 Assert-True ($newWindowPayload.Contains('data-codex-plus-shared-window-button')) 'New window payload should expose a dedicated shared-window marker.'

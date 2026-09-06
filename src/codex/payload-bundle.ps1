@@ -5,7 +5,6 @@ function Get-CodexPlusPayloadBundle {
         Get-CodexRtlPayload
         Get-CodexRtlPayloadPlan
         Get-CodexContextBadgePayload
-        Get-CodexFullAccessReminderHiderPayload
         Get-CodexActivityOnboardingHiderPayload
         Get-CodexSplitModelEffortSelectorPayload
         Get-CodexProjectSelectorGuardPayload

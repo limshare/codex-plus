@@ -1,6 +1,11 @@
 function Get-CodexRtlPayload {
     @'
 (function () {
+  const usageStatusStyle = document.createElement('style');
+  usageStatusStyle.id = 'codex-plus-hide-usage-status-css';
+  usageStatusStyle.textContent = 'section[role="status"]:has(button[aria-label="Usage details"]){display:none!important}';
+  (document.head || document.documentElement).appendChild(usageStatusStyle);
+
   if (window.__CODEX_RTL_FIX_CODEX && window.__CODEX_RTL_FIX_CODEX.observer) {
     return;
   }
@@ -566,7 +571,6 @@ function Get-CodexPlusPayloadBundle {
         Get-CodexRtlPayload
         Get-CodexRtlPayloadPlan
         Get-CodexContextBadgePayload
-        Get-CodexFullAccessReminderHiderPayload
         Get-CodexSplitModelEffortSelectorPayload
         Get-CodexProjectSelectorGuardPayload
         Get-CodexSidebarPagingPayload
