@@ -636,9 +636,7 @@ Assert-Equal 'Plus Codex - 20% used · resets in 3 hours, 50% passed' (Format-Co
 $weeklyWindow = [pscustomobject]@{ used_percent = 32; window_minutes = 10080; resets_at = $sevenDayReset }
 $fiveHourWindow = [pscustomobject]@{ used_percent = 5; window_minutes = 300; resets_at = $fiveHourReset }
 Assert-Equal 'Plus Codex - 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -Now $fixedNow) 'Weekly-only mode should preserve the original single-window title.'
-Assert-Equal 'Plus Codex - 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -SecondaryWindow $fiveHourWindow -Now $fixedNow) 'The top bar should hide the five-hour reset when the weekly window is also available.'
-Assert-Equal 'Plus Codex - 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $fiveHourWindow -SecondaryWindow $weeklyWindow -Now $fixedNow) 'The top bar should select the weekly window regardless of API ordering.'
-Assert-Equal 'Plus Codex' (Format-CodexUsageWindowsTitle -PrimaryWindow $fiveHourWindow -Now $fixedNow) 'The top bar should not fall back to showing the hidden five-hour reset.'
+Assert-Equal 'Plus Codex - 5h: 5% used · resets in 5 hours, 0% passed | Weekly: 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -SecondaryWindow $fiveHourWindow -Now $fixedNow) 'Five-hour mode should show both windows in duration order even when the API order is reversed.'
 
 $script:MockCodexProcesses = @(
     [pscustomobject]@{

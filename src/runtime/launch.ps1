@@ -439,14 +439,26 @@ function Format-CodexUsageWindowsTitle {
     })
     if ($windows.Count -eq 0) { return 'Plus Codex' }
 
-    $weeklyWindow = @($windows | Where-Object {
-        $null -eq $_.window_minutes -or [int]$_.window_minutes -eq 10080
-    } | Select-Object -First 1)
-    if ($weeklyWindow.Count -eq 0) { return 'Plus Codex' }
+    if ($windows.Count -eq 1) {
+        $windowMinutes = if ($null -ne $windows[0].window_minutes) { [int]$windows[0].window_minutes } else { 10080 }
+        return Format-CodexUsageWindowTitle -UsedPercent ([double]$windows[0].used_percent) -ResetsAt ([long]$windows[0].resets_at) -WindowMinutes $windowMinutes -Now $Now
+    }
 
-    $weekly = $weeklyWindow[0]
-    $windowMinutes = if ($null -ne $weekly.window_minutes) { [int]$weekly.window_minutes } else { 10080 }
-    return Format-CodexUsageWindowTitle -UsedPercent ([double]$weekly.used_percent) -ResetsAt ([long]$weekly.resets_at) -WindowMinutes $windowMinutes -Now $Now
+    $details = @($windows | Sort-Object @{ Expression = {
+        if ($null -ne $_.window_minutes) { [int]$_.window_minutes } else { [int]::MaxValue }
+    } } | ForEach-Object {
+        $windowMinutes = if ($null -ne $_.window_minutes) { [int]$_.window_minutes } else { 10080 }
+        $label = if ($windowMinutes -eq 300) {
+            '5h'
+        } elseif ($windowMinutes -eq 10080) {
+            'Weekly'
+        } else {
+            "${windowMinutes}m"
+        }
+        $detail = Format-CodexUsageWindowDetail -UsedPercent ([double]$_.used_percent) -ResetsAt ([long]$_.resets_at) -WindowMinutes $windowMinutes -Now $Now
+        "${label}: $detail"
+    })
+    return 'Plus Codex - ' + ($details -join ' | ')
 }
 
 $script:CodexPlusRateLimitTitleCache = $null
