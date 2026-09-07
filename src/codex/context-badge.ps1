@@ -1,6 +1,10 @@
 function Get-CodexContextBadgePayload {
     @'
 (function () {
+  const usageStatusStyle = document.createElement('style');
+  usageStatusStyle.textContent = 'section[role="status"]:has(button[aria-label="Usage details"]){display:none!important}';
+  (document.head || document.documentElement).appendChild(usageStatusStyle);
+
   const BADGE_ID = 'data-codex-plus-context-badge';
   const OPEN_ELSEWHERE_HIDE_STYLE_ID = 'codex-plus-open-elsewhere-hide-style';
   const OPEN_ELSEWHERE_TITLE = 'This is open in another app';
