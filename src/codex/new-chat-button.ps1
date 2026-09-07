@@ -17,7 +17,7 @@ function Get-CodexNewChatButtonPayload {
   const UTILITY_BAR_STORAGE_KEY = 'codex-plus-composer-utility-bars-v6';
   const PENDING_CONTEXT_STORAGE_KEY = 'codex-plus-new-chat-pending-context-v1';
   const MAX_STORED_UTILITY_BARS = 50;
-  const PERSISTENT_UTILITY_BAR_BACKGROUND = 'var(--background-token-main-surface-secondary, #f7f7f7)';
+  const PERSISTENT_UTILITY_BAR_BACKGROUND = '#f1f1f1';
   const RESTORE_TIMEOUT_MS = 15000;
   const RESTORE_POLL_INTERVAL_MS = 120;
   let pendingUtilityBarSnapshot = '';
@@ -323,6 +323,49 @@ function Get-CodexNewChatButtonPayload {
     bar.style.background = PERSISTENT_UTILITY_BAR_BACKGROUND;
     bar.style.opacity = '1';
     bar.style.backdropFilter = 'none';
+  }
+
+  function styleNativeUtilityBar(root) {
+    if (!isElement(root)) return;
+    const rail = root.querySelector('[data-composer-rail]');
+    const row = findComposerUtilityBarRow(root);
+    [rail, row].filter(isElement).forEach((surface) => {
+      surface.style.background = PERSISTENT_UTILITY_BAR_BACKGROUND;
+      surface.style.borderTopLeftRadius = '32px';
+      surface.style.borderTopRightRadius = '32px';
+      surface.style.borderBottomLeftRadius = '0px';
+      surface.style.borderBottomRightRadius = '0px';
+    });
+  }
+
+  function styleFlatComposerSurface(root) {
+    if (!isElement(root)) return;
+
+    // The native composer keeps its visible surface on the layout body rather
+    // than on the root marker. Keep the utility row and composer as one flat
+    // surface by removing the rounded corners and inter-row outline while
+    // preserving a flat frame around the composer itself.
+    const layoutRoot = root.querySelector('[data-composer-radius-variant]');
+    const layoutBody = layoutRoot?.querySelector(':scope > [data-composer-layout="multiline"]');
+    styleNativeUtilityBar(root);
+    root.style.border = '1px solid rgba(0, 0, 0, 0.12)';
+    root.style.borderRadius = '32px 32px 0px 0px';
+    root.style.overflow = 'visible';
+    if (layoutRoot) {
+      layoutRoot.style.gap = '0px';
+      layoutRoot.style.borderRadius = '0px';
+      layoutRoot.style.borderTopLeftRadius = '0px';
+      layoutRoot.style.borderTopRightRadius = '0px';
+      layoutRoot.style.border = '0px';
+      layoutRoot.style.boxShadow = '0 2px 8px 0 rgba(0, 0, 0, 0.04), 0 4px 80px 8px rgba(0, 0, 0, 0.024)';
+    }
+    if (!layoutBody) return;
+
+    layoutBody.style.borderRadius = '0px';
+    layoutBody.style.borderTopLeftRadius = '0px';
+    layoutBody.style.borderTopRightRadius = '0px';
+    layoutBody.style.border = '0px';
+    layoutBody.style.boxShadow = 'none';
   }
 
   function createPersistentUtilityBarSnapshot(wrapper) {
@@ -1199,6 +1242,8 @@ function Get-CodexNewChatButtonPayload {
     syncSelectedThreadFromDom();
     const root = findComposerRoot();
     if (!root) return;
+
+    styleFlatComposerSurface(root);
 
     const accessRow = findComposerAccessRow();
     if (accessRow) {

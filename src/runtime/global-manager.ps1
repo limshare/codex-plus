@@ -14,8 +14,47 @@ function Get-CodexPlusManagerLogPath {
     Join-Path (Get-CodexRtlRuntimeRoot) 'manager.log'
 }
 
+function Get-CodexPlusManagerPreviousLogPath {
+    Join-Path (Get-CodexRtlRuntimeRoot) 'manager.log.old'
+}
+
+function Rotate-CodexPlusManagerLog {
+    param([Parameter(Mandatory)][string]$LogPath)
+
+    $previousLogPath = Get-CodexPlusManagerPreviousLogPath
+    $result = [ordered]@{
+        status = 'created'
+        previous_log_path = $previousLogPath
+        error = $null
+    }
+    try {
+        $directory = Split-Path -Parent $LogPath
+        New-Item -ItemType Directory -Force -Path $directory | Out-Null
+        if (Test-Path -LiteralPath $previousLogPath) {
+            Remove-Item -LiteralPath $previousLogPath -Force -ErrorAction Stop
+        }
+        if (Test-Path -LiteralPath $LogPath) {
+            Move-Item -LiteralPath $LogPath -Destination $previousLogPath -Force -ErrorAction Stop
+            $result.status = 'rotated'
+        }
+        New-Item -ItemType File -Force -Path $LogPath | Out-Null
+    } catch {
+        $result.status = 'rotation-error'
+        $result.error = $_.Exception.Message
+        try {
+            if (-not (Test-Path -LiteralPath $LogPath)) {
+                New-Item -ItemType File -Force -Path $LogPath | Out-Null
+            }
+        } catch {
+            $result.status = 'rotation-and-create-error'
+            $result.error = '{0}; create-current-log: {1}' -f $result.error, $_.Exception.Message
+        }
+    }
+    [pscustomobject]$result
+}
+
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.05.3'
+    '2026.09.07.1'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -162,6 +201,15 @@ function Get-CodexPlusGlobalManagerProcesses {
 function Stop-CodexPlusGlobalManagerProcesses {
     foreach ($process in @(Get-CodexPlusGlobalManagerProcesses)) {
         try {
+            if (Get-Command -Name Write-LogToFile -ErrorAction SilentlyContinue) {
+                Write-LogToFile 'WARN' (
+                    'Codex Plus manager recovery is stopping stale manager ' +
+                    ('pid={0}; command_line={1}' -f [int]$process.ProcessId, [string]$process.CommandLine)
+                )
+            }
+        } catch {
+        }
+        try {
             Stop-Process -Id ([int]$process.ProcessId) -Force -ErrorAction Stop
         } catch {
         }
@@ -266,8 +314,12 @@ function Start-CodexPlusGlobalManager {
 
         $runtimeRoot = Get-CodexRtlRuntimeRoot
         $logPath = Get-CodexPlusManagerLogPath
+        $logRotation = Rotate-CodexPlusManagerLog -LogPath $logPath
         $runtimeVersion = Get-CodexPlusRuntimeVersion
         $runtimeFingerprint = Get-CodexPlusRuntimeFingerprint -RuntimeRoot $runtimeRoot
+        $managerProcess = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $PID) -ErrorAction SilentlyContinue
+        $managerParentProcessId = if ($managerProcess) { [int]$managerProcess.ParentProcessId } else { 0 }
+        $managerCommandLine = if ($managerProcess) { [string]$managerProcess.CommandLine } else { $null }
         $shared = [hashtable]::Synchronized(@{
             Queue = [Collections.Concurrent.ConcurrentQueue[object]]::new()
             Signal = [Threading.AutoResetEvent]::new($false)
@@ -281,7 +333,6 @@ function Start-CodexPlusGlobalManager {
         $dashboard = [pscustomobject]@{ State = 'stopped'; PowerShell = $null; Async = $null; Root = $null }
         $managerState = [pscustomobject]@{ UsageRevision = 0; UsageSource = $null; Stopping = $false }
         $script:CodexPlusGlobalUsageAuthority = $true
-        $script:CodexPlusTargetInjectionPayload = $null
         $eventCounters = @{}
         $startedAt = [DateTimeOffset]::UtcNow
 
@@ -304,17 +355,57 @@ function Start-CodexPlusGlobalManager {
             }
         }
 
-        try {
-            # Keep one easy-to-read diagnostic session. The manager is global,
-            # so every subsequent event is serialized by its coordinator loop.
-            Set-Content -LiteralPath $logPath -Encoding UTF8 -Value ([string]::Empty)
-        } catch {
-        }
-
         function Add-EventCount {
             param([string]$Name)
             if (-not $eventCounters.ContainsKey($Name)) { $eventCounters[$Name] = 0 }
             $eventCounters[$Name] = [int]$eventCounters[$Name] + 1
+        }
+
+        function Write-ManagerHeartbeat {
+            $instanceSummary = @(
+                foreach ($instance in @($instances.Values)) {
+                    [ordered]@{
+                        launcher_key = $instance.Key
+                        port = $instance.Port
+                        process_ids = @($instance.SeenProcessIds.Keys | ForEach-Object { [int]$_ })
+                        visible_window_seen = [bool]$instance.HasSeenWindow
+                        cdp_connected = [bool]$instance.CdpConnected
+                        cdp_attempt = [int]$instance.CdpAttempt
+                    }
+                }
+            )
+            Write-ManagerLog -Event 'manager-heartbeat' -Fields @{
+                uptime_seconds = [Math]::Round(([DateTimeOffset]::UtcNow - $startedAt).TotalSeconds, 1)
+                instance_count = $instances.Count
+                instances = $instanceSummary
+                scheduled_task_count = $scheduled.Count
+                event_counters = $eventCounters
+            }
+            Set-ManagerTask -Key 'manager-heartbeat' -DelayMilliseconds 30000 -Kind 'manager-heartbeat' -Data $null
+        }
+
+        function Add-ProcessToManagerJob {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][int]$ProcessId
+            )
+            if ($Instance.AssignedProcessIds.ContainsKey([string]$ProcessId)) { return }
+            $assigned = $false
+            $assignmentError = $null
+            try {
+                $assigned = [bool](Add-CodexPlusProcessToJob -JobHandle $Instance.JobHandle -ProcessId $ProcessId)
+            } catch {
+                $assignmentError = $_.Exception.Message
+            }
+            $Instance.AssignedProcessIds[[string]$ProcessId] = $assigned
+            Write-ManagerLog -Event 'job-process-assignment' -Fields @{
+                launcher_key = $Instance.Key
+                port = $Instance.Port
+                process_id = $ProcessId
+                assigned = $assigned
+                assignment_error = $assignmentError
+                job_handle_zero = ($Instance.JobHandle -eq [IntPtr]::Zero)
+            }
         }
 
         function Set-ManagerTask {
@@ -487,10 +578,11 @@ try {
             $Instance.InjectingTargetIds[$TargetId] = $true
             $worker = [PowerShell]::Create()
             $workerScript = @'
-param($Shared, [string]$LauncherKey, [int]$Port, [string]$TargetId, [string]$TargetUrl, [string]$Payload, [string]$PatchScript)
+param($Shared, [string]$LauncherKey, [int]$Port, [string]$TargetId, [string]$TargetUrl, [string]$PatchScript)
 $errorMessage = $null
 try {
     . $PatchScript -SkipMain
+    $payload = Get-CodexPlusPayloadBundle
     $target = [pscustomobject]@{
         id = $TargetId
         type = 'page'
@@ -511,12 +603,8 @@ try {
     [void]$Shared.Signal.Set()
 }
 '@
-            if ([string]::IsNullOrWhiteSpace([string]$script:CodexPlusTargetInjectionPayload)) {
-                $script:CodexPlusTargetInjectionPayload = Get-CodexPlusPayloadBundle
-            }
-            $payload = $script:CodexPlusTargetInjectionPayload
             $patchScript = Join-Path $runtimeRoot 'patch.ps1'
-            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($TargetId).AddArgument($TargetUrl).AddArgument($payload).AddArgument($patchScript)
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($TargetId).AddArgument($TargetUrl).AddArgument($patchScript)
             $async = $worker.BeginInvoke()
             $Instance.InjectionWorkers[$TargetId] = [pscustomobject]@{ Worker = $worker; Async = $async }
         }
@@ -661,9 +749,7 @@ try {
             })
             foreach ($process in $matching) {
                 $Instance.SeenProcessIds[[string]$process.ProcessId] = $true
-                if ($Instance.JobHandle -and $Instance.JobHandle -ne [IntPtr]::Zero) {
-                    try { Add-CodexPlusProcessToJob -JobHandle $Instance.JobHandle -ProcessId ([int]$process.ProcessId) | Out-Null } catch { }
-                }
+                Add-ProcessToManagerJob -Instance $Instance -ProcessId ([int]$process.ProcessId)
             }
             $visible = Get-CodexVisibleProcessCount -Port $Instance.Port -LauncherKey $Instance.Key
             $windowSnapshot = @(
@@ -1160,6 +1246,7 @@ try {
                         HasSeenTarget = $false
                         HasSeenWindow = $false
                         SeenProcessIds = [hashtable]::Synchronized(@{})
+                        AssignedProcessIds = [hashtable]::Synchronized(@{})
                         InjectedTargetIds = [hashtable]::Synchronized(@{})
                         InjectingTargetIds = [hashtable]::Synchronized(@{})
                         InjectionWorkers = [hashtable]::Synchronized(@{})
@@ -1461,6 +1548,7 @@ try {
                 }
                 'refresh' { if ($instances.ContainsKey([string]$Task.Data)) { Refresh-ManagerInstance -Instance $instances[[string]$Task.Data] } }
                 'close-check' { if ($instances.ContainsKey([string]$Task.Data)) { Test-ManagerInstanceClosed -Instance $instances[[string]$Task.Data] } }
+                'manager-heartbeat' { Write-ManagerHeartbeat }
                 'cdp-retry' {
                     $key = [string]$Task.Data
                     if (-not $instances.ContainsKey($key)) { break }
@@ -1503,9 +1591,15 @@ try {
         }
 
         Write-ManagerLog -Event 'manager-start' -Fields @{
+            process_id=$PID
+            parent_process_id=$managerParentProcessId
+            command_line=$managerCommandLine
             runtime_root=$runtimeRoot
             runtime_version=$runtimeVersion
             runtime_fingerprint=$runtimeFingerprint
+            log_rotation_status=$logRotation.status
+            previous_log_path=$logRotation.previous_log_path
+            log_rotation_error=$logRotation.error
         }
         try { Stop-CodexAlertProcesses } catch { }
         Register-ManagerEvents
@@ -1524,6 +1618,7 @@ try {
         # delay the manager pipe, which would prevent renderer registration and
         # Codex Plus injection during launch.
         Set-ManagerTask -Key 'manager-idle' -DelayMilliseconds 10000 -Kind 'manager-idle' -Data $null
+        Set-ManagerTask -Key 'manager-heartbeat' -DelayMilliseconds 30000 -Kind 'manager-heartbeat' -Data $null
 
         $pipe = New-CodexPlusManagerPipeServer -Identity $identity
         $pipeWait = $pipe.BeginWaitForConnection($null, $null)
@@ -1592,6 +1687,9 @@ try {
                 event = 'manager-fatal'
                 manager_pid = $PID
                 error = $_.Exception.ToString()
+                active_instance_count = if ($instances) { $instances.Count } else { 0 }
+                scheduled_task_count = if ($scheduled) { $scheduled.Count } else { 0 }
+                event_counters = $eventCounters
             }
             Add-Content -LiteralPath (Get-CodexPlusManagerLogPath) -Encoding UTF8 -Value ($fatalEntry | ConvertTo-Json -Depth 12 -Compress)
         } catch { }
@@ -1643,6 +1741,13 @@ try {
         try { if ($ownsMutex) { $mutex.ReleaseMutex() } } catch { }
         try { $mutex.Dispose() } catch { }
         try { Stop-CodexAlertProcesses } catch { }
-        try { Write-ManagerLog -Event 'manager-stop' } catch { }
+        try {
+            Write-ManagerLog -Event 'manager-stop' -Fields @{
+                stopping_flag = if ($managerState) { [bool]$managerState.Stopping } else { $null }
+                active_instance_count = if ($instances) { $instances.Count } else { 0 }
+                scheduled_task_count = if ($scheduled) { $scheduled.Count } else { 0 }
+                event_counters = $eventCounters
+            }
+        } catch { }
     }
 }

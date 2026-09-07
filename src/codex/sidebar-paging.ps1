@@ -41,6 +41,7 @@ function Get-CodexSidebarPagingPayload {
   const COLLAPSED_ATTR = 'data-codex-plus-sidebar-collapsed';
   const THREAD_BASE_LABEL_ATTR = 'data-codex-plus-thread-base-label';
   const THREAD_TIMESTAMP_ATTR = 'data-codex-plus-thread-timestamp-label';
+  const THREAD_TIMESTAMP_GUTTER = '2.75rem';
   const NATIVE_TIMESTAMP_ELEMENT_ATTR = 'data-codex-plus-native-timestamp';
   const PROJECT_WINDOW_MARKER = 'data-codex-plus-project-window';
   const THREAD_UNREAD_INDICATOR_ATTR = 'data-codex-plus-thread-unread-indicator';
@@ -1372,6 +1373,19 @@ function Get-CodexSidebarPagingPayload {
     return status?.type === 'loading' || status?.type === 'active';
   }
 
+  function shouldHideThreadTimestamp(row) {
+    if (!row || !isThreadSidebarRow(row)) return false;
+
+    const working = row.getAttribute('data-codex-plus-thread-working') === 'true'
+      || Boolean(row.querySelector('[' + THREAD_SPINNER_ATTR + '], .animate-spin'))
+      || isWorkingThreadStatus(getReactThreadStatusState(row));
+    const unread = row.getAttribute('data-codex-plus-thread-unread') === 'true'
+      || Boolean(row.querySelector('[' + THREAD_UNREAD_INDICATOR_ATTR + ']'))
+      || Boolean(getThreadUnreadIndicator(row))
+      || getNativeThreadUnreadState(row) === true;
+    return working || unread;
+  }
+
   function getActiveThreadId() {
     const activeRow = Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'))
       .find((row) => !row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]'));
@@ -1604,7 +1618,11 @@ function Get-CodexSidebarPagingPayload {
     // dot out of the title flex row so timestamps share one right edge.
     indicator.style.position = 'absolute';
     indicator.style.top = '0px';
-    indicator.style.right = '0px';
+    // Synthetic Recents rows span the full sidebar width, while native Pinned
+    // rows keep an 8px row inset and a 4px status-slot padding. Keep the
+    // synthetic status rail 12px from the edge so its dot/spinner shares the
+    // native Pinned horizontal position.
+    indicator.style.right = '12px';
     indicator.style.left = 'auto';
     indicator.style.height = '100%';
     indicator.style.minWidth = '52px';
@@ -1647,6 +1665,9 @@ function Get-CodexSidebarPagingPayload {
     style.id = styleId;
     style.textContent = '[data-app-action-sidebar-thread-row] [class~="shrink-0"][class~="group-hover:hidden"] {'
       + 'position: absolute !important; top: 0 !important; right: 0 !important; height: 100% !important;'
+      + '}'
+      + '[' + THREAD_TIMESTAMP_ATTR + '] [data-thread-title="true"] {'
+      + 'box-sizing: border-box !important; padding-right: ' + THREAD_TIMESTAMP_GUTTER + ' !important;'
       + '}';
     (document.head || document.documentElement).appendChild(style);
   }
@@ -1709,23 +1730,30 @@ function Get-CodexSidebarPagingPayload {
       }
     }
     if (authoritativeUnread === false) {
+      row.setAttribute('data-codex-plus-thread-unread', 'false');
       if (existing) existing.remove();
       if (threadId) {
         nativeThreadUnreadStateCache.delete(threadId);
       }
+      syncThreadTimestampVisibility(row);
       return;
     }
     const cachedUnread = Boolean(threadId && nativeThreadUnreadStateCache.has(threadId));
     const hasUnread = Boolean(authoritativeUnread === true || cachedUnread);
+    row.setAttribute('data-codex-plus-thread-unread', hasUnread ? 'true' : 'false');
     if (!hasUnread) {
       if (existing) existing.remove();
+      syncThreadTimestampVisibility(row);
       return;
     }
 
     // Refreshes are frequent while the conversation catalog and native sidebar
     // reconcile. Keep the current node when the unread state is still true;
     // replacing it on every refresh causes the dot to visibly flicker.
-    if (existing && hasUnread) return;
+    if (existing && hasUnread) {
+      syncThreadTimestampVisibility(row);
+      return;
+    }
 
     const button = getSyntheticThreadButton(row);
     if (!button) return;
@@ -1738,6 +1766,7 @@ function Get-CodexSidebarPagingPayload {
     next.setAttribute(THREAD_UNREAD_INDICATOR_ATTR, 'true');
     if (existing) {
       existing.replaceWith(next);
+      syncThreadTimestampVisibility(row);
       return;
     }
 
@@ -1748,6 +1777,33 @@ function Get-CodexSidebarPagingPayload {
       button.insertBefore(next, mainContent);
     } else {
       button.appendChild(next);
+    }
+    syncThreadTimestampVisibility(row);
+  }
+
+  function syncThreadTimestampVisibility(row) {
+    if (!row) return;
+    const labelRow = row.hasAttribute('data-app-action-sidebar-project-row')
+      ? row
+      : (row.querySelector('[data-app-action-sidebar-project-row]') || row);
+    if (!isThreadSidebarRow(labelRow)) return;
+
+    const hidden = shouldHideThreadTimestamp(labelRow);
+    // Pinned unread/working rows can arrive without timestamp metadata because
+    // Codex already removed the label. They still need the original gutter so
+    // the status dot cannot overlap the title.
+    const hasTimestamp = Boolean(normalizeText(labelRow.getAttribute(THREAD_TIMESTAMP_ATTR))) || hidden;
+    for (const timestampElement of Array.from(labelRow.querySelectorAll('[' + NATIVE_TIMESTAMP_ELEMENT_ATTR + ']'))) {
+      timestampElement.hidden = hidden;
+      timestampElement.setAttribute('aria-hidden', hidden ? 'true' : 'false');
+      timestampElement.style.setProperty('display', hidden ? 'none' : '');
+    }
+    const titleElement = getThreadTitleElement(labelRow);
+    if (titleElement) {
+      // Hiding the label must not give the title the timestamp's space back:
+      // the working/unread status rail still occupies that same right edge.
+      titleElement.style.boxSizing = 'border-box';
+      titleElement.style.paddingRight = hasTimestamp ? THREAD_TIMESTAMP_GUTTER : '';
     }
   }
 
@@ -1866,7 +1922,10 @@ function Get-CodexSidebarPagingPayload {
     const workingThreadIds = getWorkingThreadIds();
     for (const row of getNativeThreadRows()) {
       const threadId = normalizeThreadId(getThreadIdForRow(row));
-      syncThreadSpinner(row, Boolean(threadId && workingThreadIds.has(threadId)), true);
+      const working = Boolean(threadId && workingThreadIds.has(threadId));
+      row.setAttribute('data-codex-plus-thread-working', working ? 'true' : 'false');
+      syncThreadSpinner(row, working, true);
+      syncThreadTimestampVisibility(row);
     }
 
     for (const row of Array.from(document.querySelectorAll('[' + SYNTHETIC_ROW_ATTR + '="threads"]'))) {
@@ -1884,6 +1943,7 @@ function Get-CodexSidebarPagingPayload {
       const button = getSyntheticThreadButton(row);
       button.classList.toggle('bg-token-list-hover-background', active);
       syncThreadSpinner(row, working, false);
+      syncThreadTimestampVisibility(row);
     }
   }
 
@@ -2358,6 +2418,11 @@ function Get-CodexSidebarPagingPayload {
       titleHost.classList.add('min-w-0', 'flex-1');
       titleHost.style.minWidth = '0';
       titleHost.style.overflow = 'hidden';
+      // Keep the modified-time label on the visual right edge regardless of
+      // the row's inherited bidi direction. Flex insertion order is not
+      // stable here: an active native row can otherwise place the timestamp
+      // on the left while an inactive row places it on the right.
+      titleHost.style.position = 'relative';
     }
   }
 
@@ -2955,6 +3020,8 @@ function Get-CodexSidebarPagingPayload {
     const timestampMs = Number((updatedMs ?? getThreadTimestampMsForRow(row)) || 0);
     const nextTimestampLabel = formatThreadModifiedTime(timestampMs);
     const nextLabel = appendThreadTimestampToLabel(nextBaseLabel, timestampMs);
+    const hideTimestamp = shouldHideThreadTimestamp(labelRow);
+    const renderedLabel = hideTimestamp ? nextBaseLabel : nextLabel;
     const currentLabel = normalizeText(textOf(titleElement) || textOf(labelRow));
     const legacyTimestampSpan = labelRow.querySelector(LEGACY_TIMESTAMP_SUFFIX_SELECTOR);
 
@@ -2976,7 +3043,7 @@ function Get-CodexSidebarPagingPayload {
       for (const duplicateTimestampElement of timestampElements) {
         duplicateTimestampElement.remove();
       }
-      const timestampText = nextTimestampLabel ? '[' + nextTimestampLabel + ']' : '';
+      const timestampText = !hideTimestamp && nextTimestampLabel ? '[' + nextTimestampLabel + ']' : '';
 
       if (timestampText && titleHost) {
         // Keep every thread timestamp clear of the native right-side status
@@ -2991,6 +3058,21 @@ function Get-CodexSidebarPagingPayload {
           timestampElement.setAttribute(NATIVE_TIMESTAMP_ELEMENT_ATTR, 'true');
           timestampElement.className = 'ms-1 inline-flex shrink-0 items-center whitespace-nowrap text-xs text-token-text-tertiary';
         }
+        timestampElement.style.position = 'absolute';
+        timestampElement.style.top = '50%';
+        timestampElement.style.transform = 'translateY(-50%)';
+        // Leave only a small edge inset in Recents. The title already reserves
+        // space for the status rail, so a full 52px offset makes the timestamp
+        // visibly drift too far left compared with Pinned and Tasks.
+        timestampElement.style.right = isSyntheticRecentRow(row) ? '12px' : '0';
+        timestampElement.style.left = 'auto';
+        timestampElement.style.marginLeft = '0';
+        timestampElement.style.marginRight = '0';
+        timestampElement.style.paddingLeft = '4px';
+        timestampElement.style.backgroundColor = 'transparent';
+        timestampElement.style.zIndex = '1';
+        titleElement.style.boxSizing = 'border-box';
+        titleElement.style.paddingRight = THREAD_TIMESTAMP_GUTTER;
         if (timestampElement.parentElement !== titleHost) {
           titleHost.appendChild(timestampElement);
         }
@@ -3001,6 +3083,11 @@ function Get-CodexSidebarPagingPayload {
         timestampElement.remove();
       }
 
+      // Keep the original right-side title gutter even while the timestamp
+      // element itself is hidden for a working or unread thread.
+      titleElement.style.boxSizing = 'border-box';
+      titleElement.style.paddingRight = nextTimestampLabel ? THREAD_TIMESTAMP_GUTTER : '';
+
       if (titleElement.textContent !== nextBaseLabel) {
         titleElement.textContent = nextBaseLabel;
       }
@@ -3010,11 +3097,11 @@ function Get-CodexSidebarPagingPayload {
       return;
     }
 
-    if (currentLabel === nextLabel && !legacyTimestampSpan) return;
+    if (currentLabel === renderedLabel && !legacyTimestampSpan) return;
 
     const directTextNode = Array.from(labelRow.childNodes).find((node) => node.nodeType === Node.TEXT_NODE && normalizeText(node.nodeValue));
     if (directTextNode) {
-      directTextNode.nodeValue = nextLabel;
+      directTextNode.nodeValue = renderedLabel;
       if (legacyTimestampSpan) {
         for (const timestampSpan of Array.from(labelRow.querySelectorAll(LEGACY_TIMESTAMP_SUFFIX_SELECTOR))) {
           timestampSpan.remove();
@@ -3023,7 +3110,7 @@ function Get-CodexSidebarPagingPayload {
       return;
     }
 
-    labelRow.textContent = nextLabel;
+    labelRow.textContent = renderedLabel;
   }
 
   function parseThreadTimestampMs(threadId) {
@@ -3427,6 +3514,20 @@ function Get-CodexSidebarPagingPayload {
       row?.hasAttribute(SYNTHETIC_ROW_ATTR)
       && row.querySelector('[' + THREAD_UNREAD_INDICATOR_ATTR + ']')
     );
+  }
+
+  function isWorkingSyntheticThreadRow(row) {
+    return Boolean(
+      row?.hasAttribute(SYNTHETIC_ROW_ATTR)
+      && (
+        row.getAttribute('data-codex-plus-thread-working') === 'true'
+        || row.querySelector('[' + THREAD_SPINNER_ATTR + ']')
+      )
+    );
+  }
+
+  function isAlwaysVisibleSyntheticThreadRow(row) {
+    return isUnreadSyntheticThreadRow(row) || isWorkingSyntheticThreadRow(row);
   }
 
   function clearPagers(root) {
@@ -4063,11 +4164,11 @@ function Get-CodexSidebarPagingPayload {
     if (sectionKey === 'threads' && sectionList.hasAttribute(SYNTHETIC_LIST_ATTR)) {
       const initialVisibleRows = rows.slice(0, visibleCount);
       const initiallyHiddenRows = rows.slice(visibleCount);
-      const unreadRows = initiallyHiddenRows.filter(isUnreadSyntheticThreadRow);
-      if (unreadRows.length > 0) {
-        const remainingHiddenRows = initiallyHiddenRows.filter((row) => !isUnreadSyntheticThreadRow(row));
-        orderedRows = [...initialVisibleRows, ...unreadRows, ...remainingHiddenRows];
-        effectiveVisibleCount = initialVisibleRows.length + unreadRows.length;
+      const alwaysVisibleRows = initiallyHiddenRows.filter(isAlwaysVisibleSyntheticThreadRow);
+      if (alwaysVisibleRows.length > 0) {
+        const remainingHiddenRows = initiallyHiddenRows.filter((row) => !isAlwaysVisibleSyntheticThreadRow(row));
+        orderedRows = [...initialVisibleRows, ...alwaysVisibleRows, ...remainingHiddenRows];
+        effectiveVisibleCount = initialVisibleRows.length + alwaysVisibleRows.length;
 
         const existingPager = sectionList.querySelector('[' + PAGER_ATTR + '="' + sectionKey + '"]');
         for (const row of orderedRows) {
@@ -4092,7 +4193,11 @@ function Get-CodexSidebarPagingPayload {
       pager = sectionList.ownerDocument.createElement('div');
       pager.setAttribute('role', 'listitem');
       pager.setAttribute(PAGER_ATTR, sectionKey);
-      pager.className = 'flex gap-1 py-1 pl-2 pr-0 after:block after:h-px after:content-[\'\'] last:after:hidden';
+      // Synthetic Recents rows keep their title content at the standard
+      // thread inset. Match that inset so Show more is flush with the rows;
+      // native project/task pagers retain their existing alignment.
+      const pagerPadding = sectionKey === 'threads' ? 'pl-6' : 'pl-2';
+      pager.className = 'flex gap-1 py-1 ' + pagerPadding + ' pr-0 after:block after:h-px after:content-[\'\'] last:after:hidden';
 
       const wrapper = sectionList.ownerDocument.createElement('div');
       wrapper.className = 'flex items-center gap-2';
@@ -4194,6 +4299,11 @@ function Get-CodexSidebarPagingPayload {
         }
         const list = spec.synthetic ? ensureSyntheticThreadsSection() : resolveSidebarSectionList(spec);
         if (!list) continue;
+
+        // Working threads must be included in the initial Recents window just
+        // like unread threads, including when the row became active since the
+        // previous reconciliation.
+        if (spec.key === 'threads') syncSyntheticThreadActiveState();
 
         if ((spec.key === 'projects' || spec.key === 'tasks') && expandNativeProjectPager(list)) {
           // The native Projects list is paged independently of our visibility
