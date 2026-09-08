@@ -93,8 +93,8 @@ try {
     $launcherKey = Get-CodexLauncherIdentity -ShortcutPath $launcherShortcutPath
     Assert-True ($launcherKey -match '^[0-9a-f]{64}$') 'Launcher identity should be a stable SHA-256 hex string.'
     Assert-Equal $launcherKey (Get-CodexLauncherIdentity -ShortcutPath $launcherShortcutPath) 'Launcher identity should be stable for the same shortcut path.'
-    Assert-Equal (Join-Path $tmpUserDataRoot 'Codex Plus\profile') (Get-CodexPlusUserDataDirectory) 'Default Codex profile path should stay shared.'
-    Assert-Equal (Join-Path $tmpUserDataRoot "Codex Plus\profile\$launcherKey") (Get-CodexPlusUserDataDirectory -LauncherKey $launcherKey) 'Launcher-specific profile path should be namespaced by launcher identity.'
+    Assert-Equal (Join-Path $tmpUserDataRoot 'Codex Plus\profile\shared') (Get-CodexPlusUserDataDirectory) 'Default Codex profile path should use the shared profile.'
+    Assert-Equal (Join-Path $tmpUserDataRoot 'Codex Plus\profile\shared') (Get-CodexPlusUserDataDirectory -LauncherKey $launcherKey) 'Codex Plus windows should use one shared Electron profile.'
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppDataForUserData
     if (Test-Path -LiteralPath $tmpUserDataRoot) {
@@ -163,6 +163,10 @@ Assert-True ($launchBody.Contains('Invoke-CodexPlusInjection -Port $port -Launch
 Assert-True (-not [bool](Get-Command -Name Watch-CodexCloseToQuit -CommandType Function -ErrorAction SilentlyContinue)) 'The retired per-window polling watchdog should not be loaded.'
 $devToolsBody = (Get-Command -Name Get-CodexDevToolsTargets -CommandType Function).ScriptBlock.ToString()
 Assert-True ($devToolsBody.Contains('ForEach-Object { $_ }')) 'Codex DevTools target enumeration should flatten multiple page targets.'
+$nativeNewWindowBody = (Get-Command -Name Open-CodexNativeNewWindow -CommandType Function).ScriptBlock.ToString()
+Assert-True ($nativeNewWindowBody.Contains("{ '/' }")) 'Shortcut launches should open the same safe home route as the working in-app New window button.'
+Assert-True (-not $nativeNewWindowBody.Contains('data-app-action-sidebar-thread-id')) 'Shortcut launches should not infer a native route from compound DOM thread keys.'
+Assert-True (-not $nativeNewWindowBody.Contains('00000000-0000-0000-0000-000000000000')) 'Shortcut launches should not fabricate a conversation id.'
 $splashIconBody = (Get-Command -Name Get-CodexLaunchSplashIcon -CommandType Function).ScriptBlock.ToString()
 Assert-True ($splashIconBody.Contains('Get-CodexIconLocation')) 'Launch splash should reuse the same icon source as the desktop launcher.'
 Assert-True ($splashIconBody.Contains('Add-Type -AssemblyName System.Drawing')) 'Launch splash icon loading should explicitly load System.Drawing before extracting icons.'
@@ -611,7 +615,7 @@ try {
     $env:LOCALAPPDATA = Join-Path $tmpScopedArgsRoot 'LocalAppData'
     $launcherKey = Get-CodexLauncherIdentity -ShortcutPath 'C:\Users\Test\Desktop\Codex Plus.lnk'
     $scopedArgs = New-CodexRtlLaunchArguments -Port 18317 -LauncherKey $launcherKey
-    Assert-True ($scopedArgs -contains "--user-data-dir=$(Get-CodexPlusUserDataDirectory -LauncherKey $launcherKey)") 'Launcher-specific launch args should include the per-shortcut user data directory.'
+    Assert-True ($scopedArgs -contains "--user-data-dir=$(Get-CodexPlusUserDataDirectory -LauncherKey $launcherKey)") 'Shared Codex Plus launch args should include the shared user data directory.'
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppDataForLaunchArgs
     if (Test-Path -LiteralPath $tmpScopedArgsRoot) {
@@ -699,8 +703,9 @@ try {
 
     $launcherKeyA = Get-CodexLauncherIdentity -ShortcutPath 'C:\Users\Test\Desktop\Scoped A.lnk'
     $launcherKeyB = Get-CodexLauncherIdentity -ShortcutPath 'C:\Users\Test\Desktop\Scoped B.lnk'
-    $profileA = Get-CodexPlusUserDataDirectory -LauncherKey $launcherKeyA
-    $profileB = Get-CodexPlusUserDataDirectory -LauncherKey $launcherKeyB
+    $sharedProfile = Get-CodexPlusUserDataDirectory -LauncherKey $launcherKeyA
+    $profileA = $sharedProfile
+    $profileB = $sharedProfile
 
     $script:MockCodexProcesses = @(
         [pscustomobject]@{

@@ -2365,6 +2365,13 @@ function Start-CodexForRtl {
                 Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $windowTitleOrdinal
                 return 'restarted'
             }
+            try {
+                if (Open-CodexNativeNewWindow -Port $Port) {
+                    return 'window-opened'
+                }
+            } catch {
+                Write-Warn "Codex shared-window request failed; keeping the existing process: $($_.Exception.Message)"
+            }
             return 'already-running'
         }
 
@@ -2394,6 +2401,48 @@ function Start-CodexForRtl {
     $windowTitleOrdinal = Get-CodexNextWindowTitleOrdinal
     Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -WindowTitleOrdinal $windowTitleOrdinal
     return 'started'
+}
+
+function Open-CodexNativeNewWindow {
+    param(
+        [Parameter(Mandatory)][int]$Port,
+        [AllowEmptyString()][string]$Path
+    )
+
+    $target = @(Get-CodexDevToolsTargets -Port $Port | Where-Object {
+        [string]$_.url -eq 'app://-/index.html'
+    } | Select-Object -First 1)
+    if ($target.Count -eq 0) {
+        throw "The shared Codex renderer was not found on port $Port."
+    }
+
+    # Match Codex's working in-app New window action. A shortcut launch opens
+    # the home route instead of trying to infer a conversation id from DOM
+    # attributes, whose native rows may use the non-routable `local:<uuid>` key.
+    $effectivePath = if ([string]::IsNullOrWhiteSpace($Path)) { '/' } else { [string]$Path }
+    $pathJson = $effectivePath | ConvertTo-Json -Compress
+    $expression = @"
+(async () => {
+  const send = window.electronBridge?.sendMessageFromView;
+  if (typeof send !== 'function') throw new Error('Codex native window bridge is unavailable.');
+  const path = $pathJson;
+  return await send({ type: 'open-in-new-window', path });
+})()
+"@
+    $response = Invoke-CodexCdpCommand -WebSocketDebuggerUrl $target[0].webSocketDebuggerUrl -Command (New-CodexCdpCommand -Id 9001 -Method 'Runtime.evaluate' -Params @{
+        expression = $expression
+        awaitPromise = $true
+        returnByValue = $true
+    })
+    $parsed = $response | ConvertFrom-Json
+    if ($parsed.exceptionDetails) {
+        $exceptionText = [string]$parsed.exceptionDetails.text
+        if ([string]::IsNullOrWhiteSpace($exceptionText)) {
+            $exceptionText = [string]$parsed.exceptionDetails.exception.description
+        }
+        throw $exceptionText
+    }
+    return $true
 }
 
 function Test-CodexDevToolsTarget {

@@ -41,15 +41,18 @@ function Get-CodexPlusUserDataDirectory {
     param([AllowEmptyString()][string]$LauncherKey)
 
     $profileRoot = Join-Path (Get-CodexRtlStateRoot) 'profile'
-    $profilePath = if ([string]::IsNullOrWhiteSpace($LauncherKey)) {
-        $profileRoot
-    } else {
-        Join-Path $profileRoot $LauncherKey
-    }
+    # Codex owns the cross-window state only when all Plus windows use the
+    # same Electron profile. LauncherKey remains an instance identity for
+    # logging and manager calls, but must not split the Codex storage again.
+    $profilePath = Join-Path $profileRoot 'shared'
     if (-not (Test-Path -LiteralPath $profilePath)) {
         New-Item -ItemType Directory -Force -Path $profilePath | Out-Null
     }
     return $profilePath
+}
+
+function Get-CodexPlusSharedManagerKey {
+    'shared'
 }
 
 function Read-CodexRtlState {

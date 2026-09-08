@@ -95,6 +95,9 @@ Assert-True ($dashboardSource.Contains('$listener.GetContext()')) 'Dashboard sho
 Assert-True ($launchSource.Contains('$cancellation.CancelAfter([Math]::Max(250, $TimeoutMilliseconds))')) 'One-shot CDP commands should be bounded so one target cannot freeze the global manager.'
 Assert-True ($managerSource.Contains('New-CodexPlusJobObject')) 'Manager should create Job Object for each registered instance.'
 Assert-True ($managerSource.Contains('Stop-CodexPlusJobObject')) 'Manager should terminate Job Object on instance removal.'
+Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'instance-registration-reused'")) 'Manager should log when a shared registration reuses a healthy instance.'
+Assert-True ($managerSource.Contains('$existingProcessAlive')) 'Manager should preserve a shared instance while one of its assigned processes is alive.'
+Assert-True ($managerSource.Contains('$withinStartupWindow')) 'Manager should preserve a concurrent shared registration while its first process is still starting.'
 Assert-True ($managerSource.Contains('Stop-CodexAlertProcesses')) 'Manager should clean alert dialog processes.'
 
 $managerProcess = $null

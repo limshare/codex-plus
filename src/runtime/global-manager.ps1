@@ -54,7 +54,7 @@ function Rotate-CodexPlusManagerLog {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.07.1'
+    '2026.09.08.1'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -161,7 +161,7 @@ function Wait-CodexPlusManagerInstanceTarget {
         [int]$TimeoutMilliseconds = 12000
     )
 
-    $resolvedKey = if ([string]::IsNullOrWhiteSpace($LauncherKey)) { 'default' } else { $LauncherKey }
+    $resolvedKey = Get-CodexPlusSharedManagerKey
     $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $TimeoutMilliseconds))
     do {
         $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 500 -ConnectTimeoutMilliseconds 200
@@ -266,7 +266,7 @@ function Register-CodexPlusManagerInstance {
     )
 
     Ensure-CodexPlusGlobalManager | Out-Null
-    $resolvedKey = if ([string]::IsNullOrWhiteSpace($LauncherKey)) { 'default' } else { $LauncherKey }
+    $resolvedKey = Get-CodexPlusSharedManagerKey
     $response = Send-CodexPlusManagerCommand -Command @{
         action = 'register'
         launcher_key = $resolvedKey
@@ -282,7 +282,7 @@ function Register-CodexPlusManagerInstance {
 function Unregister-CodexPlusManagerInstance {
     param([AllowEmptyString()][string]$LauncherKey)
     try {
-        $resolvedKey = if ([string]::IsNullOrWhiteSpace($LauncherKey)) { 'default' } else { $LauncherKey }
+        $resolvedKey = Get-CodexPlusSharedManagerKey
         Send-CodexPlusManagerCommand -Command @{ action = 'unregister'; launcher_key = $resolvedKey } -ConnectTimeoutMilliseconds 250
     } catch {
         $null
@@ -1222,11 +1222,54 @@ try {
                 'status' { return Get-ManagerStatus }
                 'register' {
                     $key = [string]$Request.launcher_key
-                    if ([string]::IsNullOrWhiteSpace($key)) { $key = 'default' }
+                    if ([string]::IsNullOrWhiteSpace($key)) { $key = 'shared' }
                     if ([int]$Request.port -le 0) {
                         return [ordered]@{ ok=$false; error='launcher_key and port are required' }
                     }
-                    if ($instances.ContainsKey($key)) { Remove-ManagerInstance -Key $key }
+                    if ($instances.ContainsKey($key)) {
+                        $existing = $instances[$key]
+                        $sameProfile = [string]$existing.UserDataDirectory -ieq [string]$Request.user_data_dir
+                        $samePort = [int]$existing.Port -eq [int]$Request.port
+                        $existingProcessAlive = $false
+                        foreach ($pidText in @($existing.SeenProcessIds.Keys)) {
+                            try {
+                                if (Get-Process -Id ([int]$pidText) -ErrorAction Stop) {
+                                    $existingProcessAlive = $true
+                                    break
+                                }
+                            } catch {
+                            }
+                        }
+                        $withinStartupWindow = [DateTime]::UtcNow -lt $existing.StartupDeadline
+                        $reuseExisting = $sameProfile -and (
+                            $samePort -or
+                            $existingProcessAlive -or
+                            [bool]$existing.CdpConnected -or
+                            $withinStartupWindow
+                        )
+                        if ($reuseExisting) {
+                            # Multiple launchers can ask the already-running
+                            # shared Codex process for another native window.
+                            # Keep its Job Object, CDP worker, and discovered
+                            # targets. Closing that Job Object while replacing
+                            # the record would terminate every live Plus window.
+                            Write-ManagerLog -Event 'instance-registration-reused' -Fields @{
+                                launcher_key=$key
+                                active_port=[int]$existing.Port
+                                requested_port=[int]$Request.port
+                                same_port=$samePort
+                                process_alive=$existingProcessAlive
+                                cdp_connected=[bool]$existing.CdpConnected
+                                within_startup_window=$withinStartupWindow
+                            }
+                            $existing.ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(30)
+                            if (-not $existing.CdpConnected) {
+                                Set-ManagerTask -Key ("cdp-retry:$key") -DelayMilliseconds 0 -Kind 'cdp-retry' -Data $key
+                            }
+                            return Get-ManagerStatus
+                        }
+                        Remove-ManagerInstance -Key $key
+                    }
                     $instance = [pscustomobject]@{
                         Key = $key
                         Port = [int]$Request.port

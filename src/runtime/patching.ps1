@@ -154,11 +154,12 @@ function Launch-CodexRtl {
     }
     $state = Read-CodexRtlState
     $statePreferredPort = if ($state -and $state.Port) { [int]$state.Port } else { 0 }
-    $port = if ($PreferredPort -gt 0) {
-        $PreferredPort
-    } else {
-        Get-CodexRtlLaunchPort -PreferredPort $statePreferredPort -LauncherKey $LauncherKey
-    }
+    # A desktop shortcut supplies a fresh candidate port on every invocation.
+    # Resolve that candidate against the live shared profile before registering
+    # it with the manager; otherwise a second shortcut launch can replace the
+    # healthy shared instance and close its auto-kill Job Object.
+    $portSeed = if ($PreferredPort -gt 0) { $PreferredPort } else { $statePreferredPort }
+    $port = Get-CodexRtlLaunchPort -PreferredPort $portSeed -LauncherKey $LauncherKey
     if ($PreferredPort -le 0 -and ([string]::IsNullOrWhiteSpace($LauncherKey)) -and $state -and $state.Port -ne $port) {
         $state.Port = $port
         $state.UpdatedAt = [DateTimeOffset]::Now.ToString('o')
@@ -173,7 +174,16 @@ function Launch-CodexRtl {
     $userDataDirectory = Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey
     $managerRegistered = $false
     try {
-        Register-CodexPlusManagerInstance -LauncherKey $LauncherKey -Port $port -UserDataDirectory $userDataDirectory | Out-Null
+        $registration = Register-CodexPlusManagerInstance -LauncherKey $LauncherKey -Port $port -UserDataDirectory $userDataDirectory
+        $activeManagerKey = Get-CodexPlusSharedManagerKey
+        $activeRegistration = @($registration.instances | Where-Object {
+            [string]$_.launcher_key -eq $activeManagerKey -and [int]$_.port -gt 0
+        } | Select-Object -First 1)
+        if ($activeRegistration.Count -gt 0) {
+            # The manager may protect a healthy shared instance from a stale or
+            # concurrent launch request. Continue on the port it actually owns.
+            $port = [int]$activeRegistration[0].port
+        }
         $managerRegistered = $true
     } catch {
         Write-Warn "Codex Plus manager registration failed; using one-shot launch injection: $($_.Exception.Message)"

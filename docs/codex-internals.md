@@ -6,16 +6,16 @@ This records the current Codex Desktop behavior investigated for reliable clicks
 
 Codex Desktop is an Electron application. Its bundled web UI normally runs at `app://-/index.html` and is stored in an `app.asar` archive under the installed WindowsApps directory.
 
-Codex Plus debug instances use a loopback port, a scoped user-data directory, and a window ordinal:
+Codex Plus uses one shared Electron profile for all Plus windows, a loopback port, and a window ordinal:
 
 ```text
 --remote-debugging-port=<port>
 --remote-debugging-address=127.0.0.1
---user-data-dir=<profile>
+--user-data-dir=<shared-profile>
 --codex-plus-window-title-ordinal=<ordinal>
 ```
 
-The port and profile must be paired because multiple Codex windows may be running. The repository ASAR helpers in `src/shared/asar.ps1` read archive entries without unpacking or modifying the application.
+The port and profile must be paired because multiple Codex processes may be running. A second Plus launch reuses the existing process and asks Codex's native `electronBridge.sendMessageFromView({ type: 'open-in-new-window', path })` bridge to create another renderer window. This keeps the windows on the same Codex app-server/profile state instead of creating isolated per-shortcut stores. The repository ASAR helpers in `src/shared/asar.ps1` read archive entries without unpacking or modifying the application.
 
 Important shipped assets included:
 
