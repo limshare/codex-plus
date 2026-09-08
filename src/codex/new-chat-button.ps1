@@ -345,12 +345,18 @@ function Get-CodexNewChatButtonPayload {
     // than on the root marker. Keep the utility row and composer as one flat
     // surface by removing the rounded corners and inter-row outline while
     // preserving a flat frame around the composer itself.
+    const surface = findComposerContentHost(root);
     const layoutRoot = root.querySelector('[data-composer-radius-variant]');
     const layoutBody = layoutRoot?.querySelector(':scope > [data-composer-layout="multiline"]');
     styleNativeUtilityBar(root);
-    root.style.border = '1px solid rgba(0, 0, 0, 0.12)';
-    root.style.borderRadius = '32px 32px 0px 0px';
-    root.style.overflow = 'visible';
+    if (surface) {
+      // The composer root also contains above-composer portals such as the
+      // changed-files pill. Frame only the surface that owns the utility row
+      // and editor so those notices stay outside the border.
+      surface.style.border = '1px solid rgba(0, 0, 0, 0.12)';
+      surface.style.borderRadius = '32px 32px 0px 0px';
+      surface.style.overflow = 'visible';
+    }
     if (layoutRoot) {
       layoutRoot.style.gap = '0px';
       layoutRoot.style.borderRadius = '0px';
