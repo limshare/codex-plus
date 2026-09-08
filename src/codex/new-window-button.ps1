@@ -82,9 +82,13 @@ function Get-CodexNewWindowButtonPayload {
         const projectName = thread.getAttribute('data-codex-plus-thread-project-title');
         return context?.name && projectName === context.name;
       });
-    const threadId = projectThread?.getAttribute('data-app-action-sidebar-thread-id')
+    const threadKey = projectThread?.getAttribute('data-app-action-sidebar-thread-id')
       || activeThread?.getAttribute('data-app-action-sidebar-thread-id');
-    return threadId ? '/local/' + encodeURIComponent(threadId) : '/local/' + encodeURIComponent('00000000-0000-0000-0000-000000000000');
+    const threadId = String(threadKey || '').replace(/^local:/i, '').replace(/^urn:uuid:/i, '');
+    const validThreadId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(threadId)
+      ? threadId
+      : '';
+    return validThreadId ? '/local/' + encodeURIComponent(validThreadId) : '/';
   }
 
   function launchSharedWindow(context) {
