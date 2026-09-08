@@ -761,7 +761,10 @@ try {
     function Register-CodexPlusManagerInstance {
         param([string]$LauncherKey, [int]$Port, [string]$UserDataDirectory)
         $script:ManagerRegistrations += [pscustomobject]@{ LauncherKey=$LauncherKey; Port=$Port; UserDataDirectory=$UserDataDirectory }
-        [pscustomobject]@{ ok=$true }
+        [pscustomobject]@{
+            ok=$true
+            instances=@([pscustomobject]@{ launcher_key=(Get-CodexPlusSharedManagerKey); port=$Port })
+        }
     }
 
     function Wait-CodexPlusManagerInstanceTarget {
@@ -775,12 +778,12 @@ try {
         }
     }
 
-    Assert-Equal 18420 (Get-CodexRtlLaunchPort -PreferredPort 18317 -LauncherKey $launcherKeyA) 'Launcher-specific launch should detect the matching current session port.'
-    Launch-CodexRtl -LauncherKey $launcherKeyA
-    Assert-Equal 0 @($script:StartedProcesses).Count 'Launcher-specific launch should not restart an already-running matching session.'
-    Assert-Equal 0 @($script:StoppedProcesses).Count 'Launcher-specific launch should leave the already-running matching session open.'
-    Assert-Equal 18420 @($script:ManagerRegistrations)[0].Port 'Launcher-specific launch should register the matching session port with the global manager.'
-    Assert-Equal $profileA @($script:ManagerRegistrations)[0].UserDataDirectory 'Manager registration should include the exact scoped profile.'
+    Assert-Equal 18420 (Get-CodexRtlLaunchPort -PreferredPort 18317 -LauncherKey $launcherKeyA) 'Shared-profile launch should detect the matching current session port.'
+    Launch-CodexRtl -LauncherKey $launcherKeyA -PreferredPort 38306
+    Assert-Equal 0 @($script:StartedProcesses).Count 'Shared-profile launch should not start a second Codex process.'
+    Assert-Equal 0 @($script:StoppedProcesses).Count 'Shared-profile launch should leave the already-running matching session open.'
+    Assert-Equal 18420 @($script:ManagerRegistrations)[0].Port 'Shared-profile launch should resolve the live port before registering, even when the shortcut supplies a different preferred port.'
+    Assert-Equal $sharedProfile @($script:ManagerRegistrations)[0].UserDataDirectory 'Manager registration should include the shared profile.'
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppDataForScopedLaunch
     if (Test-Path -LiteralPath $tmpScopedLaunchRoot) {
