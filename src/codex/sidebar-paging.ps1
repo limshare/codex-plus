@@ -1809,7 +1809,12 @@ function Get-CodexSidebarPagingPayload {
 
   function syncThreadSpinner(row, working, nativeRow) {
     if (!row) return;
-    const existing = row.querySelector('[' + THREAD_SPINNER_ATTR + ']');
+    const ownedSpinners = Array.from(row.querySelectorAll('[' + THREAD_SPINNER_ATTR + ']'));
+    const existing = ownedSpinners.shift() || null;
+    // Reconciliation can retain an older owned fallback while another window
+    // refreshes the same working thread. Keep the row invariant explicit:
+    // one working thread gets exactly one Plus-owned spinner.
+    for (const duplicate of ownedSpinners) duplicate.remove();
 
     // Native Codex rows already own their working indicator. Plus only needs
     // a fallback for synthetic Recents rows, whose source project row may be
@@ -2982,9 +2987,67 @@ function Get-CodexSidebarPagingPayload {
     });
   }
 
+  function isNativePinnedThreadRow(row) {
+    const pinnedControl = row?.matches?.('[data-app-action-sidebar-thread-pinned="true"]')
+      ? row
+      : row?.querySelector?.('[data-app-action-sidebar-thread-pinned="true"]');
+    return Boolean(
+      pinnedControl
+      && !row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]')
+    );
+  }
+
+  function getProjectTitleForThreadRow(row) {
+    const explicit = normalizeText(row?.getAttribute(THREAD_PROJECT_TITLE_ATTR));
+    if (explicit) return explicit;
+
+    // Pinned rows keep their project context in the native hover-card props,
+    // while the DOM row intentionally exposes only the thread metadata.
+    for (const fiber of getReactFiberCandidates(row)) {
+      let currentFiber = fiber;
+      let fiberDepth = 0;
+      while (currentFiber && fiberDepth < 24) {
+        const props = currentFiber.memoizedProps;
+        const projectTitle = normalizeText(
+          props?.hoverCardProjectLabel
+          || props?.projectLabel
+          || props?.projectName
+        );
+        if (projectTitle && props?.isProjectlessHoverCard !== true) {
+          row.setAttribute(THREAD_PROJECT_TITLE_ATTR, projectTitle);
+          return projectTitle;
+        }
+        currentFiber = currentFiber.return;
+        fiberDepth += 1;
+      }
+    }
+
+    const threadId = normalizeThreadId(getThreadIdForRow(row));
+    if (!threadId) return '';
+
+    const catalog = getLiveSidebarCatalog();
+    if (!catalog) return '';
+
+    const projectGroup = (catalog.projectGroups || []).find((group) => {
+      return Array.isArray(group?.threadKeys)
+        && group.threadKeys.some((candidate) => normalizeThreadId(candidate) === threadId);
+    });
+    const projectTitle = getProjectTitleFromGroup(projectGroup);
+    if (projectTitle) row.setAttribute(THREAD_PROJECT_TITLE_ATTR, projectTitle);
+    return projectTitle;
+  }
+
   function formatThreadLabel(row, kind, projectTitle, updatedMs) {
     const title = getThreadBaseLabel(row);
-    return title || '';
+    if (!title) return '';
+
+    if (isNativePinnedThreadRow(row)) {
+      const pinnedProjectTitle = normalizeText(projectTitle) || getProjectTitleForThreadRow(row);
+      if (pinnedProjectTitle) return title + ' (' + pinnedProjectTitle + ')';
+      return title + ' (task)';
+    }
+
+    return title;
   }
 
   function formatThreadLabelFromCatalog(entry) {
@@ -3005,7 +3068,7 @@ function Get-CodexSidebarPagingPayload {
       || normalized === 'untitled';
   }
 
-  function setThreadLabel(row, label, baseLabel, updatedMs) {
+  function setThreadLabel(row, label, baseLabel, updatedMs, displayBaseLabel) {
     if (!row || !label) return;
     // Project list rows are shells that contain both the clickable project
     // header and all of that project's thread rows. Always scope title and
@@ -3017,6 +3080,7 @@ function Get-CodexSidebarPagingPayload {
       : (row.querySelector('[data-app-action-sidebar-project-row]') || row);
     const titleElement = getThreadTitleElement(labelRow);
     const nextBaseLabel = normalizeText(baseLabel || stripThreadTimestampSuffix(label || getThreadBaseLabel(row)));
+    const renderedBaseLabel = normalizeText(displayBaseLabel || nextBaseLabel);
     const timestampMs = Number((updatedMs ?? getThreadTimestampMsForRow(row)) || 0);
     const nextTimestampLabel = formatThreadModifiedTime(timestampMs);
     const nextLabel = appendThreadTimestampToLabel(nextBaseLabel, timestampMs);
@@ -3088,8 +3152,8 @@ function Get-CodexSidebarPagingPayload {
       titleElement.style.boxSizing = 'border-box';
       titleElement.style.paddingRight = nextTimestampLabel ? THREAD_TIMESTAMP_GUTTER : '';
 
-      if (titleElement.textContent !== nextBaseLabel) {
-        titleElement.textContent = nextBaseLabel;
+      if (titleElement.textContent !== renderedBaseLabel) {
+        titleElement.textContent = renderedBaseLabel;
       }
       for (const timestampSpan of Array.from(labelRow.querySelectorAll(LEGACY_TIMESTAMP_SUFFIX_SELECTOR))) {
         timestampSpan.remove();
@@ -3307,8 +3371,9 @@ function Get-CodexSidebarPagingPayload {
         if (getThreadIdForRow(row) && !getProjectIdForRow(row)) {
           const timestampMs = getThreadTimestampMsForRow(row);
           if (timestampMs > 0) {
+            const baseLabel = getThreadBaseLabel(row);
             const nextLabel = formatThreadLabel(row, 'threads', null, timestampMs);
-            setThreadLabel(row, nextLabel, nextLabel, timestampMs);
+            setThreadLabel(row, nextLabel, baseLabel, timestampMs, stripThreadTimestampSuffix(nextLabel));
           }
         }
       }
@@ -3690,10 +3755,40 @@ function Get-CodexSidebarPagingPayload {
       THREAD_PRELOAD_SPINNER_ATTR,
       THREAD_PRELOAD_COMPLETE_ATTR
     ].map((attribute) => '[' + attribute + ']').join(',');
-    for (const animated of Array.from(row.querySelectorAll('.animate-spin'))) {
-      if (animated.closest(ownedSelector)) continue;
-      const nativeIndicator = animated.closest('[data-hover-card-open-immediately]') || animated;
-      if (nativeIndicator !== row) nativeIndicator.remove();
+    const button = getSyntheticThreadButton(row);
+    const isSpinnerGraphic = (candidate) => {
+      const svg = candidate?.matches?.('svg') ? candidate : candidate?.querySelector?.('svg');
+      if (!svg) return false;
+      const pathData = Array.from(svg.querySelectorAll('path'))
+        .map((path) => normalizeText(path.getAttribute('d')));
+      return pathData.some((value) => value.startsWith('M18 12C18 8.68629'))
+        && pathData.some((value) => value.startsWith('M12 4C16.4183'));
+    };
+    const candidates = new Set([
+      ...Array.from(row.querySelectorAll('.animate-spin')),
+      ...Array.from(row.querySelectorAll('svg')).filter(isSpinnerGraphic)
+    ]);
+    for (const candidate of candidates) {
+      if (candidate.closest(ownedSelector)) continue;
+
+      // Remove the complete direct-child status rail when possible. Removing
+      // only the animated descendant is insufficient after React changes the
+      // native spinner classes: its sibling graphic can remain visible and a
+      // Plus fallback then appears beside it in background windows.
+      let nativeIndicator = candidate.closest('[data-hover-card-open-immediately]') || candidate;
+      if (button?.contains(nativeIndicator)) {
+        let directChild = nativeIndicator;
+        while (directChild.parentElement && directChild.parentElement !== button) {
+          directChild = directChild.parentElement;
+        }
+        if (
+          directChild.parentElement === button
+          && !directChild.querySelector?.('[data-thread-title], [data-thread-title-trigger]')
+        ) {
+          nativeIndicator = directChild;
+        }
+      }
+      if (nativeIndicator !== row && nativeIndicator !== button) nativeIndicator.remove();
     }
   }
 
@@ -4146,9 +4241,9 @@ function Get-CodexSidebarPagingPayload {
 
     for (const row of rows) {
       const timestampMs = getSidebarRowTimestampMs(row, sectionKey === 'projects' ? 'projects' : 'threads');
+      const baseLabel = getThreadBaseLabel(row);
       const nextLabel = formatThreadLabel(row, sectionKey, null, timestampMs);
-      const baseLabel = nextLabel;
-      setThreadLabel(row, nextLabel, baseLabel, timestampMs);
+      setThreadLabel(row, nextLabel, baseLabel, timestampMs, stripThreadTimestampSuffix(nextLabel));
     }
 
     // Timestamp labels are normalized above; sort again so rows with a
