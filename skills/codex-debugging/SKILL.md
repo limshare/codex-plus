@@ -11,12 +11,13 @@ Use this skill when you need to inspect a running Codex process, confirm which s
 
 This repo-local copy includes a Codex Plus method for attaching to an already-running desktop instance through its loopback DevTools port.
 
-## Window isolation rule
+## Window and profile semantics
 
-- Use the debugger only on a fresh Codex Plus window launched by the agent for the current verification.
+- Codex Plus does not create a fully isolated profile for every window. All Plus windows use the shared Plus Electron profile, and a later Plus launch may reuse the existing Codex process while asking it to create another native window/renderer.
+- For live verification, use only a fresh native Codex Plus window/renderer launched by the agent for the current verification. “Isolated” here means isolated as a verification target—not necessarily a separate OS process or profile.
 - Before launch, record all existing `--remote-debugging-port` and `--user-data-dir` pairs without attaching to their DevTools targets. Treat them as user windows and exclude them from inspection.
-- After launch, attach only to the newly created port/profile pair and its exact `app://-/index.html` target.
-- If the launcher fails to create a new renderer, reuses an existing window, or the fresh renderer exits, stop. Do not fall back to a pre-existing window.
+- After launch, attach only to the newly created window/renderer and its matching live port/profile pair; then select its exact `app://-/index.html` target.
+- Reusing an existing process/profile is acceptable only when the launch created a new native window/renderer. If the launcher merely focuses or reuses an existing window, or the fresh renderer exits, stop. Do not fall back to a pre-existing window.
 - A user may override this rule only by explicitly directing inspection of a specific existing window, port, profile, or ordinal. A general request to inspect or verify the app is not an override.
 - A window the agent launched earlier in the same verification remains an eligible test window.
 - Never close, restart, terminate, or replace any Codex window, including a window launched by the agent. If a fresh runtime load is required, launch an additional isolated window and leave every existing window open. If that is not possible, stop and ask the user to close or restart the required window manually.
@@ -36,9 +37,9 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
      $requestedPort = [int](($portLine -split '=', 2)[1])
      ```
    - The installer checks the selected loopback port before launch and returns the exact port only after starting the fresh window.
-   - After launching a fresh Plus window, wait 60 seconds before attaching to its debugger or inspecting its UI. This gives the launcher, profile, splash flow, and renderer time to settle.
+   - After launching a fresh Plus window, wait 60 seconds before attaching to its debugger or inspecting its UI. This gives the launcher, shared profile, splash flow, and new renderer time to settle.
    - Do not launch raw ChatGPT.exe when the goal is to reproduce Codex Plus runtime behavior.
-   - The installer and launcher set up the scoped profile, requested debug port, splash helper, and watchdog flow used by Codex Plus.
+   - The installer and launcher set up the shared Plus profile, requested debug port, splash helper, and watchdog flow used by Codex Plus. A new native window is the required fresh verification surface; a separate profile is not expected.
    - Before launching, record the existing Codex Plus --remote-debugging-port and --user-data-dir pairs.
    - After launch, use the returned port and attach only to the matching newly appeared port/profile pair, not to any pre-existing Codex window.
    - If you updated a Codex payload or injected renderer behavior, do not inject the script into an already-open page; launch a fresh Plus window and verify the change there.
