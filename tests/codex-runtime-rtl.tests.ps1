@@ -1246,6 +1246,8 @@ Assert-True (-not ($sidebarPagingPayload.Contains('data-codex-plus-thread-timest
 $payloadBundle = Get-CodexPlusPayloadBundle
 Assert-True (-not ($payloadBundle.Contains('__CODEX_PLUS_WINDOW_TITLE'))) 'Injected payload bundle should not rewrite the webview title for taskbar labeling.'
 Assert-True ($payloadBundle.Contains('__CODEX_RTL_SHARED_HELPERS')) 'Injected payload bundle should include the shared bidi helper payload.'
+Assert-True (-not ($payloadBundle.Contains('__CODEX_PLUS_VAZIR_FONT__'))) 'Injected payload bundle should resolve the embedded Vazirmatn placeholder.'
+Assert-True ($payloadBundle.Contains('data:font/woff2;base64,')) 'Injected payload bundle should include the embedded Vazirmatn font data.'
 Assert-True ($payloadBundle.Contains('data-codex-plus-new-chat-button')) 'Injected payload bundle should include the dedicated composer new-chat payload.'
 Assert-True ($payloadBundle.Contains('__CODEX_PLUS_SPLIT_MODEL_EFFORT_SELECTOR')) 'Injected payload bundle should include the split model and effort selectors.'
 Assert-True ($payloadBundle.Contains('__CODEX_PLUS_PROJECT_SELECTOR_GUARD')) 'Injected payload bundle should include the project selector guard.'
@@ -1702,6 +1704,15 @@ Assert-True ($contextBadgePayload.Contains('records.some(mutationTouchesBadgeSou
 $sharedPayload = Get-CodexRtlSharedPayload
 Assert-True ($sharedPayload.Contains('ensureHelpers')) 'Shared bidi payload should expose the helpers on a shared window namespace.'
 Assert-True ($sharedPayload.Contains('classifyDirection')) 'Shared bidi payload should own the direction classifier used by multiple surfaces.'
+Assert-True ($sharedPayload.Contains('segmentText')) 'Shared bidi payload should expose LaTeX and arithmetic segmentation.'
+Assert-True ($sharedPayload.Contains('tableDirectionFromCells')) 'Shared bidi payload should expose RTL table direction detection.'
+$rtlPayload = Get-CodexRtlPayload
+Assert-True ($rtlPayload.Contains('data-codex-rtl-math-island')) 'RTL payload should isolate math islands without touching code or the composer.'
+Assert-True ($rtlPayload.Contains('data-codex-rtl-table-direction')) 'RTL payload should flip RTL table column order.'
+Assert-True ($rtlPayload.Contains('codex-plus-rtl-settings-v1')) 'RTL payload should persist the local settings widget state.'
+Assert-True ($rtlPayload.Contains('Vazirmatn')) 'RTL payload should support the bundled Vazirmatn font.'
+$fontAssetPath = Join-Path $repoRoot 'src\runtime\assets\Vazirmatn-Variable.woff2'
+Assert-True (Test-Path -LiteralPath $fontAssetPath) 'The Vazirmatn font asset should be checked in for runtime injection.'
 $planPayload = Get-CodexRtlPayloadPlan
 Assert-True ($planPayload.Contains('__CODEX_RTL_SHARED_HELPERS')) 'Plan payload should consume the shared bidi helpers instead of redefining its own classifier.'
 Assert-True ($planPayload.Contains("textAlign !== 'start'")) 'Plan payload should keep the plan surface aligned to the natural block start edge.'
@@ -1749,6 +1760,7 @@ const context = {
 
 vm.runInNewContext(payload, context);
 const classify = context.window.__CODEX_RTL_FIX_CODEX.classifyDirection;
+const helpers = context.window.__CODEX_RTL_SHARED_HELPERS;
 const cases = [
   ['rtl', '\u05e2\u05d1\u05e8\u05d9\u05ea \u05e2\u05dd \u05de\u05e1\u05e4\u05e8 \u05e4\u05e0\u05d9\u05de\u05d9 123 \u05d1\u05d0\u05de\u05e6\u05e2 \u05d4\u05de\u05e9\u05e4\u05d8'],
   ['rtl', 'A03. Hebrew then English: \u05e9\u05dc\u05d5\u05dd LoginActivity update README'],
@@ -1764,6 +1776,18 @@ for (const [expected, input] of cases) {
   if (actual !== expected) {
     throw new Error(`${input}: expected ${expected}, got ${actual}`);
   }
+}
+
+const mathSegments = helpers.segmentText('תוצאה: 2 + 3 = 5 ו-$x^2$');
+const mathValues = mathSegments.filter((segment) => segment.type === 'math').map((segment) => segment.value);
+if (JSON.stringify(mathValues) !== JSON.stringify(['2 + 3 = 5', '$x^2$'])) {
+  throw new Error(`Unexpected math islands: ${JSON.stringify(mathValues)}`);
+}
+if (helpers.tableDirectionFromCells(['rtl', 'ltr'], ['rtl']) !== 'rtl') {
+  throw new Error('RTL table header/first-column detection failed');
+}
+if (helpers.tableDirectionFromCells(['ltr', 'ltr'], ['ltr']) !== null) {
+  throw new Error('LTR table detection incorrectly requested a flip');
 }
 '@
         $oldErrorActionPreference = $ErrorActionPreference

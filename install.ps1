@@ -136,6 +136,7 @@ $ModuleFiles = @(
     'src/shared/asar.ps1',
     'src/codex/rtl-shared.ps1',
     'src/runtime/assets/codex-plus.ico',
+    'src/runtime/assets/Vazirmatn-Variable.woff2',
     'src/runtime/dashboard-server.ps1',
     'src/runtime/global-manager.ps1',
     'src/codex/detection.ps1',

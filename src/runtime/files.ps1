@@ -13,6 +13,7 @@ function Install-CodexRtlRuntimeFiles {
     $items = @(
         'patch.ps1',
         'src/runtime/assets/codex-plus.ico',
+        'src/runtime/assets/Vazirmatn-Variable.woff2',
         'src/runtime/dashboard-server.ps1',
         'src/runtime/dashboard/index.html',
         'src/runtime/global-manager.ps1',

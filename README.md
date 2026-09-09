@@ -10,6 +10,14 @@ Codex Plus installs a small local runtime that launches Codex through `Codex Plu
 
 This project is derived from [`Ben-Boaron0/codex-rtl-fix`](https://github.com/Ben-Boaron0/codex-rtl-fix). We keep that upstream work as the technical foundation for Codex Plus.
 
+## Additional RTL Codex Projects
+
+Examples of other projects exploring RTL support for Codex Desktop:
+
+- [`mmnaderi/codex-rtl`](https://github.com/mmnaderi/codex-rtl) — a cross-platform RTL patcher with mixed-script direction detection, math and LaTeX handling, RTL tables, and configurable display settings.
+
+More related projects can be added here as the ecosystem grows.
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
 [![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE.svg)](#requirements)
@@ -17,7 +25,10 @@ This project is derived from [`Ben-Boaron0/codex-rtl-fix`](https://github.com/Be
 ## What It Does
 
 - Creates `Codex Plus` shortcuts that launch Codex with local enhancement injection.
-- Leaves text direction and bidirectional layout to Codex’s native RTL support.
+- Adds a conversation-scoped RTL engine with automatic direction detection for mixed Hebrew, Arabic, Persian, and English text.
+- Keeps LaTeX and bare arithmetic expressions LTR, flips RTL tables correctly, and preserves code blocks and the Codex chrome.
+- Adds a bottom-right RTL settings panel for enabling the engine, forcing RTL, choosing fonts, adjusting line height, and fixing Persian `Shift+2` input.
+- Includes the Vazirmatn variable font in the local runtime; settings are stored in the shared Codex Plus profile.
 
 ## Requirements
 
