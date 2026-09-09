@@ -15,8 +15,11 @@ function Get-CodexDevToolsPage {
         [string]$Id
     )
 
-    $list = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/json/list" -UseBasicParsing
-    $pages = if ($list -is [System.Array]) { $list } else { $list.value }
+    # Invoke-RestMethod can unwrap a JSON array into one object whose properties
+    # are arrays when several targets are present. Parse the raw JSON so each
+    # target remains an independent object and -Id can select it reliably.
+    $rawList = (Invoke-WebRequest -Uri "http://127.0.0.1:$Port/json/list" -UseBasicParsing).Content
+    $pages = @($rawList | ConvertFrom-Json)
     $page = $pages |
         Where-Object { $_.type -eq 'page' -and $_.url -like 'app://*' } |
         Where-Object { [string]::IsNullOrWhiteSpace($Title) -or $_.title -eq $Title } |
@@ -27,7 +30,7 @@ function Get-CodexDevToolsPage {
         $filter = if ($Id) { " id '$Id'" } elseif ($Title) { " title '$Title'" } elseif ($Url) { " URL '$Url'" } else { '' }
         throw "No debugger target found on port $Port$filter"
     }
-    return $page
+    return ,$page
 }
 
 function Invoke-CodexDevToolsExpression {
@@ -98,5 +101,5 @@ function Invoke-CodexDevToolsExpression {
 }
 
 $page = Get-CodexDevToolsPage -Port $Port -Title $Title -Url $Url -Id $Id
-$response = Invoke-CodexDevToolsExpression -WebSocketDebuggerUrl $page.webSocketDebuggerUrl -Expression $Expression
+$response = Invoke-CodexDevToolsExpression -WebSocketDebuggerUrl ([string]$page.webSocketDebuggerUrl) -Expression $Expression
 $response | ConvertTo-Json -Depth 20

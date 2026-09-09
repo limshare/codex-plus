@@ -97,102 +97,6 @@ function Get-CodexRtlSharedPayload {
     return 'ltr';
   }
 
-  const LATEX_SIGNAL_RE = /[\\^_{}]|\b(?:frac|sqrt|sum|prod|int|lim|infty|cdot|times|div|leq|geq|neq|approx|partial|nabla|alpha|beta|gamma|delta|theta|lambda|mu|pi|sigma|omega|matrix|begin|end|left|right|text|mathbb|mathcal|vec|hat|bar|overline|underline)\b/;
-
-  function hasLatexSignal(body) {
-    return LATEX_SIGNAL_RE.test(String(body || ''));
-  }
-
-  function findLatexRanges(text) {
-    const value = String(text || '');
-    const ranges = [];
-    const overlaps = (start, end) => ranges.some(([from, to]) => start < to && end > from);
-    const claim = (regex, requireSignal, bodyStart, bodyEnd) => {
-      regex.lastIndex = 0;
-      let match;
-      while ((match = regex.exec(value)) !== null) {
-        const start = match.index;
-        const end = match.index + match[0].length;
-        if (overlaps(start, end)) continue;
-        if (requireSignal && !hasLatexSignal(match[0].slice(bodyStart, match[0].length - bodyEnd))) continue;
-        ranges.push([start, end]);
-      }
-    };
-
-    claim(/\$\$[\s\S]+?\$\$/g, false, 0, 0);
-    claim(/\\\[[\s\S]+?\\\]/g, false, 0, 0);
-    claim(/\\\([\s\S]+?\\\)/g, false, 0, 0);
-    claim(/\$[^$\n]+?\$/g, true, 1, 1);
-    return ranges.sort((left, right) => left[0] - right[0]);
-  }
-
-  const MATH_OP_RE = /[+\-*/=<>%×÷±−≤≥≠≈→·•∙∗⋅√]/;
-  const MATH_TOKEN_RE = /^(?:[0-9.,:;()[\]{}|+\-*/=<>%×÷±−≤≥≠≈→·•∙∗⋅√]+|[A-Za-z])$/;
-
-  function isMathyToken(token) {
-    return Boolean(token) && MATH_TOKEN_RE.test(token);
-  }
-
-  function isMathOperand(token) {
-    return /[0-9]/.test(token) || /^[A-Za-z]$/.test(token);
-  }
-
-  function findMathRanges(text) {
-    const value = String(text || '');
-    if (!value || !MATH_OP_RE.test(value) || !/[0-9]/.test(value)) return [];
-    const ranges = [];
-    let lineOffset = 0;
-    for (const line of value.split('\n')) {
-      const tokens = [];
-      const tokenRegex = /\S+/g;
-      let match;
-      while ((match = tokenRegex.exec(line)) !== null) {
-        tokens.push({ value: match[0], start: match.index, end: match.index + match[0].length });
-      }
-
-      let index = 0;
-      while (index < tokens.length) {
-        if (!isMathyToken(tokens[index].value)) { index += 1; continue; }
-        let endIndex = index;
-        while (endIndex + 1 < tokens.length && isMathyToken(tokens[endIndex + 1].value)) endIndex += 1;
-        let startIndex = index;
-        while (startIndex <= endIndex && !isMathOperand(tokens[startIndex].value)) startIndex += 1;
-        while (endIndex >= startIndex && !isMathOperand(tokens[endIndex].value)) endIndex -= 1;
-        if (startIndex <= endIndex) {
-          let start = lineOffset + tokens[startIndex].start;
-          let end = lineOffset + tokens[endIndex].end;
-          while (end > start && '.,:;'.includes(value.charAt(end - 1))) end -= 1;
-          while (end > start && ',:;'.includes(value.charAt(start))) start += 1;
-          const segment = value.slice(start, end);
-          if (segment.length >= 2 && /[0-9]/.test(segment) && MATH_OP_RE.test(segment)) ranges.push([start, end]);
-        }
-        index = endIndex + 1;
-      }
-      lineOffset += line.length + 1;
-    }
-    return ranges;
-  }
-
-  function segmentText(text) {
-    const value = String(text || '');
-    if (!value) return [];
-    const ranges = findLatexRanges(value);
-    for (const numericRange of findMathRanges(value)) {
-      if (!ranges.some(([start, end]) => numericRange[0] < end && numericRange[1] > start)) ranges.push(numericRange);
-    }
-    if (!ranges.length) return [{ type: 'text', value }];
-    ranges.sort((left, right) => left[0] - right[0]);
-    const segments = [];
-    let position = 0;
-    for (const [start, end] of ranges) {
-      if (start > position) segments.push({ type: 'text', value: value.slice(position, start) });
-      segments.push({ type: 'math', value: value.slice(start, end) });
-      position = end;
-    }
-    if (position < value.length) segments.push({ type: 'text', value: value.slice(position) });
-    return segments;
-  }
-
   function cellDirection(text) {
     if (hasRtlCodePoint(text)) return 'rtl';
     if (firstStrongDirection(text) === 'ltr') return 'ltr';
@@ -229,9 +133,6 @@ function Get-CodexRtlSharedPayload {
       hasRtlCodePoint,
       firstStrongDirection,
       stripLeadingLtr,
-      findLatexRanges,
-      findMathRanges,
-      segmentText,
       cellDirection,
       tableDirectionFromCells
     };
