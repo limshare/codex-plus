@@ -45,6 +45,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
   let syncInterval = null;
   let hiddenNativeTrigger = null;
   let hiddenNativeTriggerState = null;
+  let activeNativeTrigger = null;
   let modelMenu = null;
   let effortMenu = null;
 
@@ -107,15 +108,56 @@ function Get-CodexSplitModelEffortSelectorPayload {
     }
     if (entries.length === 0) return null;
 
-    // Existing chats can briefly retain a hidden composer while mounting the
-    // current one. Prefer the new, unowned trigger so the custom buttons do
-    // not stay attached to a stale composer after navigation.
-    const visible = entries.find(({ nativeTrigger }) => {
+    const visibleEntries = entries.filter(({ nativeTrigger }) => {
       return !nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR)
         && !nativeTrigger.hidden
         && getComputedStyle(nativeTrigger).display !== 'none';
     });
-    if (visible) return visible;
+
+    const isOpenSurface = (surface) => {
+      if (!surface || surface.hidden || surface.getAttribute('aria-hidden') === 'true') return false;
+      const styles = getComputedStyle(surface);
+      if (styles.display === 'none' || styles.visibility === 'hidden') return false;
+      const rect = surface.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    // Sidechat uses an active tabpanel rather than a dialog. Its native
+    // trigger may already be hidden by Plus while the main-chat trigger is
+    // still visible, so include the trigger currently owned by Plus when the
+    // sidechat panel itself is open.
+    const sidechatEntry = entries.find(({ nativeTrigger }) => {
+      const panel = nativeTrigger.closest('[role="tabpanel"][data-tab-id^="sidechat:"]');
+      return isOpenSurface(panel) && (
+        !nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR)
+        || nativeTrigger === hiddenNativeTrigger
+      );
+    });
+    if (sidechatEntry) return sidechatEntry;
+
+    // Sidechat is rendered as a dialog while the original chat remains
+    // mounted underneath it. Prefer the dialog's trigger as a unit so the
+    // selector cannot alternate between the two React controllers while the
+    // dialog is opening or re-rendering.
+    const modalEntry = visibleEntries.find(({ nativeTrigger }) => {
+      return nativeTrigger.closest('[role="dialog"], [aria-modal="true"]');
+    });
+    if (modalEntry) return modalEntry;
+
+    // Existing chats can briefly retain a hidden composer while mounting the
+    // current one. Prefer a newly mounted trigger in the same toolbar as the
+    // currently owned trigger, then fall back to another visible trigger.
+    // This keeps a React replacement stable without pinning the selector to a
+    // detached or stale composer.
+    const currentTrigger = activeNativeTrigger || hiddenNativeTrigger;
+    const currentToolbar = currentTrigger?.isConnected
+      ? findToolbar(currentTrigger)
+      : (host?.isConnected ? host.parentElement : null);
+    const sameToolbar = currentToolbar && visibleEntries.find(({ nativeTrigger }) => {
+      return findToolbar(nativeTrigger) === currentToolbar;
+    });
+    if (sameToolbar) return sameToolbar;
+    if (visibleEntries.length > 0) return visibleEntries[0];
 
     const unowned = entries.find(({ nativeTrigger }) => !nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR));
     if (unowned) return unowned;
@@ -449,9 +491,11 @@ function Get-CodexSplitModelEffortSelectorPayload {
       if (host) host.hidden = true;
       removeMenus();
       restoreNativeTrigger();
+      activeNativeTrigger = null;
       return;
     }
 
+    activeNativeTrigger = nativeTrigger;
     hideNativeTrigger(nativeTrigger);
     const toolbar = findToolbar(nativeTrigger);
     const anchor = directChildContaining(toolbar, nativeTrigger) || nativeTrigger;
@@ -481,6 +525,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
     if (host) host.remove();
     removeMenus();
     restoreNativeTrigger();
+    activeNativeTrigger = null;
   }
 
   const SELECTOR_SURFACE = NATIVE_TRIGGER_SELECTOR + ',[' + HOST_ATTR + ']';
@@ -513,7 +558,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
     syncInterval = window.setInterval(schedule, 2000);
   };
 
-  window.__CODEX_PLUS_SPLIT_MODEL_EFFORT_SELECTOR = { apply, destroy, getController };
+  window.__CODEX_PLUS_SPLIT_MODEL_EFFORT_SELECTOR = { apply, destroy, getController, getLiveController };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
   else start();
 })();

@@ -54,7 +54,7 @@ function Rotate-CodexPlusManagerLog {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.08.1'
+    '2026.09.09.1'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -361,9 +361,69 @@ function Start-CodexPlusGlobalManager {
             $eventCounters[$Name] = [int]$eventCounters[$Name] + 1
         }
 
+        function Get-ManagerProcessDiagnostics {
+            param([Parameter(Mandatory)]$Instance)
+
+            return @(
+                Get-CodexDesktopProcesses | Where-Object {
+                    Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Instance.Port -LauncherKey $Instance.Key
+                } | ForEach-Object {
+                    Get-CodexProcessDiagnosticSnapshot -Process $_
+                }
+            )
+        }
+
+        function Get-ManagerCdpDiagnostics {
+            param(
+                [Parameter(Mandatory)][int]$Port,
+                [object[]]$KnownTargets = @()
+            )
+
+            $diagnostic = [ordered]@{
+                port = $Port
+                endpoint_reachable = $false
+                version_ok = $false
+                browser = ''
+                protocol_version = ''
+                target_count = 0
+                codex_page_count = 0
+                target_urls = @()
+                error = ''
+            }
+
+            $base = "http://127.0.0.1:$Port"
+            try {
+                $version = Invoke-RestMethod -Uri "$base/json/version" -UseBasicParsing -TimeoutSec 2
+                $diagnostic.endpoint_reachable = $true
+                $diagnostic.version_ok = $true
+                $diagnostic.browser = [string]$version.Browser
+                $diagnostic.protocol_version = [string]$version.'Protocol-Version'
+            } catch {
+                $diagnostic.error = $_.Exception.Message
+            }
+
+            try {
+                $knownTargetList = @($KnownTargets | ForEach-Object { $_ })
+                $targets = if ($knownTargetList.Count -gt 0) {
+                    $knownTargetList
+                } else {
+                    @(Get-CodexDevToolsTargets -Port $Port)
+                }
+                $targets = @($targets | ForEach-Object { $_ })
+                $diagnostic.target_count = @($targets).Count
+                $diagnostic.codex_page_count = @($targets | Where-Object { Test-CodexDevToolsTarget -Target $_ }).Count
+                $diagnostic.target_urls = @($targets | ForEach-Object { [string]$_.url } | Where-Object { $_ } | Select-Object -First 20)
+            } catch {
+                if ([string]::IsNullOrWhiteSpace($diagnostic.error)) { $diagnostic.error = $_.Exception.Message }
+            }
+
+            [pscustomobject]$diagnostic
+        }
+
         function Write-ManagerHeartbeat {
             $instanceSummary = @(
                 foreach ($instance in @($instances.Values)) {
+                    $processDiagnostics = @(Get-ManagerProcessDiagnostics -Instance $instance)
                     [ordered]@{
                         launcher_key = $instance.Key
                         port = $instance.Port
@@ -371,6 +431,9 @@ function Start-CodexPlusGlobalManager {
                         visible_window_seen = [bool]$instance.HasSeenWindow
                         cdp_connected = [bool]$instance.CdpConnected
                         cdp_attempt = [int]$instance.CdpAttempt
+                        browser_process_count = @($processDiagnostics | Where-Object { $_.process_role -eq 'browser' }).Count
+                        visible_window_count = @($processDiagnostics | ForEach-Object { $_.visible_window_count } | Measure-Object -Sum).Sum
+                        window_titles = @($processDiagnostics | ForEach-Object { $_.windows } | ForEach-Object { $_.title } | Where-Object { $_ } | Select-Object -First 20)
                     }
                 }
             )
@@ -741,6 +804,130 @@ try {
             }
         }
 
+        function Invoke-ManagerOrphanProcessPrompt {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][object[]]$ProcessDiagnostics,
+                [Parameter(Mandatory)]$CdpSnapshot,
+                [Parameter(Mandatory)][string]$Reason
+            )
+
+            $promptId = [Guid]::NewGuid().ToString()
+            $processLines = @(
+                foreach ($process in @($ProcessDiagnostics)) {
+                    $pidText = [string]$process.process_id
+                    $roleText = [string]$process.process_role
+                    $aliveText = if ($process.process_alive) { 'alive' } else { 'not responding' }
+                    $windowText = '{0} visible / {1} top-level' -f [int]$process.visible_window_count, [int]$process.top_level_window_count
+                    "PID $pidText ($roleText, $aliveText, $windowText)"
+                }
+            )
+            if ($processLines.Count -eq 0) { $processLines = @('No matching process details were available.') }
+            $message = @"
+All Codex Plus windows appear to be closed, but an orphaned ChatGPT process is still running.
+
+$($processLines -join "`r`n")
+
+CDP endpoint: $(if ($CdpSnapshot.endpoint_reachable) { 'reachable' } else { 'unreachable' })
+Reason: $Reason
+
+Do you want to terminate the orphaned process(es)?
+"@
+
+            Write-ManagerLog -Event 'orphan-process-prompt-shown' -Fields @{
+                prompt_id=$promptId
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                reason=$Reason
+                all_windows_closed=$true
+                process_ids=@($ProcessDiagnostics | ForEach-Object { [int]$_.process_id })
+                process_diagnostics=@($ProcessDiagnostics)
+                cdp_snapshot=$CdpSnapshot
+            }
+
+            $decision = 'keep'
+            $promptError = ''
+            try {
+                Add-Type -AssemblyName System.Windows.Forms
+                $answer = [System.Windows.Forms.MessageBox]::Show(
+                    $message,
+                    'Codex Plus orphaned process detected',
+                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                    [System.Windows.Forms.MessageBoxIcon]::Warning,
+                    [System.Windows.Forms.MessageBoxDefaultButton]::Button2
+                )
+                if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { $decision = 'kill' }
+            } catch {
+                $promptError = $_.Exception.ToString()
+                # Failing closed is safer than killing a process without an answer.
+                $decision = 'keep'
+            }
+
+            Write-ManagerLog -Event 'orphan-process-prompt-result' -Fields @{
+                prompt_id=$promptId
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                reason=$Reason
+                decision=$decision
+                prompt_error=$promptError
+                process_ids=@($ProcessDiagnostics | ForEach-Object { [int]$_.process_id })
+            }
+            [pscustomobject]@{
+                prompt_id=$promptId
+                decision=$decision
+                prompt_error=$promptError
+            }
+        }
+
+        function Resolve-ManagerOrphanProcesses {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][object[]]$ProcessDiagnostics,
+                [Parameter(Mandatory)]$CdpSnapshot,
+                [Parameter(Mandatory)][string]$Reason
+            )
+
+            $prompt = Invoke-ManagerOrphanProcessPrompt -Instance $Instance -ProcessDiagnostics $ProcessDiagnostics -CdpSnapshot $CdpSnapshot -Reason $Reason
+            $currentMatching = @(Get-CodexDesktopProcesses | Where-Object {
+                Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Instance.Port -LauncherKey $Instance.Key
+            })
+            $currentVisibleWindowCount = 0
+            foreach ($process in @($currentMatching)) {
+                try { $currentVisibleWindowCount += @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId)).Count } catch { }
+            }
+            if ($currentVisibleWindowCount -gt 0) {
+                Write-ManagerLog -Event 'orphan-process-prompt-stale' -Fields @{
+                    prompt_id=$prompt.prompt_id
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    decision='keep-visible-window-reappeared'
+                    visible_window_count=$currentVisibleWindowCount
+                    process_ids=@($currentMatching | ForEach-Object { [int]$_.ProcessId })
+                }
+                $Instance.HasSeenWindow = $true
+                return
+            }
+            if ($prompt.decision -eq 'kill') {
+                Write-ManagerLog -Event 'orphan-processes-kill-started' -Fields @{
+                    prompt_id=$prompt.prompt_id
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    process_ids=@($currentMatching | ForEach-Object { [int]$_.ProcessId })
+                }
+                Remove-ManagerInstance -Key $Instance.Key -StopProcesses
+            } else {
+                Write-ManagerLog -Event 'orphan-processes-kept' -Fields @{
+                    prompt_id=$prompt.prompt_id
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    process_ids=@($currentMatching | ForEach-Object { [int]$_.ProcessId })
+                    reason=if ($prompt.prompt_error) { 'prompt-error-or-no' } else { 'user-selected-no' }
+                }
+                # Stop managing the orphan, but leave the user's process alone.
+                Remove-ManagerInstance -Key $Instance.Key
+            }
+        }
+
         function Test-ManagerInstanceClosed {
             param($Instance)
             if (-not $Instance) { return }
@@ -766,9 +953,29 @@ try {
                 }
             )
             $visibleWindowCount = @($windowSnapshot | ForEach-Object { @($_.visible_window_handles) }).Count
-            $targets = @(Get-CodexDevToolsTargets -Port $Instance.Port | Where-Object { Test-CodexDevToolsTarget -Target $_ })
+            $allProcessDiagnostics = @(Get-ManagerProcessDiagnostics -Instance $Instance)
+            $allTargets = @(Get-CodexDevToolsTargets -Port $Instance.Port)
+            $targets = @($allTargets | Where-Object { Test-CodexDevToolsTarget -Target $_ })
+            $cdpSnapshot = Get-ManagerCdpDiagnostics -Port $Instance.Port -KnownTargets $allTargets
             if ($targets.Count -eq 0 -and $matching.Count -gt 0 -and
                 ([DateTime]::UtcNow -ge $Instance.StartupDeadline -or $Instance.HasSeenTarget)) {
+                if ($visible -gt 0 -or $visibleWindowCount -gt 0) {
+                    Write-ManagerLog -Event 'close-check' -Fields @{
+                        launcher_key=$Instance.Key
+                        port=$Instance.Port
+                        matching_process_count=$matching.Count
+                        visible_process_count=$visible
+                        visible_window_count=$visibleWindowCount
+                        devtools_target_count=0
+                        process_snapshot=$windowSnapshot
+                        has_seen_target=[bool]$Instance.HasSeenTarget
+                        action='keep-visible-no-devtools-targets'
+                        process_diagnostics=$allProcessDiagnostics
+                        cdp_snapshot=$cdpSnapshot
+                    }
+                    $Instance.HasSeenWindow = $true
+                    return
+                }
                 Write-ManagerLog -Event 'close-check' -Fields @{
                     launcher_key=$Instance.Key
                     port=$Instance.Port
@@ -778,9 +985,12 @@ try {
                     devtools_target_count=0
                     process_snapshot=$windowSnapshot
                     has_seen_target=[bool]$Instance.HasSeenTarget
-                    action='remove-empty-devtools-target-list'
+                    action='prompt-orphan-processes'
+                    prompt_reason='empty-devtools-target-list'
+                    process_diagnostics=$allProcessDiagnostics
+                    cdp_snapshot=$cdpSnapshot
                 }
-                Remove-ManagerInstance -Key $Instance.Key -StopProcesses
+                Resolve-ManagerOrphanProcesses -Instance $Instance -ProcessDiagnostics $allProcessDiagnostics -CdpSnapshot $cdpSnapshot -Reason 'empty-devtools-target-list'
                 return
             }
             if ($visible -gt 0 -or $visibleWindowCount -gt 0) {
@@ -794,6 +1004,8 @@ try {
                     process_snapshot=$windowSnapshot
                     has_seen_window=[bool]$Instance.HasSeenWindow
                     action='keep-visible'
+                    process_diagnostics=$allProcessDiagnostics
+                    cdp_snapshot=$cdpSnapshot
                 }
                 return
             }
@@ -806,9 +1018,12 @@ try {
                     visible_window_count=$visibleWindowCount
                     process_snapshot=$windowSnapshot
                     has_seen_window=[bool]$Instance.HasSeenWindow
-                    action='remove-and-stop-processes'
+                    action='prompt-orphan-processes'
+                    prompt_reason='all-windows-closed'
+                    process_diagnostics=$allProcessDiagnostics
+                    cdp_snapshot=$cdpSnapshot
                 }
-                Remove-ManagerInstance -Key $Instance.Key -StopProcesses
+                Resolve-ManagerOrphanProcesses -Instance $Instance -ProcessDiagnostics $allProcessDiagnostics -CdpSnapshot $cdpSnapshot -Reason 'all-windows-closed'
             } elseif ([DateTime]::UtcNow -ge $Instance.StartupDeadline -and $matching.Count -eq 0) {
                 Write-ManagerLog -Event 'close-check' -Fields @{
                     launcher_key=$Instance.Key
@@ -819,6 +1034,8 @@ try {
                     process_snapshot=$windowSnapshot
                     has_seen_window=[bool]$Instance.HasSeenWindow
                     action='remove-startup-timeout'
+                    process_diagnostics=$allProcessDiagnostics
+                    cdp_snapshot=$cdpSnapshot
                 }
                 Remove-ManagerInstance -Key $Instance.Key
             } else {
@@ -831,6 +1048,8 @@ try {
                     process_snapshot=$windowSnapshot
                     has_seen_window=[bool]$Instance.HasSeenWindow
                     action='keep-not-ready'
+                    process_diagnostics=$allProcessDiagnostics
+                    cdp_snapshot=$cdpSnapshot
                 }
             }
         }
@@ -1391,10 +1610,28 @@ try {
                     #>
                 }
                 'process-event' {
+                    $trackedInstanceKeys = @(
+                        foreach ($instance in @($instances.Values)) {
+                            if ($instance.SeenProcessIds.ContainsKey([string]$Message.process_id)) { $instance.Key }
+                        }
+                    )
+                    $processState = [ordered]@{
+                        exists = $false
+                        main_window_handle = 0
+                        main_window_title = ''
+                    }
+                    try {
+                        $liveProcess = Get-Process -Id ([int]$Message.process_id) -ErrorAction Stop
+                        $processState.exists = -not [bool]$liveProcess.HasExited
+                        $processState.main_window_handle = [int64]$liveProcess.MainWindowHandle
+                        $processState.main_window_title = [string]$liveProcess.MainWindowTitle
+                    } catch { }
                     Write-ManagerLog -Event 'process-event' -Fields @{
                         trace_class=[string]$Message.trace_class
                         process_name=[string]$Message.process_name
                         process_id=[int]$Message.process_id
+                        tracked_instance_keys=$trackedInstanceKeys
+                        process_state=$processState
                     }
                     if ([string]$Message.process_name -ieq 'powershell.exe') {
                         <# Usage Dashboard disabled: do not retry starting the local server.
@@ -1429,12 +1666,16 @@ try {
                     }
                 }
                 'cdp-disconnected' {
+                    $disconnectedKey = [string]$Message.launcher_key
+                    $disconnectedInstance = if ($instances.ContainsKey($disconnectedKey)) { $instances[$disconnectedKey] } else { $null }
                     Write-ManagerLog -Event 'cdp-disconnected' -Fields @{
-                        launcher_key=[string]$Message.launcher_key
+                        launcher_key=$disconnectedKey
                         reason=[string]$Message.reason
                         error=[string]$Message.error
+                        process_snapshot=if ($disconnectedInstance) { @(Get-ManagerProcessDiagnostics -Instance $disconnectedInstance) } else { @() }
+                        cdp_snapshot=if ($disconnectedInstance) { Get-ManagerCdpDiagnostics -Port $disconnectedInstance.Port } else { $null }
                     }
-                    $key = [string]$Message.launcher_key
+                    $key = $disconnectedKey
                     if ($instances.ContainsKey($key)) {
                         $instance = $instances[$key]
                         $instance.CdpConnected = $false

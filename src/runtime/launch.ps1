@@ -1236,18 +1236,32 @@ public static class CodexPlusNativeWindows {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
 
+    private static bool IsUnownedWindowForProcess(IntPtr hWnd, int processId) {
+        uint ownerProcessId;
+        GetWindowThreadProcessId(hWnd, out ownerProcessId);
+        const uint GW_OWNER = 4;
+        return ownerProcessId == (uint)processId && GetWindow(hWnd, GW_OWNER) == IntPtr.Zero;
+    }
+
+    public static IntPtr[] GetTopLevelWindows(int processId) {
+        var handles = new List<IntPtr>();
+        EnumWindows((hWnd, lParam) => {
+            if (IsUnownedWindowForProcess(hWnd, processId)) {
+                handles.Add(hWnd);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return handles.ToArray();
+    }
+
     public static IntPtr[] GetVisibleTopLevelWindows(int processId) {
         var handles = new List<IntPtr>();
         EnumWindows((hWnd, lParam) => {
-            uint ownerProcessId;
-            GetWindowThreadProcessId(hWnd, out ownerProcessId);
             // Chromium renders native select/menu surfaces as visible owned
             // top-level popup windows. They share the Codex process, but they
             // are not application windows and must never be maximized or
             // treated as evidence that a Codex window is still open.
-            const uint GW_OWNER = 4;
-            bool isUnownedAppWindow = GetWindow(hWnd, GW_OWNER) == IntPtr.Zero;
-            if (ownerProcessId == (uint)processId && IsWindowVisible(hWnd) && isUnownedAppWindow) {
+            if (IsUnownedWindowForProcess(hWnd, processId) && IsWindowVisible(hWnd)) {
                 handles.Add(hWnd);
             }
             return true;
@@ -1606,6 +1620,69 @@ function Get-CodexVisibleWindowHandles {
     }
 
     return @([CodexPlusNativeWindows]::GetVisibleTopLevelWindows($ProcessId) | ForEach-Object { $_ })
+}
+
+function Get-CodexTopLevelWindowHandles {
+    param([Parameter(Mandatory)][int]$ProcessId)
+
+    if (-not ('CodexPlusNativeWindows' -as [type])) {
+        Get-CodexNativeWindowTitle -WindowHandle ([IntPtr]::Zero) | Out-Null
+    }
+
+    return @([CodexPlusNativeWindows]::GetTopLevelWindows($ProcessId) | ForEach-Object { $_ })
+}
+
+function Get-CodexProcessDiagnosticSnapshot {
+    param([Parameter(Mandatory)]$Process)
+
+    $commandLine = [string]$Process.CommandLine
+    $snapshot = [ordered]@{
+        process_id = [int]$Process.ProcessId
+        parent_process_id = if ($null -ne $Process.ParentProcessId) { [int]$Process.ParentProcessId } else { 0 }
+        name = [string]$Process.Name
+        executable_path = [string]$Process.ExecutablePath
+        command_line = $commandLine.Substring(0, [Math]::Min(1024, $commandLine.Length))
+        process_role = if ($commandLine -match '(^|\s)--type=([^\s]+)') { $matches[2] } else { 'browser' }
+        process_alive = $false
+        start_time = $null
+        responding = $null
+        main_window_handle = 0
+        main_window_title = ''
+        top_level_window_count = 0
+        visible_window_count = 0
+        windows = @()
+    }
+
+    try {
+        $liveProcess = Get-Process -Id ([int]$Process.ProcessId) -ErrorAction Stop
+        $snapshot.process_alive = -not [bool]$liveProcess.HasExited
+        try { $snapshot.start_time = $liveProcess.StartTime.ToUniversalTime().ToString('o') } catch { }
+        try { $snapshot.responding = [bool]$liveProcess.Responding } catch { }
+        try { $snapshot.main_window_handle = [int64]$liveProcess.MainWindowHandle } catch { }
+        try { $snapshot.main_window_title = [string]$liveProcess.MainWindowTitle } catch { }
+
+        $visibleHandles = @{}
+        foreach ($handle in @(Get-CodexVisibleWindowHandles -ProcessId ([int]$Process.ProcessId))) {
+            $visibleHandles[[string][int64]$handle] = $true
+        }
+        $windowDiagnostics = @(
+            foreach ($handle in @(Get-CodexTopLevelWindowHandles -ProcessId ([int]$Process.ProcessId))) {
+                $handleValue = [int64]$handle
+                [ordered]@{
+                    handle = $handleValue
+                    visible = [bool]$visibleHandles.ContainsKey([string]$handleValue)
+                    title = [string](Get-CodexNativeWindowTitle -WindowHandle ([IntPtr]$handle))
+                }
+            }
+        )
+        $snapshot.windows = $windowDiagnostics
+        $snapshot.top_level_window_count = $windowDiagnostics.Count
+        $snapshot.visible_window_count = @($windowDiagnostics | Where-Object { $_.visible }).Count
+    } catch {
+        $snapshot.process_error = $_.Exception.Message
+    }
+
+    [pscustomobject]$snapshot
 }
 
 function Set-CodexNativeWindowMaximized {

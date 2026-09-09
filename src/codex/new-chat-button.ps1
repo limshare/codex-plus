@@ -883,7 +883,10 @@ function Get-CodexNewChatButtonPayload {
   }
 
   function getSplitController() {
-    return window.__CODEX_PLUS_SPLIT_MODEL_EFFORT_SELECTOR?.getController?.(document.querySelector('[data-codex-intelligence-trigger="true"]')) || null;
+    const selector = window.__CODEX_PLUS_SPLIT_MODEL_EFFORT_SELECTOR;
+    return selector?.getLiveController?.()
+      || selector?.getController?.(document.querySelector('[data-codex-intelligence-trigger="true"]'))
+      || null;
   }
 
   function getVisibleModels(controller) {
