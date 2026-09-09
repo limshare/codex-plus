@@ -27,8 +27,6 @@ More related projects can be added here as the ecosystem grows.
 - Creates `Codex Plus` shortcuts that launch Codex with local enhancement injection.
 - Adds a conversation-scoped RTL engine with automatic direction detection for mixed Hebrew, Arabic, Persian, and English text.
 - Keeps LaTeX and bare arithmetic expressions LTR, flips RTL tables correctly, and preserves code blocks and the Codex chrome.
-- Adds a bottom-right RTL settings panel for enabling the engine, forcing RTL, choosing fonts, adjusting line height, and fixing Persian `Shift+2` input.
-- Includes the Vazirmatn variable font in the local runtime; settings are stored in the shared Codex Plus profile.
 
 ## Requirements
 
