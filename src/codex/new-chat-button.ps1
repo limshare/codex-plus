@@ -13,8 +13,10 @@ function Get-CodexNewChatButtonPayload {
   const COMPOSER_EDITOR_SELECTOR = 'div.ProseMirror[data-codex-composer="true"], div.ProseMirror';
   const UTILITY_BAR_SCROLL_SELECTOR = '[data-composer-utility-bar-scroll-area]';
   const PERSISTENT_UTILITY_BAR_ATTR = 'data-codex-plus-persistent-composer-utility-bar';
+  const TASK_UTILITY_BAR_ATTR = 'data-codex-plus-task-utility-bar';
+  const TASK_UTILITY_HIDDEN_ATTR = 'data-codex-plus-task-utility-hidden';
   const CONVERSATION_ID_ATTR = 'data-above-composer-conversation-id';
-  const UTILITY_BAR_STORAGE_KEY = 'codex-plus-composer-utility-bars-v6';
+  const UTILITY_BAR_STORAGE_KEY = 'codex-plus-composer-utility-bars-v7';
   const PENDING_CONTEXT_STORAGE_KEY = 'codex-plus-new-chat-pending-context-v1';
   const MAX_STORED_UTILITY_BARS = 50;
   const PERSISTENT_UTILITY_BAR_BACKGROUND = '#f1f1f1';
@@ -275,6 +277,63 @@ function Get-CodexNewChatButtonPayload {
     return Boolean(getComposerUtilityBarSignature(wrapper));
   }
 
+  function utilityBarRow(candidate) {
+    if (!isElement(candidate)) return null;
+    const scrollArea = candidate.matches(UTILITY_BAR_SCROLL_SELECTOR)
+      ? candidate
+      : candidate.querySelector(UTILITY_BAR_SCROLL_SELECTOR);
+    return scrollArea?.firstElementChild || candidate;
+  }
+
+  function topLevelUtilityBarChild(row, selector) {
+    return Array.from(utilityBarRow(row)?.children || [])
+      .find((child) => child.matches(selector) || child.querySelector(selector))
+      || null;
+  }
+
+  function isTaskUtilityContext() {
+    const root = findComposerRoot();
+    if (root && !currentComposerConversationId(root)) return false;
+    if (selectedThreadIsTask) return true;
+    const activeThread = document.querySelector('[data-codex-plus-sidebar-synthetic-row="threads"][data-app-action-sidebar-thread-active="true"]');
+    if (!activeThread) return false;
+    return !normalizeText(activeThread.getAttribute('data-codex-plus-thread-project-title'))
+      && normalizeText(activeThread.getAttribute('data-codex-plus-source-list-label')) === 'Tasks';
+  }
+
+  function setTaskUtilityHidden(element, hidden) {
+    if (!isElement(element)) return;
+    if (hidden) {
+      element.setAttribute(TASK_UTILITY_HIDDEN_ATTR, 'true');
+      element.hidden = true;
+      element.setAttribute('aria-hidden', 'true');
+      return;
+    }
+    if (!element.hasAttribute(TASK_UTILITY_HIDDEN_ATTR)) return;
+    element.removeAttribute(TASK_UTILITY_HIDDEN_ATTR);
+    element.hidden = false;
+    element.removeAttribute('aria-hidden');
+  }
+
+  function applyTaskUtilityBarMode(candidate, taskMode) {
+    const row = utilityBarRow(candidate);
+    if (!row) return;
+    row.setAttribute(TASK_UTILITY_BAR_ATTR, taskMode ? 'true' : 'false');
+
+    const projectChild = topLevelUtilityBarChild(row, '[data-composer-navigation-target="workspace-project"]');
+    const newChatChild = topLevelUtilityBarChild(row, 'button[' + BUTTON_ATTR + ']');
+    Array.from(row.children).forEach((child) => {
+      const keep = child === projectChild || child === newChatChild;
+      setTaskUtilityHidden(child, taskMode && !keep);
+    });
+
+    // A task has no location, branch, or commit controls. Keep New chat
+    // directly after the Task/project label, matching the compact task row.
+    if (taskMode && projectChild && newChatChild && projectChild.nextElementSibling !== newChatChild) {
+      row.insertBefore(newChatChild, projectChild.nextSibling);
+    }
+  }
+
   function retryPersistentUtilityBarSnapshot() {
     if (persistentSnapshotRetryPending) return;
     persistentSnapshotRetryPending = true;
@@ -414,6 +473,7 @@ function Get-CodexNewChatButtonPayload {
         element.style.pointerEvents = 'none';
       });
     const snapshotRow = snapshot.querySelector(UTILITY_BAR_SCROLL_SELECTOR)?.firstElementChild;
+    applyTaskUtilityBarMode(snapshotRow, isTaskUtilityContext());
     const snapshotProject = normalizeText(snapshotRow?.querySelector('[data-composer-navigation-target="workspace-project"]')?.textContent);
     const snapshotBranch = Array.from(snapshotRow?.children || []).find((child) => {
       const value = normalizeText(child.textContent);
@@ -435,6 +495,7 @@ function Get-CodexNewChatButtonPayload {
     const utilityBar = template.content.firstElementChild;
     if (!isElement(utilityBar) || !utilityBar.hasAttribute(PERSISTENT_UTILITY_BAR_ATTR)) return null;
     stylePersistentUtilityBar(utilityBar);
+    applyTaskUtilityBarMode(utilityBar, isTaskUtilityContext());
     return utilityBar;
   }
 
@@ -446,7 +507,7 @@ function Get-CodexNewChatButtonPayload {
     stylePersistentUtilityBar(bar);
     const project = document.createElement('button');
     project.type = 'button';
-    project.textContent = currentProjectName() || 'Choose project';
+    project.textContent = currentProjectName() || (isTaskUtilityContext() ? 'Task' : 'Choose project');
     project.setAttribute('aria-label', 'Change project: ' + project.textContent);
     project.setAttribute('data-composer-navigation-target', 'workspace-project');
     project.className = 'no-drag flex items-center gap-2 rounded-md border border-transparent px-1.5 py-1 text-base text-token-text-primary';
@@ -472,6 +533,7 @@ function Get-CodexNewChatButtonPayload {
     commit.setAttribute('aria-label', 'Commit or push');
     commit.className = 'no-drag ms-auto rounded-md border border-transparent px-2.5 py-1 text-sm text-token-text-primary';
     bar.append(project, location, branch, newChat, commit);
+    applyTaskUtilityBarMode(bar, isTaskUtilityContext());
     return bar;
   }
 
@@ -548,6 +610,7 @@ function Get-CodexNewChatButtonPayload {
       .find((candidate) => !candidate.closest('[' + PERSISTENT_UTILITY_BAR_ATTR + ']'));
     const existingPersistentBars = Array.from(host.querySelectorAll(':scope > [' + PERSISTENT_UTILITY_BAR_ATTR + ']'));
     const conversationId = currentComposerConversationId(root);
+    existingPersistentBars.forEach((bar) => applyTaskUtilityBarMode(bar, isTaskUtilityContext()));
 
     // A blank/new chat owns a live native utility row. Do not show the
     // persisted row alongside it; the persisted copy is only needed after a
@@ -608,6 +671,7 @@ function Get-CodexNewChatButtonPayload {
       wirePersistentNewChatButton(fallbackBar);
       wirePersistentCommitPushButton(fallbackBar);
       host.insertBefore(fallbackBar, host.firstElementChild);
+      syncPersistentProjectLabels();
       return;
     }
 
@@ -617,6 +681,7 @@ function Get-CodexNewChatButtonPayload {
     wirePersistentNewChatButton(persistentBar);
     wirePersistentCommitPushButton(persistentBar);
     host.insertBefore(persistentBar, host.firstElementChild);
+    syncPersistentProjectLabels();
   }
 
   function createNewChatIcon() {
@@ -721,13 +786,14 @@ function Get-CodexNewChatButtonPayload {
 
   function syncPersistentProjectLabels() {
     const projectName = normalizeText(currentProjectName());
-    const label = projectName || (selectedThreadIsTask ? 'Task' : 'Choose project');
+    const taskMode = isTaskUtilityContext();
+    const label = projectName || (taskMode ? 'Task' : 'Choose project');
     for (const button of document.querySelectorAll(PROJECT_BUTTON_SELECTOR)) {
       if (!button.closest('[' + PERSISTENT_UTILITY_BAR_ATTR + ']')) continue;
       const value = button.querySelector('[data-tooltip-overflow-target]') || button.querySelector('._dropdownLabelValueContent_2l838_2');
       if (value) value.textContent = label;
       else button.textContent = label;
-      button.setAttribute('aria-label', projectName ? 'Change project: ' + projectName : (selectedThreadIsTask ? 'Task' : 'Choose project'));
+      button.setAttribute('aria-label', projectName ? 'Change project: ' + projectName : (taskMode ? 'Task' : 'Choose project'));
     }
   }
 
@@ -1267,6 +1333,7 @@ function Get-CodexNewChatButtonPayload {
     if (existingButton) {
       placeNewChatButton(row, existingButton);
       installCommitPushButton(row);
+      applyTaskUtilityBarMode(row, isTaskUtilityContext());
       syncCommitPushAvailability();
       installPersistentComposerUtilityBar();
       return;
@@ -1297,6 +1364,7 @@ function Get-CodexNewChatButtonPayload {
 
     placeNewChatButton(row, button);
     installCommitPushButton(row);
+    applyTaskUtilityBarMode(row, isTaskUtilityContext());
     syncCommitPushAvailability();
     installPersistentComposerUtilityBar();
   }
