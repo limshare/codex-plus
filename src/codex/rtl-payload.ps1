@@ -158,8 +158,9 @@ function Get-CodexRtlPayload {
     if (element.getAttribute('data-codex-rtl-fix') !== marker) {
       element.setAttribute('data-codex-rtl-fix', marker);
     }
-    if (element.style.textAlign !== 'start') {
-      element.style.textAlign = 'start';
+    const textAlign = direction === 'rtl' ? 'right' : 'left';
+    if (element.style.textAlign !== textAlign) {
+      element.style.textAlign = textAlign;
     }
     if (element.style.unicodeBidi !== unicodeBidi) {
       element.style.unicodeBidi = unicodeBidi;
@@ -175,24 +176,15 @@ function Get-CodexRtlPayload {
     style.textContent = [
       PROSE_CSS_SELECTORS + ' {',
       '  unicode-bidi: plaintext !important;',
-      '  text-align: start !important;',
-      '}',
-      '[data-thread-find-target="conversation"] code,',
-      '[data-thread-find-target="conversation"] kbd,',
-      '[data-thread-find-target="conversation"] samp,',
-      '[data-user-message-bubble="true"] code,',
-      '[data-user-message-bubble="true"] kbd,',
-      '[data-user-message-bubble="true"] samp {',
-      '  direction: ltr !important;',
-      '  unicode-bidi: isolate !important;',
       '}',
       '[data-codex-rtl-fix="rtl"] {',
       '  unicode-bidi: plaintext !important;',
-      '  text-align: start !important;',
+      '  text-align: right !important;',
       '}',
       '[data-codex-rtl-fix="ltr"] {',
       '  direction: ltr !important;',
       '  unicode-bidi: isolate !important;',
+      '  text-align: left !important;',
       '}',
       'blockquote[data-codex-rtl-fix="rtl"] {',
       '  border-left: 0 !important;',
@@ -275,7 +267,9 @@ function Get-CodexRtlPayload {
 
   function processTextBlock(element) {
     if (shouldSkipElement(element)) return;
-    if (element.closest(LIST_CONTAINER_SELECTOR + ',' + BLOCKQUOTE_SELECTOR + ',table')) return;
+    // A nested paragraph can begin with English even when its list item also
+    // contains Hebrew, so let it receive the same explicit RTL alignment.
+    if (element.closest(BLOCKQUOTE_SELECTOR + ',table')) return;
     if (hasNestedTextBlock(element)) {
       cleanupOwnedDirection(element);
       return;
@@ -409,15 +403,7 @@ function Get-CodexRtlPayload {
   function processInlineTechnicalIslands(root) {
     for (const technical of root.querySelectorAll(INLINE_TECHNICAL_SELECTOR)) {
       if (technical.closest('pre')) continue;
-      if (technical.getAttribute('dir') !== 'ltr') {
-        technical.setAttribute('dir', 'ltr');
-      }
-      if (technical.getAttribute('data-codex-rtl-fix') !== 'ltr') {
-        technical.setAttribute('data-codex-rtl-fix', 'ltr');
-      }
-      if (technical.style.unicodeBidi !== 'isolate') {
-        technical.style.unicodeBidi = 'isolate';
-      }
+      applyBlockDirection(technical, classifyDirection(technical), { forceLtr: true });
     }
   }
 

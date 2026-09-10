@@ -1776,7 +1776,7 @@ const cases = [
   ['rtl', '50 \u05d5\u05e8\u05d9\u05d0\u05e6\u05d9\u05d5\u05ea \u05e7\u05e6\u05e8\u05d5\u05ea \u05d1\u05de\u05d9\u05d5\u05d7\u05d3'],
   ['rtl', '\u05db\u05d5\u05ea\u05e8\u05ea \u05e2\u05dd inline code \u05d5-English'],
   ['rtl', 'H05. Compare dir="rtl" \u05de\u05d5\u05dc dir="auto" \u05d1\u05ea\u05d5\u05da \u05de\u05e9\u05e4\u05d8 \u05e2\u05d1\u05e8\u05d9.'],
-  ['ltr', 'Please review \u05e9\u05dc\u05d5\u05dd world'],
+  ['rtl', 'Please review \u05e9\u05dc\u05d5\u05dd world'],
   ['ltr', 'English only ID-1234']
 ];
 

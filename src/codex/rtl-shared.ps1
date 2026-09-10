@@ -81,18 +81,10 @@ function Get-CodexRtlSharedPayload {
     const normalized = getMeaningfulText(input, skipSelector);
     if (!normalized) return 'neutral';
 
-    const rtlCount = (normalized.match(RTL_RE) || []).length;
-    const ltrCount = (normalized.match(LTR_RE) || []).length;
-
-    if (rtlCount === 0 && !hasRtlCodePoint(normalized)) return 'ltr';
-
-    const firstStrong = firstStrongDirection(normalized);
-    const firstStrongIsRtl = firstStrong === 'rtl';
-
-    if (firstStrongIsRtl) return 'rtl';
-    const strippedFirstStrong = firstStrongDirection(stripLeadingLtr(normalized));
-    if (strippedFirstStrong === 'rtl') return 'rtl';
-    if ((rtlCount >= 3 || hasRtlCodePoint(normalized)) && rtlCount >= ltrCount * 0.25) return 'rtl';
+    // A single Hebrew/Arabic character is enough to make the prose block RTL.
+    // The browser's bidi algorithm keeps embedded English runs LTR, while
+    // this block-level direction gives the mixed sentence the correct edge.
+    if (hasRtlCodePoint(normalized)) return 'rtl';
 
     return 'ltr';
   }
