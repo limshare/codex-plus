@@ -25,7 +25,6 @@ function Get-CodexNewChatButtonPayload {
   const NATIVE_UTILITY_BAR_SCOPE_ATTR = 'data-codex-plus-native-composer-geometry';
   const NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID = 'codex-plus-native-composer-bootstrap-style';
   const NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR = 'data-codex-plus-native-composer-bootstrap-ready';
-  const HOME_COMPOSER_OFFSET = 'translate(-1px, -4px)';
   const RESTORE_TIMEOUT_MS = 15000;
   const RESTORE_POLL_INTERVAL_MS = 120;
   let pendingUtilityBarSnapshot = '';
@@ -44,7 +43,6 @@ function Get-CodexNewChatButtonPayload {
     const style = document.createElement('style');
     style.id = NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID;
     style.textContent = [
-      '[data-codex-composer-root][data-composer-placement="home"] { transform: ' + HOME_COMPOSER_OFFSET + ' !important; transition: none !important; }',
       'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail] { visibility: hidden !important; margin: 0 !important; transition: none !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; border: 1px solid rgba(0, 0, 0, 0.12) !important; border-bottom: 0 !important; background: #f1f1f1 !important; border-radius: 32px 32px 0 0 !important; box-sizing: border-box !important; }',
       'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [class*="_ComposerHomeUtilityBar_"] { padding: 0 !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
       'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-utility-bar-scroll-area] { margin: 0 !important; transition: none !important; }'
