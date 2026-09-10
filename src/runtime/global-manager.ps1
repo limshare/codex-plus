@@ -54,7 +54,7 @@ function Rotate-CodexPlusManagerLog {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.10.8'
+    '2026.09.10.10'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -158,10 +158,15 @@ function Wait-CodexPlusManagerInstanceTarget {
     param(
         [AllowEmptyString()][string]$LauncherKey,
         [Parameter(Mandatory)][int]$Port,
-        [int]$TimeoutMilliseconds = 12000
+        [int]$TimeoutMilliseconds = 12000,
+        [AllowEmptyString()][string]$ManagerKey
     )
 
-    $resolvedKey = Get-CodexPlusSharedManagerKey
+    $resolvedKey = if ([string]::IsNullOrWhiteSpace($ManagerKey)) {
+        Get-CodexPlusSharedManagerKey
+    } else {
+        $ManagerKey
+    }
     $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $TimeoutMilliseconds))
     do {
         $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 500 -ConnectTimeoutMilliseconds 200
@@ -182,15 +187,26 @@ function Wait-CodexPlusManagerInstanceTarget {
 
 function Get-CodexPlusGlobalManagerProcesses {
     $scriptPath = Get-CodexRtlPatchScriptPath
-    $normalizedScriptPath = ([string]$scriptPath).Replace('/', '\')
+    $runtimeScriptPath = Join-Path (Get-CodexRtlRuntimeRoot) 'patch.ps1'
+    $normalizedScriptPaths = @(
+        $scriptPath
+        $runtimeScriptPath
+    ) |
+        Where-Object { $_ } |
+        ForEach-Object { ([string]$_).Replace('/', '\') } |
+        Select-Object -Unique
     try {
         return @(
             Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction Stop |
                 Where-Object {
-                    $_.ProcessId -ne $PID -and
-                    $_.CommandLine -and
-                    $_.CommandLine -like '*-StartGlobalManager*' -and
-                    $_.CommandLine.IndexOf($normalizedScriptPath, [StringComparison]::OrdinalIgnoreCase) -ge 0
+                    $process = $_
+                    $process.ProcessId -ne $PID -and
+                    $process.CommandLine -and
+                    $process.CommandLine -like '*-StartGlobalManager*' -and
+                    (@($normalizedScriptPaths | Where-Object {
+                        $candidatePath = $_
+                        $process.CommandLine.IndexOf([string]$candidatePath, [StringComparison]::OrdinalIgnoreCase) -ge 0
+                    }).Count -gt 0)
                 }
         )
     } catch {
@@ -293,11 +309,16 @@ function Register-CodexPlusManagerInstance {
     param(
         [AllowEmptyString()][string]$LauncherKey,
         [Parameter(Mandatory)][int]$Port,
-        [Parameter(Mandatory)][string]$UserDataDirectory
+        [Parameter(Mandatory)][string]$UserDataDirectory,
+        [AllowEmptyString()][string]$ManagerKey
     )
 
     Ensure-CodexPlusGlobalManager | Out-Null
-    $resolvedKey = Get-CodexPlusSharedManagerKey
+    $resolvedKey = if ([string]::IsNullOrWhiteSpace($ManagerKey)) {
+        Get-CodexPlusSharedManagerKey
+    } else {
+        $ManagerKey
+    }
     $response = Send-CodexPlusManagerCommand -Command @{
         action = 'register'
         launcher_key = $resolvedKey
@@ -311,9 +332,16 @@ function Register-CodexPlusManagerInstance {
 }
 
 function Unregister-CodexPlusManagerInstance {
-    param([AllowEmptyString()][string]$LauncherKey)
+    param(
+        [AllowEmptyString()][string]$LauncherKey,
+        [AllowEmptyString()][string]$ManagerKey
+    )
     try {
-        $resolvedKey = Get-CodexPlusSharedManagerKey
+        $resolvedKey = if ([string]::IsNullOrWhiteSpace($ManagerKey)) {
+            Get-CodexPlusSharedManagerKey
+        } else {
+            $ManagerKey
+        }
         Send-CodexPlusManagerCommand -Command @{ action = 'unregister'; launcher_key = $resolvedKey } -ConnectTimeoutMilliseconds 250
     } catch {
         $null
@@ -1143,6 +1171,7 @@ try {
     $script:CodexPlusKnownWindowHandles = $Instance.KnownWindowHandles
     $script:CodexPlusPrimaryWindowHandles = $Instance.PrimaryWindowHandles
     $script:CodexPlusWindowProjectNames = $Instance.WindowProjectNames
+    $script:CodexPlusWindowTitleOrdinals = $Instance.WindowTitleOrdinals
     $script:CodexPlusProjectWindowOrder = @($Instance.ProjectWindowOrder)
 
     $expectedUserDataDir = Normalize-CodexRtlMatchPath -Path $Instance.UserDataDirectory
@@ -1181,6 +1210,7 @@ try {
     $Instance.KnownWindowHandles = $script:CodexPlusKnownWindowHandles
     $Instance.PrimaryWindowHandles = $script:CodexPlusPrimaryWindowHandles
     $Instance.WindowProjectNames = $script:CodexPlusWindowProjectNames
+    $Instance.WindowTitleOrdinals = $script:CodexPlusWindowTitleOrdinals
     $Instance.ProjectWindowOrder = @($script:CodexPlusProjectWindowOrder)
     $Instance.LastRefresh = [DateTimeOffset]::UtcNow
 } catch {
@@ -1323,6 +1353,19 @@ Do you want to terminate the orphaned process(es)?
                 [Parameter(Mandatory)][string]$Reason
             )
 
+            $isAgent = ($Instance.Key -like 'codex-agent-*')
+            if ($isAgent) {
+                $currentMatching = @(Get-ManagerMatchingProcesses -Instance $Instance)
+                Write-ManagerLog -Event 'orphan-processes-auto-kill-agent' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    reason=$Reason
+                    process_ids=@($currentMatching | ForEach-Object { [int]$_.ProcessId })
+                }
+                Remove-ManagerInstance -Key $Instance.Key -StopProcesses
+                return
+            }
+
             $prompt = Invoke-ManagerOrphanProcessPrompt -Instance $Instance -ProcessDiagnostics $ProcessDiagnostics -CdpSnapshot $CdpSnapshot -Reason $Reason
             $currentMatching = @(Get-ManagerMatchingProcesses -Instance $Instance)
             $currentVisibleWindowCount = 0
@@ -1390,6 +1433,7 @@ Do you want to terminate the orphaned process(es)?
             $allTargets = @(Get-CodexDevToolsTargets -Port $Instance.Port)
             $targets = @($allTargets | Where-Object { Test-CodexDevToolsTarget -Target $_ })
             $cdpSnapshot = Get-ManagerCdpDiagnostics -Port $Instance.Port -KnownTargets $allTargets
+            $isAgent = ($Instance.Key -like 'codex-agent-*')
             if ($targets.Count -eq 0 -and $matching.Count -gt 0 -and
                 ([DateTime]::UtcNow -ge $Instance.StartupDeadline -or $Instance.HasSeenTarget)) {
                 if ($visible -gt 0 -or $visibleWindowCount -gt 0) {
@@ -1419,7 +1463,7 @@ Do you want to terminate the orphaned process(es)?
                     devtools_target_count=0
                     process_snapshot=$windowSnapshot
                     has_seen_target=[bool]$Instance.HasSeenTarget
-                    action='prompt-orphan-processes'
+                    action=if ($isAgent) { 'auto-kill-agent-orphan-processes' } else { 'prompt-orphan-processes' }
                     prompt_reason='empty-devtools-target-list'
                     process_diagnostics=$allProcessDiagnostics
                     process_tree=$processTreeDiagnostics
@@ -1445,7 +1489,7 @@ Do you want to terminate the orphaned process(es)?
                 }
                 return
             }
-            if ($Instance.HasSeenWindow) {
+            if ($Instance.HasSeenWindow -or ($isAgent -and $Instance.HasSeenTarget)) {
                 Write-ManagerLog -Event 'close-check' -Fields @{
                     launcher_key=$Instance.Key
                     port=$Instance.Port
@@ -1454,7 +1498,7 @@ Do you want to terminate the orphaned process(es)?
                     visible_window_count=$visibleWindowCount
                     process_snapshot=$windowSnapshot
                     has_seen_window=[bool]$Instance.HasSeenWindow
-                    action='prompt-orphan-processes'
+                    action=if ($isAgent) { 'auto-kill-agent-orphan-processes' } else { 'prompt-orphan-processes' }
                     prompt_reason='all-windows-closed'
                     process_diagnostics=$allProcessDiagnostics
                     process_tree=$processTreeDiagnostics
@@ -1954,6 +1998,7 @@ Do you want to terminate the orphaned process(es)?
                         KnownWindowHandles = [hashtable]::Synchronized(@{})
                         PrimaryWindowHandles = [hashtable]::Synchronized(@{})
                         WindowProjectNames = [hashtable]::Synchronized(@{})
+                        WindowTitleOrdinals = [hashtable]::Synchronized(@{})
                         KnownTargetUrls = [hashtable]::Synchronized(@{})
                         ProjectWindowOrder = @()
                         PageHealthScanPowerShell = $null
@@ -2174,7 +2219,11 @@ Do you want to terminate the orphaned process(es)?
                         $instance.CdpAutoAttach = $false
                         $instance.CdpStarting = $false
                         $visibleCount = @(Get-ManagerMatchingProcesses -Instance $instance | Where-Object { Test-CodexProcessHasVisibleWindow -Process $_ }).Count
-                        if ($instance.HasSeenWindow -and $visibleCount -eq 0) {
+                        $isAgent = ($instance.Key -like 'codex-agent-*')
+                        if ($isAgent -and $instance.HasSeenTarget) {
+                            $instance.ReconnectDeadline = [DateTime]::UtcNow
+                            Set-ManagerTask -Key ("close:$key") -DelayMilliseconds 50 -Kind 'close-check' -Data $key
+                        } elseif ($instance.HasSeenWindow -and $visibleCount -eq 0) {
                             $instance.ReconnectDeadline = [DateTime]::UtcNow
                             Set-ManagerTask -Key ("close:$key") -DelayMilliseconds 50 -Kind 'close-check' -Data $key
                         } elseif ($instance.HasSeenWindow) {

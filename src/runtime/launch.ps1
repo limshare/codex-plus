@@ -234,14 +234,19 @@ function New-CodexRtlLaunchArguments {
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
         [int]$DashboardProcessId,
-        [int]$WindowTitleOrdinal = 0
+        [int]$WindowTitleOrdinal = 0,
+        [AllowEmptyString()][string]$UserDataDirectory
     )
 
     $args = @(
         "--remote-debugging-port=$Port",
         '--remote-debugging-address=127.0.0.1'
     )
-    $userDataDir = Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey
+    $userDataDir = if ([string]::IsNullOrWhiteSpace($UserDataDirectory)) {
+        Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey
+    } else {
+        $UserDataDirectory
+    }
     if ($userDataDir) {
         $args += "--user-data-dir=$userDataDir"
     }
@@ -342,6 +347,8 @@ function Test-CodexProcessIsCodexPlusManaged {
 }
 
 function Get-CodexNextWindowTitleOrdinal {
+    param([int[]]$ReservedOrdinals = @())
+
     $managedBrowserProcesses = @(
         Get-CodexDesktopProcesses | Where-Object {
             (Test-CodexProcessIsBrowserProcess -Process $_) -and
@@ -374,7 +381,45 @@ function Get-CodexNextWindowTitleOrdinal {
         }
     }
 
-    return [Math]::Max($managedBrowserProcesses.Count, $maxOrdinal) + 1
+    foreach ($reservedOrdinal in @($ReservedOrdinals)) {
+        if ([int]$reservedOrdinal -gt $maxOrdinal) {
+            $maxOrdinal = [int]$reservedOrdinal
+        }
+    }
+
+    $nextOrdinal = [Math]::Max($managedBrowserProcesses.Count, $maxOrdinal) + 1
+    while ($nextOrdinal -in @($ReservedOrdinals)) {
+        $nextOrdinal += 1
+    }
+    return $nextOrdinal
+}
+
+function Get-CodexWindowTitleOrdinal {
+    param(
+        [Parameter(Mandatory)]$Process,
+        [Parameter(Mandatory)][IntPtr]$WindowHandle,
+        [Parameter(Mandatory)][IntPtr]$PrimaryWindowHandle,
+        [int]$ProcessOrdinal = 0
+    )
+
+    if (-not $script:CodexPlusWindowTitleOrdinals) {
+        $script:CodexPlusWindowTitleOrdinals = @{}
+    }
+
+    $handleKey = '{0}:{1}' -f $Process.ProcessId, [int64]$WindowHandle
+    if ($script:CodexPlusWindowTitleOrdinals.ContainsKey($handleKey)) {
+        return [int]$script:CodexPlusWindowTitleOrdinals[$handleKey]
+    }
+
+    $reservedOrdinals = @($script:CodexPlusWindowTitleOrdinals.Values | ForEach-Object { [int]$_ })
+    $ordinal = if ($WindowHandle -eq $PrimaryWindowHandle -and $ProcessOrdinal -gt 0 -and $ProcessOrdinal -notin $reservedOrdinals) {
+        $ProcessOrdinal
+    } else {
+        Get-CodexNextWindowTitleOrdinal -ReservedOrdinals $reservedOrdinals
+    }
+
+    $script:CodexPlusWindowTitleOrdinals[$handleKey] = [int]$ordinal
+    return [int]$ordinal
 }
 
 function Format-CodexUsageWindowDetail {
@@ -1301,6 +1346,10 @@ public static class CodexPlusNativeWindows {
         return ShowWindow(hWnd, 6);
     }
 
+    public static bool IsWindowMinimized(IntPtr hWnd) {
+        return hWnd != IntPtr.Zero && IsIconic(hWnd);
+    }
+
     public static bool MarkProgrammaticWindow(IntPtr hWnd) {
         return hWnd != IntPtr.Zero && SetProp(hWnd, "CodexPlusProgrammaticWindow", new IntPtr(1));
     }
@@ -1776,6 +1825,12 @@ function Maximize-CodexPlusWindows {
         foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId $process.ProcessId)) {
             $handleKey = '{0}:{1}' -f $process.ProcessId, [int64]$windowHandle
             $currentWindowHandleKeys[$handleKey] = $true
+            if (Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey) {
+                Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
+                [CodexPlusNativeWindows]::MarkWindowLayoutHandled([IntPtr]$windowHandle) | Out-Null
+                $script:CodexPlusKnownWindowHandles[$handleKey] = $true
+                continue
+            }
             if ([CodexPlusNativeWindows]::IsProgrammaticWindow([IntPtr]$windowHandle)) {
                 Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
                 [CodexPlusNativeWindows]::ClearProgrammaticWindow([IntPtr]$windowHandle) | Out-Null
@@ -1831,8 +1886,12 @@ function Update-CodexWindowTitles {
     if (-not $script:CodexPlusProjectWindowOrder) {
         $script:CodexPlusProjectWindowOrder = @()
     }
+    if (-not $script:CodexPlusWindowTitleOrdinals) {
+        $script:CodexPlusWindowTitleOrdinals = @{}
+    }
     $devToolsTargets = @(Get-CodexDevToolsTargets -Port $Port | Where-Object { Test-CodexDevToolsTarget -Target $_ })
     $usageTitle = Get-CodexUsageWindowTitle
+    $currentTitleWindowHandleKeys = @{}
     $projectTargetNames = @()
     $projectTargetNamesById = @{}
     foreach ($target in $devToolsTargets) {
@@ -1923,9 +1982,10 @@ function Update-CodexWindowTitles {
             })
             $projectWindowCount = $script:CodexPlusProjectWindowOrder.Count
 
-            $usedOrdinals = @()
             foreach ($windowHandle in $windowHandles) {
                 $windowHandleKey = [string]$windowHandle
+                $titleHandleKey = '{0}:{1}' -f $process.ProcessId, [int64]$windowHandle
+                $currentTitleWindowHandleKeys[$titleHandleKey] = $true
                 $isProjectWindow = $script:CodexPlusWindowProjectNames.ContainsKey($windowHandleKey)
                 $projectName = if ($isProjectWindow) {
                     [string]$script:CodexPlusWindowProjectNames[$windowHandleKey]
@@ -1935,26 +1995,15 @@ function Update-CodexWindowTitles {
                 # Project windows share the same taskbar/window namespace as
                 # regular windows. Their project name changes the title text,
                 # but must not restart ordinal enumeration at 1 per project.
-                $windowOrdinal = if ($windowHandle -eq $primaryWindowHandle) {
-                    $processOrdinal
-                } else {
-                    $currentTitle = Get-CodexNativeWindowTitle -WindowHandle $windowHandle
-                    $titleMatch = [regex]::Match([string]$currentTitle, '^(\d+)\..+$')
-                    if ($titleMatch.Success) {
-                        $candidateOrdinal = [int]$titleMatch.Groups[1].Value
-                        if ($candidateOrdinal -gt 0 -and $candidateOrdinal -notin $usedOrdinals) {
-                            $candidateOrdinal
-                        } else {
-                            Get-CodexNextWindowTitleOrdinal
-                        }
-                    } else {
-                        Get-CodexNextWindowTitleOrdinal
-                    }
-                }
-
-                if (-not $isProjectWindow -and $windowOrdinal -gt 0) {
-                    $usedOrdinals += $windowOrdinal
-                }
+                # The native title is not an identity: Codex can temporarily
+                # replace it while a page adopts a project or usage title.
+                # Keep the ordinal attached to the native handle instead of
+                # rediscovering it from whatever title happens to be visible.
+                $windowOrdinal = Get-CodexWindowTitleOrdinal `
+                    -Process $process `
+                    -WindowHandle ([IntPtr]$windowHandle) `
+                    -PrimaryWindowHandle $primaryWindowHandle `
+                    -ProcessOrdinal $processOrdinal
                 $currentWindowTitle = Get-CodexNativeWindowTitle -WindowHandle $windowHandle
                 $projectMatch = if (-not $isProjectWindow) {
                     [regex]::Match([string]$currentWindowTitle, '^Codex Plus Project:\s*(.+)$')
@@ -1975,7 +2024,14 @@ function Update-CodexWindowTitles {
                     }
                 }
             }
+
         } catch {
+        }
+    }
+
+    foreach ($titleHandleKey in @($script:CodexPlusWindowTitleOrdinals.Keys)) {
+        if (-not $currentTitleWindowHandleKeys.ContainsKey($titleHandleKey)) {
+            $script:CodexPlusWindowTitleOrdinals.Remove($titleHandleKey)
         }
     }
 
@@ -2458,21 +2514,30 @@ function Start-CodexWithRtlDebug {
         [Parameter(Mandatory)][string]$AppExe,
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
-        [int]$WindowTitleOrdinal = 0
+        [int]$WindowTitleOrdinal = 0,
+        [AllowEmptyString()][string]$UserDataDirectory,
+        [switch]$StartMinimized
     )
 
-    $argList = Join-CodexRtlProcessArguments -Arguments (New-CodexRtlLaunchArguments -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $WindowTitleOrdinal)
+    $argList = Join-CodexRtlProcessArguments -Arguments (New-CodexRtlLaunchArguments -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $WindowTitleOrdinal -UserDataDirectory $UserDataDirectory)
     $workingDir = Get-CodexRtlWorkingDirectory
-    $userDataDir = Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey
+    $userDataDir = if ([string]::IsNullOrWhiteSpace($UserDataDirectory)) {
+        Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey
+    } else {
+        $UserDataDirectory
+    }
 
     if ($userDataDir) {
         $env:CODEX_ELECTRON_USER_DATA_PATH = $userDataDir
     }
 
-    Start-Process -FilePath $AppExe -ArgumentList $argList -WorkingDirectory $workingDir -WindowStyle Normal -ErrorAction SilentlyContinue | Out-Null
-
-    if ($userDataDir) {
-        Remove-Item Env:CODEX_ELECTRON_USER_DATA_PATH -ErrorAction SilentlyContinue
+    try {
+        $windowStyle = if ($StartMinimized) { 'Minimized' } else { 'Normal' }
+        Start-Process -FilePath $AppExe -ArgumentList $argList -WorkingDirectory $workingDir -WindowStyle $windowStyle -ErrorAction SilentlyContinue | Out-Null
+    } finally {
+        if ($userDataDir) {
+            Remove-Item Env:CODEX_ELECTRON_USER_DATA_PATH -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -2643,8 +2708,40 @@ function Get-CodexDevToolsTargets {
 
     foreach ($base in @("http://127.0.0.1:$Port", "http://[::1]:$Port")) {
         try {
-            $response = Invoke-RestMethod -Uri "$base/json/list" -UseBasicParsing -TimeoutSec 2
-            return @($response | ForEach-Object { $_ })
+            # Invoke-RestMethod unwraps a JSON array into one object whose
+            # properties become arrays when multiple renderer targets exist.
+            # Parse the raw response instead so every target remains an
+            # independent object for injection and window reconciliation. On
+            # Windows PowerShell 5, ConvertFrom-Json still represents that
+            # top-level array as one object with array-valued properties, so
+            # expand those properties explicitly.
+            $response = Invoke-WebRequest -Uri "$base/json/list" -UseBasicParsing -TimeoutSec 2
+            $decoded = $response.Content | ConvertFrom-Json
+            if ($decoded -is [System.Array]) {
+                $targets = @($decoded)
+            } else {
+                $properties = @($decoded.PSObject.Properties)
+                $targetCount = 0
+                foreach ($property in $properties) {
+                    $propertyCount = @($property.Value).Count
+                    if ($propertyCount -gt $targetCount) { $targetCount = $propertyCount }
+                }
+                if ($targetCount -le 1) {
+                    $targets = @($decoded)
+                } else {
+                    $targets = @(
+                        for ($index = 0; $index -lt $targetCount; $index++) {
+                            $target = [ordered]@{}
+                            foreach ($property in $properties) {
+                                $values = @($property.Value)
+                                $target[$property.Name] = if ($values.Count -gt 1) { $values[$index] } else { $values[0] }
+                            }
+                            [pscustomobject]$target
+                        }
+                    )
+                }
+            }
+            return @($targets | ForEach-Object { $_ })
         } catch {
             continue
         }

@@ -11,6 +11,7 @@ param(
     [int]$PreferredPort,
     [AllowEmptyString()][string]$LauncherKey,
     [switch]$InstallCodexPlus,
+    [switch]$LaunchCodexAgent,
     [switch]$SkipMain
 )
 
@@ -70,6 +71,11 @@ if ($SkipMain) {
 
 if ($InstallCodexPlus) {
     Install-CodexRtlPatch
+    return
+}
+
+if ($LaunchCodexAgent) {
+    Launch-CodexAgentWindow | ConvertTo-Json -Depth 8 -Compress
     return
 }
 

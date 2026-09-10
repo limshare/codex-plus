@@ -33,6 +33,9 @@ Assert-True ($statePath.EndsWith('Codex Plus\state.json')) 'State path should be
 Assert-True ((Get-CodexRtlRuntimeRoot).EndsWith('Codex Plus\runtime')) 'Runtime root should be under LocalAppData.'
 Assert-True (-not [bool](Get-Command -Name Get-CodexRtlWatcherTaskName -CommandType Function -ErrorAction SilentlyContinue)) 'Codex runtime patch should not expose watcher task helpers.'
 Assert-True (-not [bool](Get-Command -Name Start-CodexRtlWatcher -CommandType Function -ErrorAction SilentlyContinue)) 'Codex runtime patch should not expose a background watcher.'
+Assert-True ((Get-CodexPlusAgentUserDataDirectory -AgentKey 'codex-agent-test').EndsWith('Codex Plus\profile\agent-codex-agent-test')) 'Codex agent launches should use a distinct profile namespace.'
+Assert-True (Test-CodexPlusAgentLauncherKey -LauncherKey 'codex-agent-test') 'Codex agent launcher keys should be recognized by runtime window management.'
+Assert-True (-not (Test-CodexPlusAgentLauncherKey -LauncherKey 'shared')) 'The shared user launcher must not be treated as an agent launcher.'
 
 $tmpRuntimeRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-runtime-copy-test-{0}" -f ([guid]::NewGuid()))
 New-Item -ItemType Directory -Force -Path $tmpRuntimeRoot | Out-Null
@@ -160,10 +163,19 @@ Assert-True ($launchBody.Contains('Register-CodexPlusManagerInstance')) 'Codex l
 Assert-True ($launchBody.Contains('Wait-CodexPlusManagerInstanceTarget')) 'Codex launch should verify that the manager survives until the renderer target appears.'
 Assert-True ($launchBody.Contains('using one-shot launch injection')) 'Codex launch should fall back to one-shot injection when manager readiness is lost.'
 Assert-True ($launchBody.Contains('Invoke-CodexPlusInjection -Port $port -LauncherKey $LauncherKey')) 'Codex launch should fall back to direct Plus injection when manager registration is unavailable.'
+$agentLaunchBody = (Get-Command -Name Launch-CodexAgentWindow -CommandType Function).ScriptBlock.ToString()
+Assert-True ($agentLaunchBody.Contains('Get-CodexRtlAvailablePort')) 'Codex agent launch should allocate a fresh debug port.'
+Assert-True ($agentLaunchBody.Contains('Get-CodexPlusAgentUserDataDirectory')) 'Codex agent launch should allocate an isolated profile.'
+Assert-True ($agentLaunchBody.Contains('-ManagerKey $agentKey')) 'Codex agent launch should register its manager instance under a unique key.'
+Assert-True ($agentLaunchBody.Contains('-StartMinimized')) 'Codex agent launch should start minimized.'
 Assert-True (-not [bool](Get-Command -Name Watch-CodexCloseToQuit -CommandType Function -ErrorAction SilentlyContinue)) 'The retired per-window polling watchdog should not be loaded.'
 $devToolsBody = (Get-Command -Name Get-CodexDevToolsTargets -CommandType Function).ScriptBlock.ToString()
 Assert-True ($devToolsBody.Contains('ForEach-Object { $_ }')) 'Codex DevTools target enumeration should flatten multiple page targets.'
+Assert-True ($devToolsBody.Contains('Invoke-WebRequest')) 'Codex DevTools target enumeration should read the raw target-list response.'
+Assert-True ($devToolsBody.Contains('ConvertFrom-Json')) 'Codex DevTools target enumeration should parse each target independently.'
 $nativeNewWindowBody = (Get-Command -Name Open-CodexNativeNewWindow -CommandType Function).ScriptBlock.ToString()
+$launchSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\launch.ps1')
+Assert-True ($launchSource.Contains('IsWindowMinimized')) 'Native window diagnostics should expose minimized state for agent-launch verification.'
 Assert-True ($nativeNewWindowBody.Contains("{ '/' }")) 'Shortcut launches should open the same safe home route as the working in-app New window button.'
 Assert-True (-not $nativeNewWindowBody.Contains('data-app-action-sidebar-thread-id')) 'Shortcut launches should not infer a native route from compound DOM thread keys.'
 Assert-True (-not $nativeNewWindowBody.Contains('00000000-0000-0000-0000-000000000000')) 'Shortcut launches should not fabricate a conversation id.'
@@ -608,6 +620,9 @@ Assert-True ($args -contains '--remote-debugging-port=18317') 'Launch args shoul
 Assert-True ($args -contains '--remote-debugging-address=127.0.0.1') 'Launch args should bind CDP to loopback only.'
 $argsWithOrdinal = New-CodexRtlLaunchArguments -Port 18317 -WindowTitleOrdinal 2
 Assert-True ($argsWithOrdinal -contains '--codex-plus-window-title-ordinal=2') 'Launch args should carry the taskbar title ordinal when one is assigned.'
+$agentArgs = New-CodexRtlLaunchArguments -Port 18318 -LauncherKey 'codex-agent-test' -UserDataDirectory 'C:\Temp\codex-agent-profile'
+Assert-True ($agentArgs -contains '--remote-debugging-port=18318') 'Agent launch args should use the requested fresh port.'
+Assert-True ($agentArgs -contains '--user-data-dir=C:\Temp\codex-agent-profile') 'Agent launch args should use the isolated profile override.'
 
 $tmpScopedArgsRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-launch-args-test-{0}" -f ([guid]::NewGuid()))
 $oldLocalAppDataForLaunchArgs = $env:LOCALAPPDATA
@@ -665,6 +680,15 @@ $script:MockCodexProcesses = @(
 )
 function Get-CodexDesktopProcesses { @($script:MockCodexProcesses) }
 Assert-Equal 5 (Get-CodexNextWindowTitleOrdinal) 'Next taskbar title ordinal should advance past the highest live managed ordinal.'
+
+$script:CodexPlusWindowTitleOrdinals = @{
+    '701:1001' = 2
+}
+$stableProcess = [pscustomobject]@{ ProcessId = 701 }
+$stablePrimaryHandle = [IntPtr]1000
+Assert-Equal 2 (Get-CodexWindowTitleOrdinal -Process $stableProcess -WindowHandle ([IntPtr]1001) -PrimaryWindowHandle $stablePrimaryHandle -ProcessOrdinal 1) 'A window should keep its assigned taskbar ordinal when its native title changes.'
+Assert-Equal 5 (Get-CodexWindowTitleOrdinal -Process $stableProcess -WindowHandle ([IntPtr]1002) -PrimaryWindowHandle $stablePrimaryHandle -ProcessOrdinal 1) 'A new window should receive a fresh taskbar ordinal without reassigning existing windows.'
+Assert-Equal 2 $script:CodexPlusWindowTitleOrdinals['701:1001'] 'The stable taskbar ordinal map should preserve the original window assignment.'
 
 $script:DirectStartProcessCalls = @()
 function Start-Process {
@@ -1697,6 +1721,8 @@ Assert-True ($launchSource.Contains('GetWindow(hWnd, GW_OWNER) == IntPtr.Zero'))
 Assert-True ($launchSource.Contains('function Maximize-CodexPlusWindows')) 'The Plus runtime should have a managed-window maximize helper.'
 Assert-True ($managerSource.Contains('Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key')) 'The global manager should maximize newly event-discovered Plus windows.'
 Assert-True ($launchSource.Contains('$script:CodexPlusKnownWindowHandles')) 'Window maximization should retain per-handle state.'
+Assert-True ($launchSource.Contains('$script:CodexPlusWindowTitleOrdinals')) 'Native title ordinals should be retained per native window handle.'
+Assert-True ($launchSource.Contains('The native title is not an identity')) 'Native title reconciliation should not rediscover ordinals from mutable title text.'
 Assert-True ($launchSource.Contains('$currentWindowHandleKeys')) 'Window maximization should distinguish closed windows from minimized windows.'
 $maximizeBody = (Get-Command -Name Maximize-CodexPlusWindows -CommandType Function).ScriptBlock.ToString()
 Assert-True ($maximizeBody.Contains('Test-CodexProcessHasRtlDebugPort -Process $_ -Port $Port')) 'Window maximization should target only the process that owns the watched launch port.'

@@ -14,8 +14,9 @@ This project is derived from [`Ben-Boaron0/codex-rtl-fix`](https://github.com/Be
 
 Examples of other projects exploring RTL support for Codex Desktop:
 
-- [`mmnaderi/codex-rtl`](https://github.com/mmnaderi/codex-rtl) — a cross-platform RTL patcher with mixed-script direction detection, math and LaTeX handling, RTL tables, and configurable display settings.
-- [`Menachem138/rtl-forge`](https://github.com/Menachem138/rtl-forge) — a conservative, CSS-first RTL approach for Codex Desktop. Its contract uses `unicode-bidi: plaintext`, avoids mutating text nodes or inserting artificial bidi characters, and applies broad CSS rules with `!important` for resilience against internal styles.
+- [`mmnaderi/codex-rtl`](https://github.com/mmnaderi/codex-rtl) — a cross-platform (Windows, macOS, Linux via `npx`) RTL patcher with mixed-script direction detection, math and LaTeX handling, RTL tables, and a custom font settings panel for Persian, Arabic, and Hebrew.
+- [`Menachem138/rtl-forge`](https://github.com/Menachem138/rtl-forge) — a conservative, CSS-first RTL approach using `unicode-bidi: plaintext` that avoids mutating text nodes or inserting artificial bidi characters (macOS / Electron).
+- [`Quegenx/codex-hebrew`](https://github.com/Quegenx/codex-hebrew) — full Hebrew UI localization and translation (22MB+ catalog with ICU format support) and standalone installers for macOS and Windows.
 
 More related projects can be added here as the ecosystem grows.
 

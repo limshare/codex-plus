@@ -19,7 +19,31 @@ function Get-CodexDevToolsPage {
     # are arrays when several targets are present. Parse the raw JSON so each
     # target remains an independent object and -Id can select it reliably.
     $rawList = (Invoke-WebRequest -Uri "http://127.0.0.1:$Port/json/list" -UseBasicParsing).Content
-    $pages = @($rawList | ConvertFrom-Json)
+    $decoded = $rawList | ConvertFrom-Json
+    if ($decoded -is [System.Array]) {
+        $pages = @($decoded)
+    } else {
+        $properties = @($decoded.PSObject.Properties)
+        $pageCount = 0
+        foreach ($property in $properties) {
+            $propertyCount = @($property.Value).Count
+            if ($propertyCount -gt $pageCount) { $pageCount = $propertyCount }
+        }
+        if ($pageCount -le 1) {
+            $pages = @($decoded)
+        } else {
+            $pages = @(
+                for ($index = 0; $index -lt $pageCount; $index++) {
+                    $page = [ordered]@{}
+                    foreach ($property in $properties) {
+                        $values = @($property.Value)
+                        $page[$property.Name] = if ($values.Count -gt 1) { $values[$index] } else { $values[0] }
+                    }
+                    [pscustomobject]$page
+                }
+            )
+        }
+    }
     $page = $pages |
         Where-Object { $_.type -eq 'page' -and $_.url -like 'app://*' } |
         Where-Object { [string]::IsNullOrWhiteSpace($Title) -or $_.title -eq $Title } |
@@ -101,5 +125,6 @@ function Invoke-CodexDevToolsExpression {
 }
 
 $page = Get-CodexDevToolsPage -Port $Port -Title $Title -Url $Url -Id $Id
-$response = Invoke-CodexDevToolsExpression -WebSocketDebuggerUrl ([string]$page.webSocketDebuggerUrl) -Expression $Expression
+$webSocketDebuggerUrl = ([string]$page.webSocketDebuggerUrl) -replace '^ws://127\.0\.0\.1:', 'ws://localhost:'
+$response = Invoke-CodexDevToolsExpression -WebSocketDebuggerUrl $webSocketDebuggerUrl -Expression $Expression
 $response | ConvertTo-Json -Depth 20

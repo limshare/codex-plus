@@ -51,6 +51,24 @@ function Get-CodexPlusUserDataDirectory {
     return $profilePath
 }
 
+function Get-CodexPlusAgentUserDataDirectory {
+    param([Parameter(Mandatory)][string]$AgentKey)
+
+    $profileRoot = Join-Path (Get-CodexRtlStateRoot) 'profile'
+    $safeKey = [regex]::Replace($AgentKey, '[^a-zA-Z0-9._-]', '_')
+    $profilePath = Join-Path $profileRoot ("agent-{0}" -f $safeKey)
+    if (-not (Test-Path -LiteralPath $profilePath)) {
+        New-Item -ItemType Directory -Force -Path $profilePath | Out-Null
+    }
+    return $profilePath
+}
+
+function Test-CodexPlusAgentLauncherKey {
+    param([AllowEmptyString()][string]$LauncherKey)
+
+    return $LauncherKey -like 'codex-agent-*'
+}
+
 function Get-CodexPlusSharedManagerKey {
     'shared'
 }

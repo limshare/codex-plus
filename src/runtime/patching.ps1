@@ -206,3 +206,40 @@ function Launch-CodexRtl {
         }
     }
 }
+
+function Launch-CodexAgentWindow {
+    $installInfo = Get-CodexInstallInfo
+    if (-not $installInfo.PackageFound -or -not $installInfo.AppExe -or -not (Test-Path -LiteralPath $installInfo.AppExe)) {
+        throw 'Codex Desktop was not found.'
+    }
+
+    $agentKey = 'codex-agent-{0}' -f ([guid]::NewGuid().ToString('N'))
+    $port = Get-CodexRtlAvailablePort -StartPort ((Get-CodexRtlDefaultPort) + 1)
+    $userDataDirectory = Get-CodexPlusAgentUserDataDirectory -AgentKey $agentKey
+    $registration = Register-CodexPlusManagerInstance `
+        -LauncherKey $agentKey `
+        -ManagerKey $agentKey `
+        -Port $port `
+        -UserDataDirectory $userDataDirectory
+
+    try {
+        Start-CodexWithRtlDebug `
+            -AppExe $installInfo.AppExe `
+            -Port $port `
+            -LauncherKey $agentKey `
+            -UserDataDirectory $userDataDirectory `
+            -StartMinimized
+    } catch {
+        Unregister-CodexPlusManagerInstance -LauncherKey $agentKey -ManagerKey $agentKey | Out-Null
+        throw
+    }
+
+    [pscustomobject]@{
+        ok = $true
+        launcher_key = $agentKey
+        manager_key = $agentKey
+        port = $port
+        user_data_dir = $userDataDirectory
+        instances = @($registration.instances)
+    }
+}
