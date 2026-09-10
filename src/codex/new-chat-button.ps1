@@ -371,15 +371,41 @@ function Get-CodexNewChatButtonPayload {
     }
   }
 
+  function styleComposerUtilityBarSurface(surface) {
+    if (!isElement(surface)) return;
+    // Keep the native blank-chat row and the detached in-chat copy on the
+    // same visual contract. The native row can carry transparent/theme
+    // classes while the copied row can retain stale classes from the chat in
+    // which it was captured, so the important surface values are explicit.
+    surface.style.background = PERSISTENT_UTILITY_BAR_BACKGROUND;
+    surface.style.backgroundImage = 'none';
+    surface.style.borderTopLeftRadius = '32px';
+    surface.style.borderTopRightRadius = '32px';
+    surface.style.borderBottomLeftRadius = '0px';
+    surface.style.borderBottomRightRadius = '0px';
+    surface.style.boxSizing = 'border-box';
+  }
+
+  function styleComposerUtilityBarRow(row) {
+    if (!isElement(row)) return;
+    styleComposerUtilityBarSurface(row);
+    // The native blank-chat row defaults to gap-2 and p-0.5, while the
+    // persistent in-chat copy uses gap-1, px-4, and py-2. Apply the latter
+    // geometry to the live row so both states have the same visual height and
+    // breathing room around their controls.
+    row.style.gap = '4px';
+    row.style.padding = '8px 16px';
+    row.style.border = '1px solid rgba(0, 0, 0, 0.12)';
+    row.style.borderBottom = '0px';
+  }
+
   function stylePersistentUtilityBar(bar) {
     if (!isElement(bar)) return;
     // Existing chats render this row as a detached copy above the native
     // composer. Give that copy the same solid, rounded top surface as the
     // utility row on a blank/new chat, regardless of the cloned wrapper's
     // native transparency or radius classes.
-    bar.style.borderTopLeftRadius = '32px';
-    bar.style.borderTopRightRadius = '32px';
-    bar.style.background = PERSISTENT_UTILITY_BAR_BACKGROUND;
+    styleComposerUtilityBarRow(bar);
     bar.style.opacity = '1';
     bar.style.backdropFilter = 'none';
   }
@@ -388,13 +414,8 @@ function Get-CodexNewChatButtonPayload {
     if (!isElement(root)) return;
     const rail = root.querySelector('[data-composer-rail]');
     const row = findComposerUtilityBarRow(root);
-    [rail, row].filter(isElement).forEach((surface) => {
-      surface.style.background = PERSISTENT_UTILITY_BAR_BACKGROUND;
-      surface.style.borderTopLeftRadius = '32px';
-      surface.style.borderTopRightRadius = '32px';
-      surface.style.borderBottomLeftRadius = '0px';
-      surface.style.borderBottomRightRadius = '0px';
-    });
+    if (isElement(rail)) styleComposerUtilityBarSurface(rail);
+    styleComposerUtilityBarRow(row);
   }
 
   function styleFlatComposerSurface(root) {
