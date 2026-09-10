@@ -17,8 +17,10 @@ function Get-CodexRtlPayload {
     'span[data-thread-title="true"]',
     'div[data-app-action-sidebar-project-row]',
     '[data-app-action-sidebar-project-label]',
+    '[data-testid="app-shell-header-context-menu-surface"] [data-app-shell-page-header] button',
     '[data-testid="app-shell-header-context-menu-surface"] .min-w-0.truncate[data-state]'
   ].join(',');
+  const SIDEBAR_ROOT_SELECTOR = '[data-app-action-sidebar-scroll]';
   const COMPOSER_SELECTOR = '[contenteditable], [contenteditable="true"], [contenteditable=true], div.ProseMirror, textarea';
   const LIST_CONTAINER_SELECTOR = 'ol, ul';
   const LIST_ITEM_SELECTOR = 'li';
@@ -280,8 +282,23 @@ function Get-CodexRtlPayload {
 
   function processTitles() {
     for (const title of document.querySelectorAll(TITLE_SELECTOR)) {
+      // Keep the project row available for selector compatibility, but never
+      // apply text bidi styles to its flex layout wrapper.
+      if (title.matches('div[data-app-action-sidebar-project-row]')) continue;
+
       const text = getMeaningfulText(title);
       if (!text.trim()) continue;
+
+      // Sidebar rows are flex layouts. Keep the row wrapper neutral, but use
+      // the title's actual content direction so English-only labels remain
+      // LTR while a project suffix after Hebrew resolves to visual left/end.
+      if (title.closest(SIDEBAR_ROOT_SELECTOR)) {
+        const sidebarDirection = classifyDirection(text);
+        const sidebarUnicodeBidi = sidebarDirection === 'rtl' ? 'plaintext' : 'isolate';
+        setOwnedDirection(title, sidebarDirection, sidebarDirection, sidebarUnicodeBidi, true);
+        continue;
+      }
+
       const direction = classifyDirection(text);
       setOwnedDirection(title, direction, direction, 'isolate', true);
     }

@@ -3826,13 +3826,13 @@ function Get-CodexSidebarPagingPayload {
     const titleHost = titleElement?.parentElement;
     const titleRow = titleHost?.parentElement;
     if (titleElement) {
-      // Recents use one stable visual starting edge for every language. The
-      // native row may carry a per-title RTL direction attribute, which
-      // right-aligns Hebrew text and makes otherwise identical Recents rows
-      // appear to have different margins.
-      titleElement.style.direction = 'ltr';
-      titleElement.style.textAlign = 'left';
-      titleElement.style.unicodeBidi = 'normal';
+      // Keep the row wrapper's flex direction untouched. Hebrew/mixed titles
+      // stay RTL so a following English project suffix lands at visual
+      // left/end, while English-only titles keep their native LTR direction.
+      const hasRtlTitleText = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(titleElement.textContent || '');
+      titleElement.style.direction = hasRtlTitleText ? 'rtl' : 'ltr';
+      titleElement.style.textAlign = hasRtlTitleText ? 'right' : 'left';
+      titleElement.style.unicodeBidi = hasRtlTitleText ? 'plaintext' : 'isolate';
       if (titleHost) {
         titleHost.style.paddingLeft = '24px';
         titleHost.style.paddingRight = '24px';
