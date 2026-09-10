@@ -54,7 +54,7 @@ function Rotate-CodexPlusManagerLog {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.10.2'
+    '2026.09.10.8'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -934,6 +934,192 @@ try {
             }
         }
 
+        function Close-CodexDevToolsTarget {
+            param(
+                [Parameter(Mandatory)][int]$Port,
+                [Parameter(Mandatory)][string]$TargetId,
+                [string]$WebSocketDebuggerUrl
+            )
+
+            foreach ($base in @("http://127.0.0.1:$Port", "http://[::1]:$Port")) {
+                try {
+                    $response = Invoke-WebRequest `
+                        -Uri ("{0}/json/close/{1}" -f $base, $TargetId) `
+                        -UseBasicParsing `
+                        -TimeoutSec 2
+                    if ([int]$response.StatusCode -ge 200 -and [int]$response.StatusCode -lt 300) {
+                        return $true
+                    }
+                } catch {
+                }
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($WebSocketDebuggerUrl)) {
+                try {
+                    $response = Invoke-CodexCdpCommand `
+                        -WebSocketDebuggerUrl $WebSocketDebuggerUrl `
+                        -Command (New-CodexCdpCommand -Id 7101 -Method 'Target.closeTarget' -Params @{ targetId = $TargetId }) `
+                        -TimeoutMilliseconds 2000
+                    $result = $response | ConvertFrom-Json
+                    if ([bool]$result.result.success) { return $true }
+                } catch {
+                }
+            }
+
+            return $false
+        }
+
+        function Replace-ManagerSnaggedWindow {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][string]$TargetId,
+                [string]$TargetUrl,
+                [string]$TargetWebSocketDebuggerUrl,
+                [string]$BodyText
+            )
+
+            if (-not $Instance -or [string]::IsNullOrWhiteSpace($TargetId)) { return }
+            if ($Instance.SnagRecoveryTargets.ContainsKey($TargetId)) { return }
+            $Instance.SnagRecoveryTargets[$TargetId] = [DateTimeOffset]::UtcNow
+
+            Write-ManagerLog -Event 'snag-window-replacement-started' -Fields @{
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                target_id=$TargetId
+                target_url=$TargetUrl
+                body_text=$BodyText
+            }
+
+            $replacementOpened = $false
+            try {
+                # Open first so a single-window session is not left without a
+                # usable Codex surface if closing the broken target succeeds.
+                $replacementOpened = [bool](Open-CodexNativeNewWindow -Port $Instance.Port -Path '/')
+            } catch {
+                Write-ManagerLog -Event 'snag-window-replacement-open-error' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    target_id=$TargetId
+                    error=$_.Exception.Message
+                }
+            }
+
+            if (-not $replacementOpened) {
+                $Instance.SnagRecoveryTargets.Remove($TargetId)
+                Write-ManagerLog -Event 'snag-window-replacement-skipped' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    target_id=$TargetId
+                    reason='replacement-window-not-opened'
+                }
+                return
+            }
+
+            $closed = Close-CodexDevToolsTarget `
+                -Port $Instance.Port `
+                -TargetId $TargetId `
+                -WebSocketDebuggerUrl $TargetWebSocketDebuggerUrl
+            if ($closed) {
+                Add-EventCount 'snag_window_replaced'
+                Write-ManagerLog -Event 'snag-window-replaced' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    target_id=$TargetId
+                    replacement_opened=$replacementOpened
+                }
+                Set-ManagerTask -Key ("target-reconcile:$($Instance.Key):snag") -DelayMilliseconds 250 -Kind 'target-reconcile' -Data $Instance.Key
+                Set-ManagerTask -Key ("refresh:$($Instance.Key)") -DelayMilliseconds 500 -Kind 'refresh' -Data $Instance.Key
+            } else {
+                $Instance.SnagRecoveryTargets.Remove($TargetId)
+                Write-ManagerLog -Event 'snag-window-replacement-close-error' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    target_id=$TargetId
+                    replacement_opened=$replacementOpened
+                }
+            }
+        }
+
+        function Stop-PageHealthScanWorker {
+            param($Instance)
+            if (-not $Instance) { return }
+            try { if ($Instance.PageHealthScanPowerShell) { $Instance.PageHealthScanPowerShell.Dispose() } } catch { }
+            $Instance.PageHealthScanPowerShell = $null
+            $Instance.PageHealthScanAsync = $null
+            $Instance.PageHealthScanRunning = $false
+        }
+
+        function Start-PageHealthScan {
+            param($Instance)
+            if (-not $Instance) { return }
+            if ($Instance.PageHealthScanRunning -and $Instance.PageHealthScanAsync -and -not $Instance.PageHealthScanAsync.IsCompleted) {
+                $Instance.PageHealthScanPending = $true
+                return
+            }
+            Stop-PageHealthScanWorker -Instance $Instance
+            $worker = [PowerShell]::Create()
+            $workerScript = @'
+param($Shared, [string]$LauncherKey, [int]$Port, [string]$PatchScript)
+$errorMessage = $null
+try {
+    . $PatchScript -SkipMain
+    $snagExpression = @"
+(() => {
+  const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+  return JSON.stringify({
+    snag: /ChatGPT\s+hit\s+a\s+snag/i.test(text) && /Try\s+again\s+to\s+continue/i.test(text),
+    text: text.slice(0, 240)
+  });
+})()
+"@
+    foreach ($target in @(Get-CodexDevToolsTargets -Port $Port | Where-Object { Test-CodexDevToolsTarget -Target $_ })) {
+        try {
+            $response = Invoke-CodexCdpCommand `
+                -WebSocketDebuggerUrl $target.webSocketDebuggerUrl `
+                -Command (New-CodexCdpCommand -Id 7102 -Method 'Runtime.evaluate' -Params @{
+                    expression = $snagExpression
+                    returnByValue = $true
+                }) `
+                -TimeoutMilliseconds 1500
+            $payload = $response | ConvertFrom-Json
+            $value = [string]$payload.result.result.value
+            if ([string]::IsNullOrWhiteSpace($value)) { continue }
+            $health = $value | ConvertFrom-Json
+            if ([bool]$health.snag) {
+                [void]$Shared.Queue.Enqueue([pscustomobject]@{
+                    kind='page-health-snag'
+                    launcher_key=$LauncherKey
+                    target_id=[string]$target.id
+                    target_url=[string]$target.url
+                    target_websocket_debugger_url=[string]$target.webSocketDebuggerUrl
+                    body_text=[string]$health.text
+                })
+            }
+        } catch {
+        }
+    }
+} catch {
+    $errorMessage = $_.Exception.Message
+} finally {
+    [void]$Shared.Queue.Enqueue([pscustomobject]@{
+        kind='page-health-scan-complete'
+        launcher_key=$LauncherKey
+        error=$errorMessage
+    })
+    [void]$Shared.Signal.Set()
+}
+'@
+            $patchScript = Join-Path $runtimeRoot 'patch.ps1'
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($patchScript)
+            $Instance.PageHealthScanPowerShell = $worker
+            $Instance.PageHealthScanRunning = $true
+            $Instance.PageHealthScanPending = $false
+            $Instance.PageHealthScanAsync = $worker.BeginInvoke()
+            Add-EventCount 'page_health_scan_started'
+            Write-ManagerLog -Event 'page-health-scan-started' -Fields @{ launcher_key=$Instance.Key; port=$Instance.Port }
+            Set-ManagerTask -Key ("page-health:$($Instance.Key)") -DelayMilliseconds 10000 -Kind 'page-health-scan' -Data $Instance.Key
+        }
+
         function Refresh-ManagerInstance {
             param($Instance, [switch]$PublishUsage)
             if (-not $Instance) { return }
@@ -1043,6 +1229,7 @@ try {
             $instance.InjectionWorkers.Clear()
             $instance.InjectingTargetIds.Clear()
             Stop-RefreshWorker -Instance $instance
+            Stop-PageHealthScanWorker -Instance $instance
             Stop-CdpWorker -Instance $instance
             $instances.Remove($Key)
             Add-EventCount 'instance_removed'
@@ -1769,6 +1956,11 @@ Do you want to terminate the orphaned process(es)?
                         WindowProjectNames = [hashtable]::Synchronized(@{})
                         KnownTargetUrls = [hashtable]::Synchronized(@{})
                         ProjectWindowOrder = @()
+                        PageHealthScanPowerShell = $null
+                        PageHealthScanAsync = $null
+                        PageHealthScanRunning = $false
+                        PageHealthScanPending = $false
+                        SnagRecoveryTargets = [hashtable]::Synchronized(@{})
                         Payload = $null
                         LastRefresh = $null
                         RefreshPowerShell = $null
@@ -1781,6 +1973,7 @@ Do you want to terminate the orphaned process(es)?
                     Remove-ManagerTask -Key 'manager-idle'
                     Start-CdpWorker -Instance $instance
                     Set-ManagerTask -Key ("refresh:$key") -DelayMilliseconds 100 -Kind 'refresh' -Data $key
+                    Set-ManagerTask -Key ("page-health:$key") -DelayMilliseconds 3000 -Kind 'page-health-scan' -Data $key
                     Set-ManagerTask -Key ("startup:$key") -DelayMilliseconds 30000 -Kind 'close-check' -Data $key
                     # Usage Dashboard disabled: Start-ManagerDashboard
                     Add-EventCount 'instance_registered'
@@ -2055,6 +2248,7 @@ Do you want to terminate the orphaned process(es)?
                             $instance.KnownTargetUrls.Remove($targetId)
                             $instance.InjectedTargetIds.Remove($targetId)
                             $instance.InjectingTargetIds.Remove($targetId)
+                            $instance.SnagRecoveryTargets.Remove($targetId)
                         }
                         return
                     }
@@ -2100,6 +2294,39 @@ Do you want to terminate the orphaned process(es)?
                         }
                     }
                 }
+                'page-health-snag' {
+                    $key = [string]$Message.launcher_key
+                    if ($instances.ContainsKey($key)) {
+                        Replace-ManagerSnaggedWindow `
+                            -Instance $instances[$key] `
+                            -TargetId ([string]$Message.target_id) `
+                            -TargetUrl ([string]$Message.target_url) `
+                            -TargetWebSocketDebuggerUrl ([string]$Message.target_websocket_debugger_url) `
+                            -BodyText ([string]$Message.body_text)
+                    }
+                }
+                'page-health-scan-complete' {
+                    $key = [string]$Message.launcher_key
+                    if ($instances.ContainsKey($key)) {
+                        $instance = $instances[$key]
+                        $pending = [bool]$instance.PageHealthScanPending
+                        try {
+                            if ($instance.PageHealthScanPowerShell -and $instance.PageHealthScanAsync) {
+                                $instance.PageHealthScanPowerShell.EndInvoke($instance.PageHealthScanAsync) | Out-Null
+                            }
+                        } catch { }
+                        Stop-PageHealthScanWorker -Instance $instance
+                        Add-EventCount 'page_health_scan_completed'
+                        if ($Message.error) {
+                            Write-ManagerLog -Event 'page-health-scan-error' -Fields @{ launcher_key=$key; error=[string]$Message.error }
+                        }
+                        if ($pending) {
+                            Set-ManagerTask -Key ("page-health:$key") -DelayMilliseconds 0 -Kind 'page-health-scan' -Data $key
+                        } else {
+                            Set-ManagerTask -Key ("page-health:$key") -DelayMilliseconds 2500 -Kind 'page-health-scan' -Data $key
+                        }
+                    }
+                }
                 'refresh-complete' {
                     $key = [string]$Message.launcher_key
                     if ($instances.ContainsKey($key)) {
@@ -2130,6 +2357,7 @@ Do you want to terminate the orphaned process(es)?
                     Schedule-UsageBoundary
                 }
                 'refresh' { if ($instances.ContainsKey([string]$Task.Data)) { Refresh-ManagerInstance -Instance $instances[[string]$Task.Data] } }
+                'page-health-scan' { if ($instances.ContainsKey([string]$Task.Data)) { Start-PageHealthScan -Instance $instances[[string]$Task.Data] } }
                 'close-check' { if ($instances.ContainsKey([string]$Task.Data)) { Test-ManagerInstanceClosed -Instance $instances[[string]$Task.Data] } }
                 'manager-heartbeat' { Write-ManagerHeartbeat }
                 'cdp-retry' {

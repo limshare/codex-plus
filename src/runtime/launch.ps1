@@ -1225,6 +1225,9 @@ public static class CodexPlusNativeWindows {
     private static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     private static extern IntPtr GetWindow(IntPtr hWnd, uint command);
 
     [DllImport("user32.dll")]
@@ -1232,6 +1235,15 @@ public static class CodexPlusNativeWindows {
 
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int command);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetProp(IntPtr hWnd, string lpString, IntPtr hData);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr GetProp(IntPtr hWnd, string lpString);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr RemoveProp(IntPtr hWnd, string lpString);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
@@ -1280,6 +1292,33 @@ public static class CodexPlusNativeWindows {
             return false;
         }
         return ShowWindow(hWnd, 3);
+    }
+
+    public static bool MinimizeWindow(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero || IsIconic(hWnd)) {
+            return false;
+        }
+        return ShowWindow(hWnd, 6);
+    }
+
+    public static bool MarkProgrammaticWindow(IntPtr hWnd) {
+        return hWnd != IntPtr.Zero && SetProp(hWnd, "CodexPlusProgrammaticWindow", new IntPtr(1));
+    }
+
+    public static bool IsProgrammaticWindow(IntPtr hWnd) {
+        return hWnd != IntPtr.Zero && GetProp(hWnd, "CodexPlusProgrammaticWindow") != IntPtr.Zero;
+    }
+
+    public static bool ClearProgrammaticWindow(IntPtr hWnd) {
+        return hWnd != IntPtr.Zero && RemoveProp(hWnd, "CodexPlusProgrammaticWindow") != IntPtr.Zero;
+    }
+
+    public static bool MarkWindowLayoutHandled(IntPtr hWnd) {
+        return hWnd != IntPtr.Zero && SetProp(hWnd, "CodexPlusWindowLayoutHandled", new IntPtr(1));
+    }
+
+    public static bool IsWindowLayoutHandled(IntPtr hWnd) {
+        return hWnd != IntPtr.Zero && GetProp(hWnd, "CodexPlusWindowLayoutHandled") != IntPtr.Zero;
     }
 }
 
@@ -1684,6 +1723,34 @@ function Set-CodexNativeWindowMaximized {
     return [CodexPlusNativeWindows]::MaximizeWindow($WindowHandle)
 }
 
+function Set-CodexNativeWindowMinimized {
+    param([Parameter(Mandatory)][IntPtr]$WindowHandle)
+
+    if ($WindowHandle -eq [IntPtr]::Zero) {
+        return $false
+    }
+
+    if (-not ('CodexPlusNativeWindows' -as [type])) {
+        Get-CodexNativeWindowTitle -WindowHandle ([IntPtr]::Zero) | Out-Null
+    }
+
+    return [CodexPlusNativeWindows]::MinimizeWindow($WindowHandle)
+}
+
+function Set-CodexNativeWindowProgrammatic {
+    param([Parameter(Mandatory)][IntPtr]$WindowHandle)
+
+    if ($WindowHandle -eq [IntPtr]::Zero) {
+        return $false
+    }
+
+    if (-not ('CodexPlusNativeWindows' -as [type])) {
+        Get-CodexNativeWindowTitle -WindowHandle ([IntPtr]::Zero) | Out-Null
+    }
+
+    return [CodexPlusNativeWindows]::MarkProgrammaticWindow($WindowHandle)
+}
+
 function Maximize-CodexPlusWindows {
     param(
         [Parameter(Mandatory)][int]$Port,
@@ -1709,11 +1776,23 @@ function Maximize-CodexPlusWindows {
         foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId $process.ProcessId)) {
             $handleKey = '{0}:{1}' -f $process.ProcessId, [int64]$windowHandle
             $currentWindowHandleKeys[$handleKey] = $true
+            if ([CodexPlusNativeWindows]::IsProgrammaticWindow([IntPtr]$windowHandle)) {
+                Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
+                [CodexPlusNativeWindows]::ClearProgrammaticWindow([IntPtr]$windowHandle) | Out-Null
+                [CodexPlusNativeWindows]::MarkWindowLayoutHandled([IntPtr]$windowHandle) | Out-Null
+                $script:CodexPlusKnownWindowHandles[$handleKey] = $true
+                continue
+            }
+            if ([CodexPlusNativeWindows]::IsWindowLayoutHandled([IntPtr]$windowHandle)) {
+                $script:CodexPlusKnownWindowHandles[$handleKey] = $true
+                continue
+            }
             if (-not $script:CodexPlusKnownWindowHandles.ContainsKey($handleKey)) {
                 $script:CodexPlusKnownWindowHandles[$handleKey] = $true
                 if (Set-CodexNativeWindowMaximized -WindowHandle ([IntPtr]$windowHandle)) {
                     $maximized = $true
                 }
+                [CodexPlusNativeWindows]::MarkWindowLayoutHandled([IntPtr]$windowHandle) | Out-Null
             }
         }
     }
@@ -2478,6 +2557,20 @@ function Open-CodexNativeNewWindow {
         throw "The shared Codex renderer was not found on port $Port."
     }
 
+    # Keep the native window handles that existed before this request. The
+    # global manager maximizes newly discovered windows for normal shortcut
+    # launches; this request is the programmatic Codex launch path and should
+    # leave only its newly created window minimized.
+    $existingWindowKeys = @{}
+    foreach ($process in @(Get-CodexDesktopProcesses | Where-Object {
+        (Test-CodexProcessIsBrowserProcess -Process $_) -and
+        (Test-CodexProcessHasRtlDebugPort -Process $_ -Port $Port)
+    })) {
+        foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId))) {
+            $existingWindowKeys[('{0}:{1}' -f $process.ProcessId, [int64]$windowHandle)] = $true
+        }
+    }
+
     # Match Codex's working in-app New window action. A shortcut launch opens
     # the home route instead of trying to infer a conversation id from DOM
     # attributes, whose native rows may use the non-routable `local:<uuid>` key.
@@ -2496,7 +2589,11 @@ function Open-CodexNativeNewWindow {
         awaitPromise = $true
         returnByValue = $true
     })
-    $parsed = $response | ConvertFrom-Json
+    $responseText = @($response | Where-Object { $_ -is [string] } | Select-Object -Last 1)
+    if ($responseText.Count -eq 0) {
+        throw 'Codex native window bridge returned no JSON response.'
+    }
+    $parsed = $responseText[0] | ConvertFrom-Json
     if ($parsed.exceptionDetails) {
         $exceptionText = [string]$parsed.exceptionDetails.text
         if ([string]::IsNullOrWhiteSpace($exceptionText)) {
@@ -2504,6 +2601,30 @@ function Open-CodexNativeNewWindow {
         }
         throw $exceptionText
     }
+
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    $newWindowFound = $false
+    do {
+        foreach ($process in @(Get-CodexDesktopProcesses | Where-Object {
+            (Test-CodexProcessIsBrowserProcess -Process $_) -and
+            (Test-CodexProcessHasRtlDebugPort -Process $_ -Port $Port)
+        })) {
+            foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId))) {
+                $windowKey = '{0}:{1}' -f $process.ProcessId, [int64]$windowHandle
+                if ($existingWindowKeys.ContainsKey($windowKey)) { continue }
+                $newWindowFound = $true
+                Set-CodexNativeWindowProgrammatic -WindowHandle ([IntPtr]$windowHandle) | Out-Null
+                Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
+            }
+        }
+        # Keep enforcing the state briefly after discovery. The global
+        # manager may process the same native-window event a little later and
+        # otherwise maximize this handle before it records it as known.
+        if ([DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+        }
+    } while ([DateTime]::UtcNow -lt $deadline)
+
     return $true
 }
 
