@@ -54,7 +54,7 @@ function Rotate-CodexPlusManagerLog {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.09.1'
+    '2026.09.10.2'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -198,6 +198,31 @@ function Get-CodexPlusGlobalManagerProcesses {
     }
 }
 
+function Write-CodexPlusManagerClientLog {
+    param(
+        [Parameter(Mandatory)][string]$Event,
+        [hashtable]$Fields = @{}
+    )
+
+    try {
+        $caller = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $PID) -ErrorAction SilentlyContinue
+        $entry = [ordered]@{
+            timestamp = [DateTimeOffset]::UtcNow.ToString('o')
+            event = $Event
+            client_pid = [int]$PID
+            client_parent_process_id = if ($caller) { [int]$caller.ParentProcessId } else { 0 }
+            client_process_name = if ($caller) { [string]$caller.Name } else { 'powershell.exe' }
+            client_command_line = if ($caller) { [string]$caller.CommandLine } else { $null }
+        }
+        foreach ($key in $Fields.Keys) { $entry[$key] = $Fields[$key] }
+        Add-Content -LiteralPath (Get-CodexPlusManagerLogPath) -Value ($entry | ConvertTo-Json -Depth 12 -Compress) -Encoding UTF8
+    } catch {
+        try {
+            Write-LogToFile 'WARN' ("$Event; client_pid=$PID; error=$($_.Exception.Message)")
+        } catch { }
+    }
+}
+
 function Stop-CodexPlusGlobalManagerProcesses {
     foreach ($process in @(Get-CodexPlusGlobalManagerProcesses)) {
         try {
@@ -233,6 +258,12 @@ function Ensure-CodexPlusGlobalManager {
     # one. The process filter is restricted to this runtime's script path and
     # excludes the current launcher process.
     $staleManagers = @(Get-CodexPlusGlobalManagerProcesses)
+    Write-CodexPlusManagerClientLog -Event 'manager-refresh-requested' -Fields @{
+        runtime_version = Get-CodexPlusRuntimeVersion
+        reason = if ($staleManagers.Count -gt 0) { 'stale-manager-replacement' } else { 'manager-bootstrap' }
+        stale_manager_pids = @($staleManagers | ForEach-Object { [int]$_.ProcessId })
+        status_probe = 'no-compatible-manager'
+    }
     if ($staleManagers.Count -gt 0) {
         Stop-CodexPlusGlobalManagerProcesses
         Start-Sleep -Milliseconds 200
@@ -314,12 +345,48 @@ function Start-CodexPlusGlobalManager {
 
         $runtimeRoot = Get-CodexRtlRuntimeRoot
         $logPath = Get-CodexPlusManagerLogPath
+        $healthPath = Join-Path $runtimeRoot 'manager-health.json'
+        $previousHealth = $null
+        $previousHealthError = ''
+        if (Test-Path -LiteralPath $healthPath) {
+            try {
+                $previousHealth = Get-Content -LiteralPath $healthPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            } catch {
+                $previousHealthError = $_.Exception.Message
+            }
+        }
         $logRotation = Rotate-CodexPlusManagerLog -LogPath $logPath
         $runtimeVersion = Get-CodexPlusRuntimeVersion
         $runtimeFingerprint = Get-CodexPlusRuntimeFingerprint -RuntimeRoot $runtimeRoot
         $managerProcess = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $PID) -ErrorAction SilentlyContinue
         $managerParentProcessId = if ($managerProcess) { [int]$managerProcess.ParentProcessId } else { 0 }
         $managerCommandLine = if ($managerProcess) { [string]$managerProcess.CommandLine } else { $null }
+        $managerGeneration = [Guid]::NewGuid().ToString()
+        $startedAt = [DateTimeOffset]::UtcNow
+        $managerStage = 'initializing'
+        $managerStopReason = 'unknown'
+        $previousManagerPid = if ($previousHealth -and $previousHealth.manager_pid) { [int]$previousHealth.manager_pid } else { 0 }
+        $previousManagerAlive = $false
+        if ($previousManagerPid -gt 0 -and $previousManagerPid -ne $PID) {
+            try { $previousManagerAlive = -not [bool](Get-Process -Id $previousManagerPid -ErrorAction Stop).HasExited } catch { }
+        }
+        $previousHeartbeatAgeSeconds = $null
+        if ($previousHealth -and $previousHealth.timestamp) {
+            try { $previousHeartbeatAgeSeconds = [Math]::Round(([DateTimeOffset]::UtcNow - [DateTimeOffset]$previousHealth.timestamp).TotalSeconds, 1) } catch { }
+        }
+        $startupReason = if ($previousHealthError) {
+            'previous-health-unreadable'
+        } elseif (-not $previousHealth) {
+            'first-start-or-health-missing'
+        } elseif ($previousManagerAlive) {
+            'previous-manager-still-alive'
+        } elseif ([string]$previousHealth.state -eq 'running') {
+            'previous-manager-disappeared'
+        } elseif ([string]$previousHealth.state -eq 'fatal') {
+            'previous-manager-fatal'
+        } else {
+            'previous-manager-stopped'
+        }
         $shared = [hashtable]::Synchronized(@{
             Queue = [Collections.Concurrent.ConcurrentQueue[object]]::new()
             Signal = [Threading.AutoResetEvent]::new($false)
@@ -331,10 +398,16 @@ function Start-CodexPlusGlobalManager {
         $eventSources = [Collections.ArrayList]::new()
         $nativeWindowWatcher = $null
         $dashboard = [pscustomobject]@{ State = 'stopped'; PowerShell = $null; Async = $null; Root = $null }
-        $managerState = [pscustomobject]@{ UsageRevision = 0; UsageSource = $null; Stopping = $false }
+        $managerState = [pscustomobject]@{
+            UsageRevision = 0
+            UsageSource = $null
+            Stopping = $false
+            HeartbeatSequence = 0
+            LastEvent = 'manager-bootstrap'
+            LastEventAt = $startedAt
+        }
         $script:CodexPlusGlobalUsageAuthority = $true
         $eventCounters = @{}
-        $startedAt = [DateTimeOffset]::UtcNow
 
         function Write-ManagerLog {
             param(
@@ -342,16 +415,123 @@ function Start-CodexPlusGlobalManager {
                 [hashtable]$Fields = @{}
             )
             try {
+                $managerState.LastEvent = $Event
+                $managerState.LastEventAt = [DateTimeOffset]::UtcNow
                 $entry = [ordered]@{
-                    timestamp = [DateTimeOffset]::UtcNow.ToString('o')
+                    timestamp = $managerState.LastEventAt.ToString('o')
                     event = $Event
                     manager_pid = $PID
+                    manager_generation = $managerGeneration
                 }
                 foreach ($key in $Fields.Keys) {
                     $entry[$key] = $Fields[$key]
                 }
                 Add-Content -LiteralPath $logPath -Encoding UTF8 -Value ($entry | ConvertTo-Json -Depth 12 -Compress)
             } catch {
+            }
+        }
+
+        function Write-ManagerHealth {
+            param(
+                [ValidateSet('running','stopping','fatal')][string]$State = 'running',
+                [string]$Failure = ''
+            )
+            try {
+                $instanceHealth = @(
+                    foreach ($instance in @($instances.Values)) {
+                        $processDiagnostics = @(Get-ManagerProcessDiagnostics -Instance $instance)
+                        [ordered]@{
+                            launcher_key = $instance.Key
+                            port = $instance.Port
+                            process_ids = @($instance.SeenProcessIds.Keys | ForEach-Object { [int]$_ })
+                            cdp_connected = [bool]$instance.CdpConnected
+                            cdp_attempt = [int]$instance.CdpAttempt
+                            visible_window_seen = [bool]$instance.HasSeenWindow
+                            browser_process_count = @($processDiagnostics | Where-Object { $_.process_role -eq 'browser' }).Count
+                            visible_window_count = @($processDiagnostics | ForEach-Object { [int]$_.visible_window_count } | Measure-Object -Sum).Sum
+                            window_titles = @($processDiagnostics | ForEach-Object { $_.windows } | ForEach-Object { $_.title } | Where-Object { $_ } | Select-Object -First 20)
+                        }
+                    }
+                )
+                $health = [ordered]@{
+                    timestamp = [DateTimeOffset]::UtcNow.ToString('o')
+                    state = $State
+                    failure = $Failure
+                    manager_pid = $PID
+                    parent_process_id = $managerParentProcessId
+                    manager_generation = $managerGeneration
+                    runtime_version = $runtimeVersion
+                    runtime_fingerprint = $runtimeFingerprint
+                    started_at = $startedAt.ToString('o')
+                    heartbeat_sequence = [int]$managerState.HeartbeatSequence
+                    last_event = $managerState.LastEvent
+                    last_event_at = $managerState.LastEventAt.ToString('o')
+                    stop_reason = $managerStopReason
+                    instance_count = $instances.Count
+                    instances = $instanceHealth
+                    scheduled_task_count = $scheduled.Count
+                    event_counters = $eventCounters
+                }
+                $temporaryPath = "$healthPath.$PID.tmp"
+                $json = $health | ConvertTo-Json -Depth 12 -Compress
+                [IO.File]::WriteAllText($temporaryPath, $json, [Text.UTF8Encoding]::new($false))
+                Move-Item -LiteralPath $temporaryPath -Destination $healthPath -Force
+            } catch {
+                try { if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue } } catch { }
+            }
+        }
+
+        function Get-ManagerWindowsDiagnosticsSnapshot {
+            param([int]$Minutes = 30)
+            try {
+                $startTime = (Get-Date).AddMinutes(-1 * [Math]::Max(1, $Minutes))
+                return @(
+                    Get-WinEvent -FilterHashtable @{ LogName='Application'; StartTime=$startTime; Id=1000,1001,1002 } -MaxEvents 80 -ErrorAction Stop |
+                        Where-Object { $_.ProviderName -in @('Application Error','Application Hang','Windows Error Reporting') } |
+                        ForEach-Object {
+                            $message = [string]$_.Message
+                            $eventName = if ($message -match 'Event Name:\s*([^\r\n]+)') { [string]$matches[1].Trim() } else { '' }
+                            $dumpPath = if ($message -match '(?im)(?:Attached files:.*?)(?:\\\\\?\\)?([^\r\n]*?(?:WATCHDOG|Crashpad)[^\r\n]*?\.dmp)') { [string]$matches[1].Trim() } else { '' }
+                            $dumpTimestamp = $null
+                            if ($dumpPath -and (Test-Path -LiteralPath $dumpPath)) {
+                                try { $dumpTimestamp = (Get-Item -LiteralPath $dumpPath).LastWriteTime.ToUniversalTime().ToString('o') } catch { }
+                            }
+                            [ordered]@{
+                                time_created = $_.TimeCreated.ToUniversalTime().ToString('o')
+                                provider = [string]$_.ProviderName
+                                event_id = [int]$_.Id
+                                event_name = $eventName
+                                p1 = if ($message -match '(?m)^\s*P1:\s*([^\r\n]*)') { [string]$matches[1].Trim() } else { '' }
+                                p2 = if ($message -match '(?m)^\s*P2:\s*([^\r\n]*)') { [string]$matches[1].Trim() } else { '' }
+                                dump_path = $dumpPath
+                                dump_timestamp = $dumpTimestamp
+                            }
+                        }
+                )
+            } catch {
+                return @([ordered]@{ error=$_.Exception.Message })
+            }
+        }
+
+        function Get-ManagerCrashpadReportsSnapshot {
+            param([Parameter(Mandatory)][string]$UserDataDirectory)
+            $reportsPath = Join-Path $UserDataDirectory 'Crashpad\reports'
+            if (-not (Test-Path -LiteralPath $reportsPath -PathType Container)) { return @() }
+            try {
+                return @(
+                    Get-ChildItem -LiteralPath $reportsPath -File -ErrorAction Stop |
+                        Sort-Object LastWriteTime -Descending |
+                        Select-Object -First 20 |
+                        ForEach-Object {
+                            [ordered]@{
+                                name = $_.Name
+                                last_write_time = $_.LastWriteTime.ToUniversalTime().ToString('o')
+                                length = [int64]$_.Length
+                            }
+                        }
+                )
+            } catch {
+                return @([ordered]@{ error=$_.Exception.Message })
             }
         }
 
@@ -365,10 +545,61 @@ function Start-CodexPlusGlobalManager {
             param([Parameter(Mandatory)]$Instance)
 
             return @(
-                Get-CodexDesktopProcesses | Where-Object {
-                    Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Instance.Port -LauncherKey $Instance.Key
-                } | ForEach-Object {
+                Get-ManagerMatchingProcesses -Instance $Instance | ForEach-Object {
                     Get-CodexProcessDiagnosticSnapshot -Process $_
+                }
+            )
+        }
+
+        function Test-ManagerProcessMatchesInstance {
+            param(
+                [Parameter(Mandatory)]$Process,
+                [Parameter(Mandatory)]$Instance
+            )
+
+            if (-not (Test-CodexProcessIsBrowserProcess -Process $Process)) {
+                return $false
+            }
+            $expectedUserDataDir = Normalize-CodexRtlMatchPath -Path $Instance.UserDataDirectory
+            if ($expectedUserDataDir) {
+                return (Get-CodexProcessUserDataDirectory -Process $Process) -eq $expectedUserDataDir
+            }
+            return Test-CodexProcessHasRtlDebugPort -Process $Process -Port $Instance.Port
+        }
+
+        function Get-ManagerMatchingProcesses {
+            param([Parameter(Mandatory)]$Instance)
+
+            return @(
+                Get-CodexDesktopProcesses | Where-Object {
+                    Test-ManagerProcessMatchesInstance -Process $_ -Instance $Instance
+                }
+            )
+        }
+
+        function Get-ManagerProcessTreeDiagnostics {
+            param([Parameter(Mandatory)]$Instance)
+
+            $expectedUserDataDir = Normalize-CodexRtlMatchPath -Path $Instance.UserDataDirectory
+            return @(
+                Get-CodexDesktopProcesses | Where-Object {
+                    $commandLine = ([string]$_.CommandLine).Replace('/', '\').ToLowerInvariant()
+                    $profileMatch = -not $expectedUserDataDir -or $commandLine.Contains($expectedUserDataDir.ToLowerInvariant())
+                    $portMatch = $commandLine.Contains("--remote-debugging-port=$($Instance.Port)".ToLowerInvariant())
+                    $profileMatch -and ($portMatch -or $expectedUserDataDir)
+                } | ForEach-Object {
+                    $live = $null
+                    try { $live = Get-Process -Id ([int]$_.ProcessId) -ErrorAction Stop } catch { }
+                    $commandLine = [string]$_.CommandLine
+                    [ordered]@{
+                        process_id = [int]$_.ProcessId
+                        parent_process_id = if ($null -ne $_.ParentProcessId) { [int]$_.ParentProcessId } else { 0 }
+                        name = [string]$_.Name
+                        process_role = if ($commandLine -match '(^|\s)--type=([^\s]+)') { $matches[2] } else { 'browser' }
+                        process_alive = [bool]($live -and -not $live.HasExited)
+                        responding = if ($live) { try { [bool]$live.Responding } catch { $null } } else { $false }
+                        start_time = if ($live) { try { $live.StartTime.ToUniversalTime().ToString('o') } catch { $null } } else { $null }
+                    }
                 }
             )
         }
@@ -421,9 +652,11 @@ function Start-CodexPlusGlobalManager {
         }
 
         function Write-ManagerHeartbeat {
+            $managerState.HeartbeatSequence = [int]$managerState.HeartbeatSequence + 1
             $instanceSummary = @(
                 foreach ($instance in @($instances.Values)) {
                     $processDiagnostics = @(Get-ManagerProcessDiagnostics -Instance $instance)
+                    $processTree = @(Get-ManagerProcessTreeDiagnostics -Instance $instance)
                     [ordered]@{
                         launcher_key = $instance.Key
                         port = $instance.Port
@@ -434,17 +667,27 @@ function Start-CodexPlusGlobalManager {
                         browser_process_count = @($processDiagnostics | Where-Object { $_.process_role -eq 'browser' }).Count
                         visible_window_count = @($processDiagnostics | ForEach-Object { $_.visible_window_count } | Measure-Object -Sum).Sum
                         window_titles = @($processDiagnostics | ForEach-Object { $_.windows } | ForEach-Object { $_.title } | Where-Object { $_ } | Select-Object -First 20)
+                        process_tree_count = $processTree.Count
+                        process_tree_roles = @(
+                            $processTree |
+                                ForEach-Object { [string]$_.process_role } |
+                                Group-Object |
+                                ForEach-Object { '{0}:{1}' -f $_.Name, $_.Count }
+                        )
                     }
                 }
             )
             Write-ManagerLog -Event 'manager-heartbeat' -Fields @{
                 uptime_seconds = [Math]::Round(([DateTimeOffset]::UtcNow - $startedAt).TotalSeconds, 1)
+                heartbeat_sequence = [int]$managerState.HeartbeatSequence
+                manager_generation = $managerGeneration
                 instance_count = $instances.Count
                 instances = $instanceSummary
                 scheduled_task_count = $scheduled.Count
                 event_counters = $eventCounters
             }
-            Set-ManagerTask -Key 'manager-heartbeat' -DelayMilliseconds 30000 -Kind 'manager-heartbeat' -Data $null
+            Write-ManagerHealth -State 'running'
+            Set-ManagerTask -Key 'manager-heartbeat' -DelayMilliseconds 10000 -Kind 'manager-heartbeat' -Data $null
         }
 
         function Add-ProcessToManagerJob {
@@ -716,8 +959,13 @@ try {
     $script:CodexPlusWindowProjectNames = $Instance.WindowProjectNames
     $script:CodexPlusProjectWindowOrder = @($Instance.ProjectWindowOrder)
 
+    $expectedUserDataDir = Normalize-CodexRtlMatchPath -Path $Instance.UserDataDirectory
     $matching = @(Get-CodexDesktopProcesses | Where-Object {
-        Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Instance.Port -LauncherKey $Instance.Key
+        if (-not (Test-CodexProcessIsBrowserProcess -Process $_)) { return $false }
+        if ($expectedUserDataDir) {
+            return (Get-CodexProcessUserDataDirectory -Process $_) -eq $expectedUserDataDir
+        }
+        return Test-CodexProcessHasRtlDebugPort -Process $_ -Port $Instance.Port
     })
     foreach ($process in $matching) {
         $Instance.SeenProcessIds[[string]$process.ProcessId] = $true
@@ -729,7 +977,7 @@ try {
         }
     }
     if ($matching.Count -gt 0) { $Instance.HasSeenProcess = $true }
-    if ((Get-CodexVisibleProcessCount -Port $Instance.Port -LauncherKey $Instance.Key) -gt 0) {
+    if (@($matching | Where-Object { Test-CodexProcessHasVisibleWindow -Process $_ }).Count -gt 0) {
         $Instance.HasSeenWindow = $true
     }
 
@@ -842,6 +1090,7 @@ Do you want to terminate the orphaned process(es)?
                 all_windows_closed=$true
                 process_ids=@($ProcessDiagnostics | ForEach-Object { [int]$_.process_id })
                 process_diagnostics=@($ProcessDiagnostics)
+                process_tree=@(Get-ManagerProcessTreeDiagnostics -Instance $Instance)
                 cdp_snapshot=$CdpSnapshot
             }
 
@@ -888,9 +1137,7 @@ Do you want to terminate the orphaned process(es)?
             )
 
             $prompt = Invoke-ManagerOrphanProcessPrompt -Instance $Instance -ProcessDiagnostics $ProcessDiagnostics -CdpSnapshot $CdpSnapshot -Reason $Reason
-            $currentMatching = @(Get-CodexDesktopProcesses | Where-Object {
-                Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Instance.Port -LauncherKey $Instance.Key
-            })
+            $currentMatching = @(Get-ManagerMatchingProcesses -Instance $Instance)
             $currentVisibleWindowCount = 0
             foreach ($process in @($currentMatching)) {
                 try { $currentVisibleWindowCount += @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId)).Count } catch { }
@@ -931,14 +1178,12 @@ Do you want to terminate the orphaned process(es)?
         function Test-ManagerInstanceClosed {
             param($Instance)
             if (-not $Instance) { return }
-            $matching = @(Get-CodexDesktopProcesses | Where-Object {
-                Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Instance.Port -LauncherKey $Instance.Key
-            })
+            $matching = @(Get-ManagerMatchingProcesses -Instance $Instance)
             foreach ($process in $matching) {
                 $Instance.SeenProcessIds[[string]$process.ProcessId] = $true
                 Add-ProcessToManagerJob -Instance $Instance -ProcessId ([int]$process.ProcessId)
             }
-            $visible = Get-CodexVisibleProcessCount -Port $Instance.Port -LauncherKey $Instance.Key
+            $visible = @($matching | Where-Object { Test-CodexProcessHasVisibleWindow -Process $_ }).Count
             $windowSnapshot = @(
                 foreach ($process in $matching) {
                     $handles = @()
@@ -954,6 +1199,7 @@ Do you want to terminate the orphaned process(es)?
             )
             $visibleWindowCount = @($windowSnapshot | ForEach-Object { @($_.visible_window_handles) }).Count
             $allProcessDiagnostics = @(Get-ManagerProcessDiagnostics -Instance $Instance)
+            $processTreeDiagnostics = @(Get-ManagerProcessTreeDiagnostics -Instance $Instance)
             $allTargets = @(Get-CodexDevToolsTargets -Port $Instance.Port)
             $targets = @($allTargets | Where-Object { Test-CodexDevToolsTarget -Target $_ })
             $cdpSnapshot = Get-ManagerCdpDiagnostics -Port $Instance.Port -KnownTargets $allTargets
@@ -971,6 +1217,7 @@ Do you want to terminate the orphaned process(es)?
                         has_seen_target=[bool]$Instance.HasSeenTarget
                         action='keep-visible-no-devtools-targets'
                         process_diagnostics=$allProcessDiagnostics
+                        process_tree=$processTreeDiagnostics
                         cdp_snapshot=$cdpSnapshot
                     }
                     $Instance.HasSeenWindow = $true
@@ -988,6 +1235,7 @@ Do you want to terminate the orphaned process(es)?
                     action='prompt-orphan-processes'
                     prompt_reason='empty-devtools-target-list'
                     process_diagnostics=$allProcessDiagnostics
+                    process_tree=$processTreeDiagnostics
                     cdp_snapshot=$cdpSnapshot
                 }
                 Resolve-ManagerOrphanProcesses -Instance $Instance -ProcessDiagnostics $allProcessDiagnostics -CdpSnapshot $cdpSnapshot -Reason 'empty-devtools-target-list'
@@ -1005,6 +1253,7 @@ Do you want to terminate the orphaned process(es)?
                     has_seen_window=[bool]$Instance.HasSeenWindow
                     action='keep-visible'
                     process_diagnostics=$allProcessDiagnostics
+                    process_tree=$processTreeDiagnostics
                     cdp_snapshot=$cdpSnapshot
                 }
                 return
@@ -1021,6 +1270,7 @@ Do you want to terminate the orphaned process(es)?
                     action='prompt-orphan-processes'
                     prompt_reason='all-windows-closed'
                     process_diagnostics=$allProcessDiagnostics
+                    process_tree=$processTreeDiagnostics
                     cdp_snapshot=$cdpSnapshot
                 }
                 Resolve-ManagerOrphanProcesses -Instance $Instance -ProcessDiagnostics $allProcessDiagnostics -CdpSnapshot $cdpSnapshot -Reason 'all-windows-closed'
@@ -1035,6 +1285,7 @@ Do you want to terminate the orphaned process(es)?
                     has_seen_window=[bool]$Instance.HasSeenWindow
                     action='remove-startup-timeout'
                     process_diagnostics=$allProcessDiagnostics
+                    process_tree=$processTreeDiagnostics
                     cdp_snapshot=$cdpSnapshot
                 }
                 Remove-ManagerInstance -Key $Instance.Key
@@ -1049,6 +1300,7 @@ Do you want to terminate the orphaned process(es)?
                     has_seen_window=[bool]$Instance.HasSeenWindow
                     action='keep-not-ready'
                     process_diagnostics=$allProcessDiagnostics
+                    process_tree=$processTreeDiagnostics
                     cdp_snapshot=$cdpSnapshot
                 }
             }
@@ -1593,6 +1845,29 @@ Do you want to terminate the orphaned process(es)?
                 [void]$eventSources.Add($source)
                 [void]$eventRegistrations.Add($registration)
             }
+
+            try {
+                $powerSource = [Management.ManagementEventWatcher]::new(
+                    [Management.WqlEventQuery]::new('SELECT * FROM Win32_PowerManagementEvent')
+                )
+                $powerAction = {
+                    $state = $Event.MessageData
+                    $record = $Event.SourceEventArgs.NewEvent
+                    [void]$state.Queue.Enqueue([pscustomobject]@{
+                        kind='power-event'
+                        event_type=if ($record.EventType) { [int]$record.EventType } else { 0 }
+                        event_name=if ($record.EventType) { [string]$record.EventType } else { '' }
+                    })
+                    [void]$state.Signal.Set()
+                }
+                $powerRegistration = Register-ObjectEvent -InputObject $powerSource -EventName EventArrived -MessageData $shared -Action $powerAction -ErrorAction Stop
+                [void]$eventSources.Add($powerSource)
+                [void]$eventRegistrations.Add($powerRegistration)
+                Write-ManagerLog -Event 'power-event-hook-started' -Fields @{ source='Win32_PowerManagementEvent' }
+            } catch {
+                try { if ($powerSource) { $powerSource.Dispose() } } catch { }
+                Write-ManagerLog -Event 'power-event-hook-error' -Fields @{ error=$_.Exception.ToString() }
+            }
         }
 
         function Handle-ManagerEvent {
@@ -1608,6 +1883,29 @@ Do you want to terminate the orphaned process(es)?
                         Set-ManagerTask -Key 'dashboard-retry' -DelayMilliseconds 250 -Kind 'dashboard-start' -Data $null
                     }
                     #>
+                }
+                'power-event' {
+                    $eventType = [int]$Message.event_type
+                    $eventName = switch ($eventType) {
+                        4 { 'suspend' }
+                        7 { 'resume' }
+                        18 { 'resume-automatic' }
+                        default { 'power-event' }
+                    }
+                    Write-ManagerLog -Event 'power-event' -Fields @{
+                        event_type=$eventType
+                        event_name=$eventName
+                        active_instance_count=$instances.Count
+                    }
+                    if ($eventType -in @(7,18)) {
+                        foreach ($instance in @($instances.Values)) {
+                            $instance.ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(30)
+                            if (-not $instance.CdpConnected) {
+                                Set-ManagerTask -Key ("cdp-retry:$($instance.Key)") -DelayMilliseconds 100 -Kind 'cdp-retry' -Data $instance.Key
+                            }
+                            Set-ManagerTask -Key ("refresh:$($instance.Key)") -DelayMilliseconds 250 -Kind 'refresh' -Data $instance.Key
+                        }
+                    }
                 }
                 'process-event' {
                     $trackedInstanceKeys = @(
@@ -1673,6 +1971,7 @@ Do you want to terminate the orphaned process(es)?
                         reason=[string]$Message.reason
                         error=[string]$Message.error
                         process_snapshot=if ($disconnectedInstance) { @(Get-ManagerProcessDiagnostics -Instance $disconnectedInstance) } else { @() }
+                        process_tree=if ($disconnectedInstance) { @(Get-ManagerProcessTreeDiagnostics -Instance $disconnectedInstance) } else { @() }
                         cdp_snapshot=if ($disconnectedInstance) { Get-ManagerCdpDiagnostics -Port $disconnectedInstance.Port } else { $null }
                     }
                     $key = $disconnectedKey
@@ -1681,7 +1980,7 @@ Do you want to terminate the orphaned process(es)?
                         $instance.CdpConnected = $false
                         $instance.CdpAutoAttach = $false
                         $instance.CdpStarting = $false
-                        $visibleCount = Get-CodexVisibleProcessCount -Port $instance.Port -LauncherKey $key
+                        $visibleCount = @(Get-ManagerMatchingProcesses -Instance $instance | Where-Object { Test-CodexProcessHasVisibleWindow -Process $_ }).Count
                         if ($instance.HasSeenWindow -and $visibleCount -eq 0) {
                             $instance.ReconnectDeadline = [DateTime]::UtcNow
                             Set-ManagerTask -Key ("close:$key") -DelayMilliseconds 50 -Kind 'close-check' -Data $key
@@ -1854,6 +2153,23 @@ Do you want to terminate the orphaned process(es)?
                 'session-alert' { Publish-PrematureAlert -Path ([string]$Task.Data) }
                 'usage-limit-continue' { Invoke-CodexUsageLimitContinuation -Data $Task.Data }
                 'session-scan' { Refresh-PrematureSessionWatchdog }
+                'windows-diagnostics' {
+                    $recentWindowsDiagnostics = @(Get-ManagerWindowsDiagnosticsSnapshot -Minutes ([int]$Task.Data))
+                    $crashpadByInstance = @(
+                        foreach ($instance in @($instances.Values)) {
+                            [ordered]@{
+                                launcher_key = $instance.Key
+                                user_data_dir = $instance.UserDataDirectory
+                                reports = @(Get-ManagerCrashpadReportsSnapshot -UserDataDirectory $instance.UserDataDirectory)
+                            }
+                        }
+                    )
+                    Write-ManagerLog -Event 'windows-diagnostics-snapshot' -Fields @{
+                        lookback_minutes=[int]$Task.Data
+                        windows_errors=$recentWindowsDiagnostics
+                        crashpad=$crashpadByInstance
+                    }
+                }
                 'target-reconcile' {
                     $key = [string]$Task.Data
                     if ($instances.ContainsKey($key)) { Reconcile-CdpTargets -Instance $instances[$key] }
@@ -1870,23 +2186,38 @@ Do you want to terminate the orphaned process(es)?
                     }
                 }
                 #>
-                'manager-idle' { if ($instances.Count -eq 0) { $managerState.Stopping = $true } }
+                'manager-idle' {
+                    if ($instances.Count -eq 0) {
+                        $managerStopReason = 'idle-no-instances'
+                        $managerState.Stopping = $true
+                    }
+                }
             }
         }
 
-        Write-ManagerLog -Event 'manager-start' -Fields @{
-            process_id=$PID
-            parent_process_id=$managerParentProcessId
-            command_line=$managerCommandLine
-            runtime_root=$runtimeRoot
-            runtime_version=$runtimeVersion
-            runtime_fingerprint=$runtimeFingerprint
-            log_rotation_status=$logRotation.status
-            previous_log_path=$logRotation.previous_log_path
-            log_rotation_error=$logRotation.error
-        }
-        try { Stop-CodexAlertProcesses } catch { }
-        Register-ManagerEvents
+                Write-ManagerLog -Event 'manager-start' -Fields @{
+                    process_id=$PID
+                    parent_process_id=$managerParentProcessId
+                    manager_generation=$managerGeneration
+                    command_line=$managerCommandLine
+                    runtime_root=$runtimeRoot
+                    runtime_version=$runtimeVersion
+                    runtime_fingerprint=$runtimeFingerprint
+                    startup_reason=$startupReason
+                    previous_manager_pid=$previousManagerPid
+                    previous_manager_alive=$previousManagerAlive
+                    previous_health_state=if ($previousHealth) { [string]$previousHealth.state } else { '' }
+                    previous_health_timestamp=if ($previousHealth) { [string]$previousHealth.timestamp } else { '' }
+                    previous_heartbeat_age_seconds=$previousHeartbeatAgeSeconds
+                    previous_health_error=$previousHealthError
+                    log_rotation_status=$logRotation.status
+                    previous_log_path=$logRotation.previous_log_path
+                    log_rotation_error=$logRotation.error
+                }
+                Write-ManagerHealth -State 'running'
+                try { Stop-CodexAlertProcesses } catch { }
+                Register-ManagerEvents
+                $managerStage = 'events-registered'
         try {
             $nativeWindowWatcher = Start-CodexNativeWindowEventWatcher -Queue $shared.Queue -Signal $shared.Signal
             $shared.Watcher = $nativeWindowWatcher
@@ -1897,16 +2228,18 @@ Do you want to terminate the orphaned process(es)?
         }
         # Usage Dashboard disabled: Start-ManagerDashboard
         Set-ManagerTask -Key 'usage-startup' -DelayMilliseconds 500 -Kind 'usage-refresh' -Data $null
+        Set-ManagerTask -Key 'windows-diagnostics-startup' -DelayMilliseconds 1000 -Kind 'windows-diagnostics' -Data 30
         # Session diagnostics are intentionally deferred until after startup.
         # The scan reads recent JSONL history and can be expensive enough to
         # delay the manager pipe, which would prevent renderer registration and
         # Codex Plus injection during launch.
         Set-ManagerTask -Key 'manager-idle' -DelayMilliseconds 10000 -Kind 'manager-idle' -Data $null
-        Set-ManagerTask -Key 'manager-heartbeat' -DelayMilliseconds 30000 -Kind 'manager-heartbeat' -Data $null
+        Set-ManagerTask -Key 'manager-heartbeat' -DelayMilliseconds 10000 -Kind 'manager-heartbeat' -Data $null
 
         $pipe = New-CodexPlusManagerPipeServer -Identity $identity
         $pipeWait = $pipe.BeginWaitForConnection($null, $null)
         Write-ManagerLog -Event 'manager-pipe-ready'
+        $managerStage = 'running'
         while (-not $managerState.Stopping) {
             $now = [DateTime]::UtcNow
             $dueTasks = @($scheduled.Values | Where-Object { $_.Due -le $now } | Sort-Object Due)
@@ -1965,11 +2298,19 @@ Do you want to terminate the orphaned process(es)?
             }
         }
     } catch {
+        $managerStopReason = 'fatal-exception'
+        try { Write-ManagerHealth -State 'fatal' -Failure $_.Exception.ToString() } catch { }
         try {
             $fatalEntry = [ordered]@{
                 timestamp = [DateTimeOffset]::UtcNow.ToString('o')
                 event = 'manager-fatal'
                 manager_pid = $PID
+                manager_generation = $managerGeneration
+                manager_stage = $managerStage
+                startup_reason = $startupReason
+                last_event = if ($managerState) { $managerState.LastEvent } else { '' }
+                last_event_at = if ($managerState) { $managerState.LastEventAt.ToString('o') } else { '' }
+                stop_reason = $managerStopReason
                 error = $_.Exception.ToString()
                 active_instance_count = if ($instances) { $instances.Count } else { 0 }
                 scheduled_task_count = if ($scheduled) { $scheduled.Count } else { 0 }
@@ -2026,12 +2367,18 @@ Do you want to terminate the orphaned process(es)?
         try { $mutex.Dispose() } catch { }
         try { Stop-CodexAlertProcesses } catch { }
         try {
+            if ($managerStopReason -eq 'unknown') { $managerStopReason = if ($managerState -and $managerState.Stopping) { 'loop-exit' } else { 'finally' } }
             Write-ManagerLog -Event 'manager-stop' -Fields @{
                 stopping_flag = if ($managerState) { [bool]$managerState.Stopping } else { $null }
+                manager_generation = $managerGeneration
+                stop_reason = $managerStopReason
+                last_event = if ($managerState) { $managerState.LastEvent } else { '' }
+                last_event_at = if ($managerState) { $managerState.LastEventAt.ToString('o') } else { '' }
                 active_instance_count = if ($instances) { $instances.Count } else { 0 }
                 scheduled_task_count = if ($scheduled) { $scheduled.Count } else { 0 }
                 event_counters = $eventCounters
             }
+            Write-ManagerHealth -State 'stopping'
         } catch { }
     }
 }

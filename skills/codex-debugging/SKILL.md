@@ -21,6 +21,11 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
 - A user may override this rule only by explicitly directing inspection of a specific existing window, port, profile, or ordinal. A general request to inspect or verify the app is not an override.
 - A window the agent launched earlier in the same verification remains an eligible test window.
 - Never close, restart, terminate, or replace any Codex window, including a window launched by the agent. If a fresh runtime load is required, launch an additional isolated window and leave every existing window open. If that is not possible, stop and ask the user to close or restart the required window manually.
+- Never manually stop, kill, or replace the Codex Plus global manager process. Do not use `Stop-Process`, task termination, service/process replacement, or an equivalent direct action against the manager.
+- A normal launcher-triggered manager refresh is safe only with a runtime that does not use `KILL_ON_JOB_CLOSE` (diagnostic runtime `2026.09.10.2` or newer). The manager's Job Objects may terminate processes only after an explicit orphan-process confirmation; closing a manager handle must leave live Plus windows running.
+- Before a safe refresh, record the active manager PID/generation, Plus browser PID, debug port, user-data-dir, and `manager-health.json`. Trigger the refresh through the normal Codex Plus launcher/registration path, never by terminating the manager directly.
+- After a safe refresh, verify that the new manager reports the expected runtime version and that the existing Plus browser PID/window, port, profile, CDP connection, and native visibility remain intact. Treat any PID change as a restart to investigate, not as successful refresh behavior.
+- If the active manager reports a runtime older than `2026.09.10.2`, do not refresh it while Plus windows are live; tell the user that the old manager must be migrated with the documented safe path or that they must manually restart the app.
 
 ## Workflow
 
@@ -44,6 +49,7 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
    - After launch, use the returned port and attach only to the matching newly appeared port/profile pair, not to any pre-existing Codex window.
    - If you updated a Codex payload or injected renderer behavior, do not inject the script into an already-open page; launch a fresh Plus window and verify the change there.
    - For installer, launcher, session-monitor, or other non-renderer runtime changes, do not launch another Plus window unless the user explicitly requests live verification. Never restart an existing window; record that existing windows retain the old loaded code and that the change will apply to the next fresh launch.
+   - A manager-only refresh does not require a new Plus window. Use the safe refresh procedure above, then verify manager health and process continuity without touching the existing renderer.
 3. Resolve the debug port only for the fresh agent-launched Codex instance.
    - Check the running `ChatGPT.exe` command line for `--remote-debugging-port=...`.
    - Use the launcher-scoped port for the new instance you are inspecting.
@@ -164,6 +170,8 @@ When writing down verification results, prefer concrete observations over impres
 
 - Prefer debugger verification in a fresh agent-launched Codex Plus window; never reuse a user window for convenience.
 - Never close, restart, terminate, or replace a Codex window. This applies equally to user-created and agent-created windows.
+- Never directly stop or restart the Codex Plus global manager. If a manager-only reload is required, use only the safe launcher-triggered refresh procedure and verify PID/profile/CDP continuity afterward.
+- Never run manager contract tests against the live shared profile. Use a distinct test `user_data_dir`, and ensure diagnostics, process matching, Job Object assignment, and cleanup are scoped to that registered profile so test teardown cannot adopt or terminate a live Plus process.
 - Keep the scope limited to inspection and validation.
 - If a marker or title is used for debugging, treat it as a diagnostic aid rather than the actual fix.
 - Distinguish these three questions clearly:

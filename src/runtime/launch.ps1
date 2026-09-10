@@ -1315,7 +1315,6 @@ public static class CodexPlusJobObject {
     public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
 
     private const int JobObjectExtendedLimitInformation = 9;
-    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
     private const uint PROCESS_SET_QUOTA = 0x0100;
     private const uint PROCESS_TERMINATE = 0x0001;
 
@@ -1352,25 +1351,11 @@ public static class CodexPlusJobObject {
         public UIntPtr PeakJobMemoryLimit;
     }
 
-    public static IntPtr CreateAutoKillJob() {
-        IntPtr hJob = CreateJobObject(IntPtr.Zero, null);
-        if (hJob == IntPtr.Zero) return IntPtr.Zero;
-
-        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-
-        int length = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
-        IntPtr pInfo = Marshal.AllocHGlobal(length);
-        try {
-            Marshal.StructureToPtr(info, pInfo, false);
-            if (!SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, pInfo, (uint)length)) {
-                CloseHandle(hJob);
-                return IntPtr.Zero;
-            }
-        } finally {
-            Marshal.FreeHGlobal(pInfo);
-        }
-        return hJob;
+    public static IntPtr CreateManagedJob() {
+        // Do not enable kill-on-close here. The manager is
+        // intentionally replaceable; closing its handle during a refresh or
+        // manager crash must not terminate the user's live Codex windows.
+        return CreateJobObject(IntPtr.Zero, null);
     }
 
     public static bool AssignProcessById(IntPtr hJob, int processId) {
@@ -1397,7 +1382,7 @@ public static class CodexPlusJobObject {
 '@
     }
     try {
-        return [CodexPlusJobObject]::CreateAutoKillJob()
+        return [CodexPlusJobObject]::CreateManagedJob()
     } catch {
         return [IntPtr]::Zero
     }
