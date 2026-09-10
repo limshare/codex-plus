@@ -20,6 +20,12 @@ function Get-CodexNewChatButtonPayload {
   const PENDING_CONTEXT_STORAGE_KEY = 'codex-plus-new-chat-pending-context-v1';
   const MAX_STORED_UTILITY_BARS = 50;
   const PERSISTENT_UTILITY_BAR_BACKGROUND = '#f1f1f1';
+  const NATIVE_UTILITY_BAR_HEIGHT = '47.4px';
+  const NATIVE_UTILITY_BAR_STYLE_ID = 'codex-plus-native-composer-utility-style';
+  const NATIVE_UTILITY_BAR_SCOPE_ATTR = 'data-codex-plus-native-composer-geometry';
+  const NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID = 'codex-plus-native-composer-bootstrap-style';
+  const NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR = 'data-codex-plus-native-composer-bootstrap-ready';
+  const HOME_COMPOSER_OFFSET = 'translate(-1px, -4px)';
   const RESTORE_TIMEOUT_MS = 15000;
   const RESTORE_POLL_INTERVAL_MS = 120;
   let pendingUtilityBarSnapshot = '';
@@ -32,6 +38,21 @@ function Get-CodexNewChatButtonPayload {
   let projectSelectionInFlight = '';
   let commitPushAvailabilityObserver = null;
   let observedNativeCommitPushButton = null;
+
+  function installNativeUtilityBarBootstrapStyle() {
+    if (document.getElementById(NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID;
+    style.textContent = [
+      '[data-codex-composer-root][data-composer-placement="home"] { transform: ' + HOME_COMPOSER_OFFSET + ' !important; transition: none !important; }',
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail] { visibility: hidden !important; margin: 0 !important; transition: none !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; border: 1px solid rgba(0, 0, 0, 0.12) !important; border-bottom: 0 !important; background: #f1f1f1 !important; border-radius: 32px 32px 0 0 !important; box-sizing: border-box !important; }',
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [class*="_ComposerHomeUtilityBar_"] { padding: 0 !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-utility-bar-scroll-area] { margin: 0 !important; transition: none !important; }'
+    ].join('\n');
+    (document.head || document.documentElement)?.appendChild(style);
+  }
+
+  installNativeUtilityBarBootstrapStyle();
 
   function normalizeText(value) {
     return String(value || '').replace(/\s+/g, ' ').trim();
@@ -410,12 +431,68 @@ function Get-CodexNewChatButtonPayload {
     bar.style.backdropFilter = 'none';
   }
 
+  function ensureNativeUtilityBarStyle(root) {
+    if (!isElement(root)) return;
+    root.setAttribute(NATIVE_UTILITY_BAR_SCOPE_ATTR, 'true');
+    if (document.getElementById(NATIVE_UTILITY_BAR_STYLE_ID)) return;
+
+    const style = document.createElement('style');
+    style.id = NATIVE_UTILITY_BAR_STYLE_ID;
+    style.textContent = [
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail] { margin: 0 !important; transition: none !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail] { border: 1px solid rgba(0, 0, 0, 0.12) !important; border-bottom: 0 !important; background: #f1f1f1 !important; border-radius: 32px 32px 0 0 !important; box-sizing: border-box !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { border: 0 !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [class*="_ComposerHomeUtilityBar_"] { padding: 0 !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [class*="_content_"] { height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [class*="_ComposerFooter_"] { height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; padding: 1.7px 0 !important; transition: none !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] ' + UTILITY_BAR_SCROLL_SELECTOR + ' { margin: 0 !important; transition: none !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] ' + UTILITY_BAR_SCROLL_SELECTOR + ' > * { gap: 4px !important; padding: 8px 16px !important; border: 0 !important; background: transparent !important; border-radius: 0 !important; box-sizing: border-box !important; transition: none !important; }'
+    ].join('\n');
+    document.head?.appendChild(style);
+  }
+
   function styleNativeUtilityBar(root) {
     if (!isElement(root)) return;
+    ensureNativeUtilityBarStyle(root);
     const rail = root.querySelector('[data-composer-rail]');
     const row = findComposerUtilityBarRow(root);
-    if (isElement(rail)) styleComposerUtilityBarSurface(rail);
+    if (isElement(rail)) {
+      styleComposerUtilityBarSurface(rail);
+
+      // The blank-chat home rail is rendered inside a grid item whose native
+      // layout reserves an inline inset for the compact pill treatment. The
+      // in-chat copy sits on the composer frame instead, so remove that inset
+      // from the native path and let both surfaces share the exact same edges.
+      const homeUtilityBar = rail.closest('[class*="_ComposerHomeUtilityBar_"]') || rail.parentElement;
+      if (isElement(homeUtilityBar)) homeUtilityBar.style.setProperty('padding', '0px', 'important');
+      rail.style.margin = '0px';
+      rail.style.transition = 'none';
+      rail.style.setProperty('height', NATIVE_UTILITY_BAR_HEIGHT, 'important');
+      rail.style.setProperty('min-height', NATIVE_UTILITY_BAR_HEIGHT, 'important');
+      const isUtilityRail = Boolean(rail.querySelector(UTILITY_BAR_SCROLL_SELECTOR));
+      const isGoalRail = rail.getAttribute('data-composer-rail-placement') === 'above' && !isUtilityRail;
+      if (isGoalRail) {
+        rail.style.setProperty('border', '0px', 'important');
+      } else {
+        rail.style.removeProperty('border');
+        rail.style.removeProperty('border-bottom');
+        rail.style.border = '1px solid rgba(0, 0, 0, 0.12)';
+        rail.style.borderBottom = '0px';
+      }
+    }
+    const scrollArea = root.querySelector(UTILITY_BAR_SCROLL_SELECTOR);
+    if (isElement(scrollArea)) {
+      scrollArea.style.margin = '0px';
+      scrollArea.style.transition = 'none';
+    }
     styleComposerUtilityBarRow(row);
+    if (isElement(row)) {
+      row.style.border = '0px';
+      row.style.transition = 'none';
+    }
+    if (isElement(rail) && isElement(row)) {
+      document.documentElement?.setAttribute(NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR, 'true');
+    }
   }
 
   function styleFlatComposerSurface(root) {
@@ -429,13 +506,21 @@ function Get-CodexNewChatButtonPayload {
     const layoutRoot = root.querySelector('[data-composer-radius-variant]');
     const layoutBody = layoutRoot?.querySelector(':scope > [data-composer-layout="multiline"]');
     styleNativeUtilityBar(root);
+    root.style.transition = 'none';
     if (surface) {
       // The composer root also contains above-composer portals such as the
       // changed-files pill. Frame only the surface that owns the utility row
       // and editor so those notices stay outside the border.
       surface.style.border = '1px solid rgba(0, 0, 0, 0.12)';
-      surface.style.borderRadius = '32px 32px 0px 0px';
+      surface.style.borderTop = '0px';
+      // Home's native rail is a sibling above this body. Rounding the body
+      // cuts away the first 32px of both side borders at their junction.
+      // A persistent in-chat rail lives inside the host and owns its top.
+      const containsUtilityHeader = Boolean(surface.querySelector(UTILITY_BAR_SCROLL_SELECTOR)
+        || surface.querySelector('[' + PERSISTENT_UTILITY_BAR_ATTR + ']'));
+      surface.style.borderRadius = containsUtilityHeader ? '32px 32px 0px 0px' : '0px';
       surface.style.overflow = 'visible';
+      surface.style.transition = 'none';
     }
     if (layoutRoot) {
       layoutRoot.style.gap = '0px';
@@ -444,6 +529,7 @@ function Get-CodexNewChatButtonPayload {
       layoutRoot.style.borderTopRightRadius = '0px';
       layoutRoot.style.border = '0px';
       layoutRoot.style.boxShadow = '0 2px 8px 0 rgba(0, 0, 0, 0.04), 0 4px 80px 8px rgba(0, 0, 0, 0.024)';
+      layoutRoot.style.transition = 'none';
     }
     if (!layoutBody) return;
 
@@ -452,6 +538,7 @@ function Get-CodexNewChatButtonPayload {
     layoutBody.style.borderTopRightRadius = '0px';
     layoutBody.style.border = '0px';
     layoutBody.style.boxShadow = 'none';
+    layoutBody.style.transition = 'none';
   }
 
   function createPersistentUtilityBarSnapshot(wrapper) {
@@ -1352,6 +1439,12 @@ function Get-CodexNewChatButtonPayload {
       syncCommitPushAvailability();
       return;
     }
+
+    // The native utility row can mount a moment after the composer root and
+    // can also be replaced while its controls finish hydrating. Reapply the
+    // shared geometry after locating the live row so a late mount cannot leave
+    // the blank-chat composer on the compact native treatment.
+    styleNativeUtilityBar(root);
 
     const existingButton = row.querySelector('[' + BUTTON_ATTR + ']');
     if (existingButton) {
