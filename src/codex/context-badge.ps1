@@ -96,16 +96,14 @@ function Get-CodexContextBadgePayload {
   }
 
   function readWindowTitle(scopeDoc) {
-    const runtimeTitle = normalizeText(window.__CODEX_PLUS_NATIVE_WINDOW_TITLE);
-    if (runtimeTitle) return runtimeTitle;
     const projectContext = window.__CODEX_PLUS_PROJECT_WINDOW_CONTEXT;
     if (projectContext?.name) return normalizeText(projectContext.name);
-    const activeThread = scopeDoc?.querySelector('[data-codex-plus-sidebar-synthetic-row="threads"][data-app-action-sidebar-thread-active]:not([data-app-action-sidebar-thread-active="false"])');
-    const activeProject = normalizeText(activeThread?.getAttribute('data-codex-plus-thread-project-title'));
-    if (activeProject) return activeProject;
     const title = normalizeText(scopeDoc?.title);
     if (title.startsWith('Codex Plus Project:')) return normalizeText(title.slice('Codex Plus Project:'.length));
-    return title;
+    // Ordinary Codex windows inherit the host application's generic
+    // document/native title (currently "ChatGPT"). That is not a project
+    // name, so never surface it in the Plus context badge.
+    return '';
   }
 
   function ensureBadge(scopeDoc) {
@@ -153,7 +151,11 @@ function Get-CodexContextBadgePayload {
     const percent = readContextPercent(scopeDoc);
     const title = readWindowTitle(scopeDoc);
     const usage = readUsageText();
-    const nextText = stripBidiMarks(['Plus', title, statusText, usage || percent].filter(Boolean).join(' '));
+    const nextText = stripBidiMarks([
+      title ? 'Plus [' + title + ']' : 'Plus',
+      statusText,
+      usage || percent
+    ].filter(Boolean).join(' '));
     if (badge.textContent !== nextText) {
       badge.textContent = nextText;
     }
