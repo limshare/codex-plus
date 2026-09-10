@@ -152,7 +152,7 @@ function Get-CodexContextBadgePayload {
     const title = readWindowTitle(scopeDoc);
     const usage = readUsageText();
     const nextText = stripBidiMarks([
-      title ? 'Plus [' + title + ']' : 'Plus',
+      title ? 'Plus (' + title + ')' : 'Plus',
       statusText,
       usage || percent
     ].filter(Boolean).join(' '));

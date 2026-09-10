@@ -1770,7 +1770,7 @@ Assert-True ($contextBadgePayload.Contains('readWindowTitle')) 'Context badge sh
 Assert-True ($contextBadgePayload.Contains('generic') -and $contextBadgePayload.Contains('ChatGPT')) 'Context badge should ignore the generic ChatGPT window title outside project windows.'
 Assert-True ($contextBadgePayload.Contains('__CODEX_PLUS_PROJECT_WINDOW_CONTEXT')) 'Context badge should include the project title in project windows.'
 Assert-True ($contextBadgePayload.Contains('readUsageText')) 'Context badge should read the usage title published by the launcher.'
-Assert-True ($contextBadgePayload.Contains("title ? 'Plus [' + title + ']' : 'Plus'")) 'Context badge should display only Plus normally and bracket project names.'
+Assert-True ($contextBadgePayload.Contains("title ? 'Plus (' + title + ')' : 'Plus'")) 'Context badge should display only Plus normally and wrap project names in parentheses.'
 Assert-True (-not $contextBadgePayload.Contains('codex-plus-context-badge-hide-style')) 'Context badge should not install a global hide style.'
 Assert-True (-not $contextBadgePayload.Contains("style.setProperty('display', 'none', 'important')")) 'Context badge should remain visible while preserving its runtime state.'
 Assert-True ($contextBadgePayload.Contains('codex-plus-open-elsewhere-hide-style')) 'Open-in-another-app alerts should have a persistent hide style.'
