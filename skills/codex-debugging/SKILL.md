@@ -14,10 +14,12 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
 ## Window and profile semantics
 
 - Codex Plus does not create a fully isolated profile for every window. All Plus windows use the shared Plus Electron profile, and a later Plus launch may reuse the existing Codex process while asking it to create another native window/renderer.
+- The port/profile pair identifies the shared Plus runtime, not a unique window. A fresh verification window may use the same port and the same profile as an existing window.
 - For live verification, use only a fresh native Codex Plus window/renderer launched by the agent for the current verification. “Isolated” here means isolated as a verification target—not necessarily a separate OS process or profile.
 - Before launch, record all existing `--remote-debugging-port` and `--user-data-dir` pairs without attaching to their DevTools targets. Treat them as user windows and exclude them from inspection.
-- After launch, attach only to the newly created window/renderer and its matching live port/profile pair; then select its exact `app://-/index.html` target.
+- After launch, attach only to the newly created window/renderer and then select its exact `app://-/index.html` target. The matching live port/profile pair may be unchanged from an existing window.
 - Reusing an existing process/profile is acceptable only when the launch created a new native window/renderer. If the launcher merely focuses or reuses an existing window, or the fresh renderer exits, stop. Do not fall back to a pre-existing window.
+- Freshness is proven by a before/after delta, not by a changed port: same port/profile plus a new native window or CDP target is valid; a new port/profile plus a new window/target is also valid; same port/profile with no new window/target means the launch only reused/focused an existing window and must not be inspected.
 - A user may override this rule only by explicitly directing inspection of a specific existing window, port, profile, or ordinal. A general request to inspect or verify the app is not an override.
 - A window the agent launched earlier in the same verification remains an eligible test window.
 - Never close, restart, terminate, or replace any Codex window, including a window launched by the agent. If a fresh runtime load is required, launch an additional isolated window and leave every existing window open. If that is not possible, stop and ask the user to close or restart the required window manually.
@@ -46,15 +48,15 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
    - Do not launch raw ChatGPT.exe when the goal is to reproduce Codex Plus runtime behavior.
    - The installer and launcher set up the shared Plus profile, requested debug port, splash helper, and watchdog flow used by Codex Plus. A new native window is the required fresh verification surface; a separate profile is not expected.
    - Before launching, record the existing Codex Plus --remote-debugging-port and --user-data-dir pairs.
-   - After launch, use the returned port and attach only to the matching newly appeared port/profile pair, not to any pre-existing Codex window.
+   - After launch, use the returned port to find the shared runtime and attach only to the newly created native window/renderer. The requested port may be the same port already used by an existing Plus window; never attach to a pre-existing window merely because it is on that port.
    - If you updated a Codex payload or injected renderer behavior, do not inject the script into an already-open page; launch a fresh Plus window and verify the change there.
    - For installer, launcher, session-monitor, or other non-renderer runtime changes, do not launch another Plus window unless the user explicitly requests live verification. Never restart an existing window; record that existing windows retain the old loaded code and that the change will apply to the next fresh launch.
    - A manager-only refresh does not require a new Plus window. Use the safe refresh procedure above, then verify manager health and process continuity without touching the existing renderer.
 3. Resolve the debug port only for the fresh agent-launched Codex instance.
    - Check the running `ChatGPT.exe` command line for `--remote-debugging-port=...`.
    - Use the launcher-scoped port for the new instance you are inspecting.
-   - Pair the port with the matching `--user-data-dir` so you stay attached to the intended window.
-   - If you just launched a fresh window, restrict attachment to the port/profile pair that did not exist before launch.
+   - Pair the port with the matching `--user-data-dir` so you stay attached to the intended Plus runtime.
+   - If you just launched a fresh window, restrict attachment to a native window handle and/or CDP target ID that did not exist before launch. A new port/profile pair is optional; a new window/renderer is required.
    - Do not assume `18317` or use a saved state port belonging to an older window.
 4. Open the debugger list from `http://127.0.0.1:<port>/json/list` or the IPv6 loopback equivalent when needed.
 5. Identify the active surface:
@@ -65,7 +67,7 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
 6. Verify the exact node or state source before changing behavior.
    - Use stable selectors for the relevant surface.
    - Do not assume a browser-like panel is an iframe or webview.
-   - Do not trust a window title, launcher result, or saved state file by itself; verify the fresh session by matching the live process, debug port, user-data-dir, and visible window title together before you inspect the DOM.
+   - Do not trust a window title, launcher result, or saved state file by itself; verify the fresh session by matching the live process, port/profile runtime, a newly appeared native window or CDP target, and the visible window title together before you inspect the DOM.
 7. Verify live results in DevTools.
    - Check computed `direction`, `text-align`, and `unicode-bidi` when relevant.
    - Confirm the target surface exists and is the one you expect.
@@ -94,13 +96,13 @@ Use this method before adding new launcher logic when the goal is inspection onl
 
 When resolving the fresh launch port:
 
-- diff the pre-launch and post-launch `ChatGPT.exe` process sets and read `--remote-debugging-port=...` only from the newly created process
-- require the matching new `--user-data-dir` for the launcher-scoped instance
+- diff the pre-launch and post-launch `ChatGPT.exe` process sets and read `--remote-debugging-port=...` from the launcher-scoped process when one is created
+- require the matching `--user-data-dir` for the launcher-scoped instance; it may be the same profile used before launch
 - infer the live port from the visible browser-process command line before trusting `Codex Plus\state.json`
 - if a saved state port and the live process port disagree, use the live process port
-- when launching a new window for debugging, diff the before/after process list and use only the newly introduced port/profile pair
+- when launching a new window for debugging, diff the before/after native-window handles and CDP target IDs. Use the requested port/profile to find the shared runtime, then select only a window/target that did not exist before launch. A newly introduced port/profile pair is optional, not required.
 - if multiple Codex Plus windows are open, exclude every pair that existed before the current launch
-- if no unique new pair exists, stop instead of attaching to an older window
+- if no new native window or renderer target exists, stop instead of attaching to an older window. A missing new port/profile pair alone is not a failure.
 
 ### Inspection order
 
