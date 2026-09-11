@@ -355,43 +355,45 @@ function Get-CodexNextWindowTitleOrdinal {
             (Test-CodexProcessIsCodexPlusManaged -Process $_)
         }
     )
-    if ($managedBrowserProcesses.Count -eq 0) {
-        return 1
+    $maxOrdinal = 0
+    foreach ($reserved in @($ReservedOrdinals)) {
+        $maxOrdinal = [Math]::Max($maxOrdinal, [int]$reserved)
+    }
+    if ($script:CodexPlusWindowTitleOrdinals) {
+        foreach ($ord in @($script:CodexPlusWindowTitleOrdinals.Values)) {
+            $maxOrdinal = [Math]::Max($maxOrdinal, [int]$ord)
+        }
     }
 
-    $maxOrdinal = 0
     foreach ($process in $managedBrowserProcesses) {
-        $ordinal = Get-CodexProcessWindowTitleOrdinal -Process $process
-        if ($ordinal -gt $maxOrdinal) {
-            $maxOrdinal = $ordinal
-        }
-
+        $windowHandles = @()
         try {
-            foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId $process.ProcessId)) {
+            # Inspect all top-level windows, including hidden/minimized ones.
+            # The next ordinal is monotonic and must not be recovered from
+            # the lowest currently unused number after a window closes.
+            $windowHandles = @(Get-CodexTopLevelWindowHandles -ProcessId $process.ProcessId)
+            foreach ($windowHandle in $windowHandles) {
                 $windowTitle = Get-CodexNativeWindowTitle -WindowHandle $windowHandle
                 $titleMatch = [regex]::Match([string]$windowTitle, '^(\d+)\..+$')
                 if ($titleMatch.Success) {
                     $windowOrdinal = [int]$titleMatch.Groups[1].Value
-                    if ($windowOrdinal -gt $maxOrdinal) {
-                        $maxOrdinal = $windowOrdinal
+                    if ($windowOrdinal -gt 0) {
+                        $maxOrdinal = [Math]::Max($maxOrdinal, $windowOrdinal)
                     }
                 }
             }
         } catch {
         }
-    }
 
-    foreach ($reservedOrdinal in @($ReservedOrdinals)) {
-        if ([int]$reservedOrdinal -gt $maxOrdinal) {
-            $maxOrdinal = [int]$reservedOrdinal
+        if ($windowHandles.Count -eq 0) {
+            $ordinal = Get-CodexProcessWindowTitleOrdinal -Process $process
+            if ($ordinal -gt 0) {
+                $maxOrdinal = [Math]::Max($maxOrdinal, $ordinal)
+            }
         }
     }
 
-    $nextOrdinal = [Math]::Max($managedBrowserProcesses.Count, $maxOrdinal) + 1
-    while ($nextOrdinal -in @($ReservedOrdinals)) {
-        $nextOrdinal += 1
-    }
-    return $nextOrdinal
+    return [Math]::Max(1, $maxOrdinal + 1)
 }
 
 function Get-CodexWindowTitleOrdinal {
@@ -405,6 +407,9 @@ function Get-CodexWindowTitleOrdinal {
     if (-not $script:CodexPlusWindowTitleOrdinals) {
         $script:CodexPlusWindowTitleOrdinals = @{}
     }
+    if (-not $script:CodexPlusWindowOrdinalCandidates) {
+        $script:CodexPlusWindowOrdinalCandidates = @{}
+    }
 
     $handleKey = '{0}:{1}' -f $Process.ProcessId, [int64]$WindowHandle
     if ($script:CodexPlusWindowTitleOrdinals.ContainsKey($handleKey)) {
@@ -412,6 +417,27 @@ function Get-CodexWindowTitleOrdinal {
     }
 
     $reservedOrdinals = @($script:CodexPlusWindowTitleOrdinals.Values | ForEach-Object { [int]$_ })
+
+    if ($WindowHandle -ne [IntPtr]::Zero) {
+        if ($WindowHandle -eq $PrimaryWindowHandle -and $ProcessOrdinal -gt 0 -and $ProcessOrdinal -notin $reservedOrdinals) {
+            $script:CodexPlusWindowTitleOrdinals[$handleKey] = [int]$ProcessOrdinal
+            return [int]$ProcessOrdinal
+        }
+
+        try {
+            $existingTitle = Get-CodexNativeWindowTitle -WindowHandle $WindowHandle
+            $titleMatch = [regex]::Match([string]$existingTitle, '^(\d+)\..+$')
+            if ($titleMatch.Success) {
+                $existingOrdinal = [int]$titleMatch.Groups[1].Value
+                if ($existingOrdinal -gt 0 -and $existingOrdinal -notin $reservedOrdinals) {
+                    $script:CodexPlusWindowTitleOrdinals[$handleKey] = [int]$existingOrdinal
+                    return [int]$existingOrdinal
+                }
+            }
+        } catch {
+        }
+    }
+
     $ordinal = if ($WindowHandle -eq $PrimaryWindowHandle -and $ProcessOrdinal -gt 0 -and $ProcessOrdinal -notin $reservedOrdinals) {
         $ProcessOrdinal
     } else {
@@ -421,6 +447,7 @@ function Get-CodexWindowTitleOrdinal {
     $script:CodexPlusWindowTitleOrdinals[$handleKey] = [int]$ordinal
     return [int]$ordinal
 }
+
 
 function Format-CodexUsageWindowDetail {
     param(
@@ -1247,6 +1274,35 @@ public static class CodexPlusNativeWindowTitle {
     return [CodexPlusNativeWindowTitle]::SetWindowText($WindowHandle, $Title)
 }
 
+function Set-CodexNativeWindowTitleForProcessWindow {
+    param(
+        [Parameter(Mandatory)]$Process,
+        [Parameter(Mandatory)][IntPtr]$WindowHandle,
+        [Parameter(Mandatory)][IntPtr]$PrimaryWindowHandle,
+        [int]$ProcessOrdinal = 0
+    )
+
+    if ($WindowHandle -eq [IntPtr]::Zero) {
+        return $false
+    }
+
+    if (-not $script:CodexPlusWindowTitleOrdinals) {
+        $script:CodexPlusWindowTitleOrdinals = @{}
+    }
+
+    $windowOrdinal = Get-CodexWindowTitleOrdinal `
+        -Process $Process `
+        -WindowHandle $WindowHandle `
+        -PrimaryWindowHandle $PrimaryWindowHandle `
+        -ProcessOrdinal $ProcessOrdinal
+    $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $windowOrdinal
+    if ((Get-CodexNativeWindowTitle -WindowHandle $WindowHandle) -eq $desiredTitle) {
+        return $false
+    }
+
+    return Set-CodexNativeWindowTitle -WindowHandle $WindowHandle -Title $desiredTitle
+}
+
 function Get-CodexNativeWindowTitle {
     param([Parameter(Mandatory)][IntPtr]$WindowHandle)
 
@@ -1262,6 +1318,15 @@ public static class CodexPlusNativeWindows {
 
     [DllImport("user32.dll")]
     private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumWindowsProc callback, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
@@ -1300,29 +1365,99 @@ public static class CodexPlusNativeWindows {
         return ownerProcessId == (uint)processId && GetWindow(hWnd, GW_OWNER) == IntPtr.Zero;
     }
 
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT {
+        public int Left, Top, Right, Bottom;
+    }
+
+    private static bool IsApplicationTopLevelWindow(IntPtr hWnd, int processId) {
+        if (!IsUnownedWindowForProcess(hWnd, processId)) {
+            return false;
+        }
+        var sbClass = new StringBuilder(256);
+        GetClassName(hWnd, sbClass, sbClass.Capacity);
+        string className = sbClass.ToString();
+        if (className == "UAC Input Indicator" || className == "Touch Tooltip Window") {
+            return false;
+        }
+        return true;
+    }
+
+    private static bool IsApplicationVisibleWindow(IntPtr hWnd, int processId) {
+        if (!IsApplicationTopLevelWindow(hWnd, processId) || !IsWindowVisible(hWnd)) {
+            return false;
+        }
+        RECT r;
+        if (GetWindowRect(hWnd, out r)) {
+            int w = r.Right - r.Left;
+            int h = r.Bottom - r.Top;
+            if (w <= 100 || h <= 100) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static IntPtr[] GetTopLevelWindows(int processId) {
         var handles = new List<IntPtr>();
-        EnumWindows((hWnd, lParam) => {
-            if (IsUnownedWindowForProcess(hWnd, processId)) {
-                handles.Add(hWnd);
+        EnumWindowsProc proc = (hWnd, lParam) => {
+            if (IsApplicationTopLevelWindow(hWnd, processId)) {
+                if (!handles.Contains(hWnd)) {
+                    handles.Add(hWnd);
+                }
             }
             return true;
-        }, IntPtr.Zero);
+        };
+        EnumWindows(proc, IntPtr.Zero);
+        try {
+            const uint DESKTOP_READOBJECTS = 0x0001;
+            const uint DESKTOP_ENUMERATE = 0x0040;
+            IntPtr hDesk = OpenDesktop("Default", 0, false, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
+            if (hDesk != IntPtr.Zero) {
+                try {
+                    EnumDesktopWindows(hDesk, proc, IntPtr.Zero);
+                } finally {
+                    CloseDesktop(hDesk);
+                }
+            }
+        } catch { }
         return handles.ToArray();
     }
 
     public static IntPtr[] GetVisibleTopLevelWindows(int processId) {
         var handles = new List<IntPtr>();
-        EnumWindows((hWnd, lParam) => {
+        EnumWindowsProc proc = (hWnd, lParam) => {
             // Chromium renders native select/menu surfaces as visible owned
             // top-level popup windows. They share the Codex process, but they
             // are not application windows and must never be maximized or
             // treated as evidence that a Codex window is still open.
-            if (IsUnownedWindowForProcess(hWnd, processId) && IsWindowVisible(hWnd)) {
-                handles.Add(hWnd);
+            if (IsApplicationVisibleWindow(hWnd, processId)) {
+                if (!handles.Contains(hWnd)) {
+                    handles.Add(hWnd);
+                }
             }
             return true;
-        }, IntPtr.Zero);
+        };
+        EnumWindows(proc, IntPtr.Zero);
+        try {
+            const uint DESKTOP_READOBJECTS = 0x0001;
+            const uint DESKTOP_ENUMERATE = 0x0040;
+            IntPtr hDesk = OpenDesktop("Default", 0, false, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE);
+            if (hDesk != IntPtr.Zero) {
+                try {
+                    EnumDesktopWindows(hDesk, proc, IntPtr.Zero);
+                } finally {
+                    CloseDesktop(hDesk);
+                }
+            }
+        } catch { }
         return handles.ToArray();
     }
 
@@ -1822,9 +1957,24 @@ function Maximize-CodexPlusWindows {
     $currentWindowHandleKeys = @{}
     $maximized = $false
     foreach ($process in $matchingProcesses) {
+        $processOrdinal = Get-CodexProcessWindowTitleOrdinal -Process $process
+        $primaryWindowHandle = [IntPtr]::Zero
+        try {
+            $liveProcess = Get-Process -Id $process.ProcessId -ErrorAction Stop
+            $primaryWindowHandle = [IntPtr]$liveProcess.MainWindowHandle
+        } catch {
+        }
         foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId $process.ProcessId)) {
             $handleKey = '{0}:{1}' -f $process.ProcessId, [int64]$windowHandle
             $currentWindowHandleKeys[$handleKey] = $true
+            # Set the taskbar title before any slower CDP reconciliation. A
+            # project-specific name may replace this provisional title later,
+            # once the new renderer has adopted its project context.
+            Set-CodexNativeWindowTitleForProcessWindow `
+                -Process $process `
+                -WindowHandle ([IntPtr]$windowHandle) `
+                -PrimaryWindowHandle $primaryWindowHandle `
+                -ProcessOrdinal $processOrdinal | Out-Null
             if (Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey) {
                 Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
                 [CodexPlusNativeWindows]::MarkWindowLayoutHandled([IntPtr]$windowHandle) | Out-Null
@@ -1925,16 +2075,51 @@ function Update-CodexWindowTitles {
         $processOrdinal = Get-CodexProcessWindowTitleOrdinal -Process $process
         try {
             $liveProcess = Get-Process -Id $process.ProcessId -ErrorAction Stop
-            if (-not $script:CodexPlusPrimaryWindowHandles.ContainsKey([string]$process.ProcessId) -and $liveProcess.MainWindowHandle -ne 0) {
-                $script:CodexPlusPrimaryWindowHandles[[string]$process.ProcessId] = $liveProcess.MainWindowHandle
+            $allTopLevelHandles = @(Get-CodexTopLevelWindowHandles -ProcessId $process.ProcessId)
+            $rawHandles = @(Get-CodexVisibleWindowHandles -ProcessId $process.ProcessId)
+            $titleWindowHandles = @($allTopLevelHandles | Where-Object {
+                ($_ -in $rawHandles) -or [CodexPlusNativeWindows]::IsWindowMinimized([IntPtr]$_)
+            })
+            $activeTitleHandleKeys = @{}
+            foreach ($topLevelHandle in $allTopLevelHandles) {
+                $topLevelKey = '{0}:{1}' -f $process.ProcessId, [int64]$topLevelHandle
+                $activeTitleHandleKeys[$topLevelKey] = $true
+            }
+            $visibleTitleHandleKeys = @{}
+            foreach ($titleHandle in $titleWindowHandles) {
+                $titleKey = '{0}:{1}' -f $process.ProcessId, [int64]$titleHandle
+                $visibleTitleHandleKeys[$titleKey] = $true
+            }
+            if ($allTopLevelHandles.Count -gt 0) {
+                foreach ($titleHandleKey in @($script:CodexPlusWindowTitleOrdinals.Keys)) {
+                    if ($titleHandleKey -like "$($process.ProcessId):*" -and
+                        -not $activeTitleHandleKeys.ContainsKey($titleHandleKey)) {
+                        $script:CodexPlusWindowTitleOrdinals.Remove($titleHandleKey)
+                    }
+                }
+            }
+            foreach ($candidateKey in @($script:CodexPlusWindowOrdinalCandidates.Keys)) {
+                if ($candidateKey -like "$($process.ProcessId):*" -and
+                    -not $visibleTitleHandleKeys.ContainsKey($candidateKey)) {
+                    $script:CodexPlusWindowOrdinalCandidates.Remove($candidateKey)
+                }
+            }
+            foreach ($activeTitleHandleKey in $activeTitleHandleKeys.Keys) {
+                $currentTitleWindowHandleKeys[$activeTitleHandleKey] = $true
+            }
+            if ($rawHandles.Count -gt 0) {
+                if (-not $script:CodexPlusPrimaryWindowHandles.ContainsKey([string]$process.ProcessId) -or
+                    ([IntPtr]$script:CodexPlusPrimaryWindowHandles[[string]$process.ProcessId] -notin $rawHandles)) {
+                    $script:CodexPlusPrimaryWindowHandles[[string]$process.ProcessId] = [IntPtr]$rawHandles[0]
+                }
             }
             $primaryWindowHandle = if ($script:CodexPlusPrimaryWindowHandles.ContainsKey([string]$process.ProcessId)) {
                 [IntPtr]$script:CodexPlusPrimaryWindowHandles[[string]$process.ProcessId]
             } else {
-                $liveProcess.MainWindowHandle
+                [IntPtr]::Zero
             }
             $windowHandles = @(
-                Get-CodexVisibleWindowHandles -ProcessId $process.ProcessId |
+                $titleWindowHandles |
                     Sort-Object @{ Expression = { if ($_ -eq $primaryWindowHandle) { 0 } else { 1 } } }
             )
             if ($windowHandles.Count -eq 0 -and $primaryWindowHandle -ne 0) {
@@ -1986,6 +2171,18 @@ function Update-CodexWindowTitles {
                 $windowHandleKey = [string]$windowHandle
                 $titleHandleKey = '{0}:{1}' -f $process.ProcessId, [int64]$windowHandle
                 $currentTitleWindowHandleKeys[$titleHandleKey] = $true
+                if (-not $script:CodexPlusWindowTitleOrdinals.ContainsKey($titleHandleKey)) {
+                    $nowUtc = [DateTime]::UtcNow
+                    if (-not $script:CodexPlusWindowOrdinalCandidates.ContainsKey($titleHandleKey)) {
+                        $script:CodexPlusWindowOrdinalCandidates[$titleHandleKey] = $nowUtc
+                        continue
+                    }
+                    $candidateAge = $nowUtc - [DateTime]$script:CodexPlusWindowOrdinalCandidates[$titleHandleKey]
+                    if ($candidateAge.TotalMilliseconds -lt 500) {
+                        continue
+                    }
+                    $script:CodexPlusWindowOrdinalCandidates.Remove($titleHandleKey)
+                }
                 $isProjectWindow = $script:CodexPlusWindowProjectNames.ContainsKey($windowHandleKey)
                 $projectName = if ($isProjectWindow) {
                     [string]$script:CodexPlusWindowProjectNames[$windowHandleKey]
@@ -2013,10 +2210,17 @@ function Update-CodexWindowTitles {
                 if (-not $isProjectWindow -and $projectMatch.Success) {
                     $script:CodexPlusWindowProjectNames[[string]$windowHandle] = $projectMatch.Groups[1].Value.Trim()
                 }
-                $desiredTitle = if (-not $isProjectWindow -and $windowHandle -eq $primaryWindowHandle) {
-                    Get-CodexDesiredWindowTitle -Ordinal $processOrdinal
+                $ordinalToUse = if ($windowOrdinal -gt 0) {
+                    $windowOrdinal
+                } elseif ($windowHandle -eq $primaryWindowHandle -and $processOrdinal -gt 0) {
+                    $processOrdinal
                 } else {
-                    Get-CodexDesiredWindowTitle -Ordinal $windowOrdinal -ProjectName $projectName
+                    1
+                }
+                $desiredTitle = if (-not $isProjectWindow) {
+                    Get-CodexDesiredWindowTitle -Ordinal $ordinalToUse
+                } else {
+                    Get-CodexDesiredWindowTitle -Ordinal $ordinalToUse -ProjectName $projectName
                 }
                 if ((Get-CodexNativeWindowTitle -WindowHandle $windowHandle) -ne $desiredTitle) {
                     if (Set-CodexNativeWindowTitle -WindowHandle $windowHandle -Title $desiredTitle) {
@@ -2029,11 +2233,14 @@ function Update-CodexWindowTitles {
         }
     }
 
-    foreach ($titleHandleKey in @($script:CodexPlusWindowTitleOrdinals.Keys)) {
-        if (-not $currentTitleWindowHandleKeys.ContainsKey($titleHandleKey)) {
-            $script:CodexPlusWindowTitleOrdinals.Remove($titleHandleKey)
+    if ($currentTitleWindowHandleKeys.Count -gt 0) {
+        foreach ($titleHandleKey in @($script:CodexPlusWindowTitleOrdinals.Keys)) {
+            if (-not $currentTitleWindowHandleKeys.ContainsKey($titleHandleKey)) {
+                $script:CodexPlusWindowTitleOrdinals.Remove($titleHandleKey)
+            }
         }
     }
+
 
     return $updated
 }
@@ -2533,7 +2740,27 @@ function Start-CodexWithRtlDebug {
 
     try {
         $windowStyle = if ($StartMinimized) { 'Minimized' } else { 'Normal' }
-        Start-Process -FilePath $AppExe -ArgumentList $argList -WorkingDirectory $workingDir -WindowStyle $windowStyle -ErrorAction SilentlyContinue | Out-Null
+        $startedProcess = Start-Process -FilePath $AppExe -ArgumentList $argList -WorkingDirectory $workingDir -WindowStyle $windowStyle -PassThru -ErrorAction SilentlyContinue
+        if ($startedProcess -and $WindowTitleOrdinal -gt 0) {
+            # Apply the ordinal as soon as the native window exists. The
+            # manager will later replace this provisional title with a
+            # project-specific title when renderer metadata is available.
+            $titleDeadline = [DateTime]::UtcNow.AddSeconds(5)
+            while ([DateTime]::UtcNow -lt $titleDeadline) {
+                try {
+                    $visibleHandles = @(Get-CodexVisibleWindowHandles -ProcessId $startedProcess.Id)
+                    if ($visibleHandles.Count -gt 0) {
+                        $windowHandle = [IntPtr]$visibleHandles[0]
+                        Set-CodexNativeWindowTitle `
+                            -WindowHandle $windowHandle `
+                            -Title (Get-CodexDesiredWindowTitle -Ordinal $WindowTitleOrdinal) | Out-Null
+                        break
+                    }
+                } catch {
+                }
+                Start-Sleep -Milliseconds 50
+            }
+        }
     } finally {
         if ($userDataDir) {
             Remove-Item Env:CODEX_ELECTRON_USER_DATA_PATH -ErrorAction SilentlyContinue
@@ -2589,6 +2816,21 @@ function Start-CodexForRtl {
     $matchingProcesses = @($browserProcesses | Where-Object { Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Port })
 
     if ($matchingProcesses.Count -gt 0) {
+        if ($AllowRestart) {
+            $windowTitleOrdinal = Get-CodexNextWindowTitleOrdinal
+            Write-Host 'Restarting Codex with local RTL injection support...' -ForegroundColor Yellow
+            Stop-CodexDesktopProcesses
+            Start-Sleep -Milliseconds 700
+            Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -WindowTitleOrdinal $windowTitleOrdinal
+            return 'restarted'
+        }
+        try {
+            if (Open-CodexNativeNewWindow -Port $Port) {
+                return 'window-opened'
+            }
+        } catch {
+            Write-Warn "Codex shared-window request failed; keeping the existing process: $($_.Exception.Message)"
+        }
         return 'already-running'
     }
 
@@ -2612,7 +2854,8 @@ function Start-CodexForRtl {
 function Open-CodexNativeNewWindow {
     param(
         [Parameter(Mandatory)][int]$Port,
-        [AllowEmptyString()][string]$Path
+        [AllowEmptyString()][string]$Path,
+        [switch]$StartMinimized
     )
 
     $target = @(Get-CodexDevToolsTargets -Port $Port | Where-Object {
@@ -2635,6 +2878,11 @@ function Open-CodexNativeNewWindow {
             $existingWindowKeys[('{0}:{1}' -f $process.ProcessId, [int64]$windowHandle)] = $true
         }
     }
+
+    # Reserve a taskbar ordinal before asking the existing process to create a
+    # new native window. This lets the new window receive its provisional title
+    # immediately, without waiting for CDP injection or project discovery.
+    $newWindowOrdinal = Get-CodexNextWindowTitleOrdinal
 
     # Match Codex's working in-app New window action. A shortcut launch opens
     # the home route instead of trying to infer a conversation id from DOM
@@ -2678,8 +2926,19 @@ function Open-CodexNativeNewWindow {
                 $windowKey = '{0}:{1}' -f $process.ProcessId, [int64]$windowHandle
                 if ($existingWindowKeys.ContainsKey($windowKey)) { continue }
                 $newWindowFound = $true
-                Set-CodexNativeWindowProgrammatic -WindowHandle ([IntPtr]$windowHandle) | Out-Null
-                Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
+                $existingWindowKeys[$windowKey] = $true
+                $titleHandleKey = '{0}:{1}' -f $process.ProcessId, [int64]$windowHandle
+                if (-not $script:CodexPlusWindowTitleOrdinals) {
+                    $script:CodexPlusWindowTitleOrdinals = @{}
+                }
+                $script:CodexPlusWindowTitleOrdinals[$titleHandleKey] = [int]$newWindowOrdinal
+                Set-CodexNativeWindowTitle `
+                    -WindowHandle ([IntPtr]$windowHandle) `
+                    -Title (Get-CodexDesiredWindowTitle -Ordinal $newWindowOrdinal) | Out-Null
+                if ($StartMinimized) {
+                    Set-CodexNativeWindowProgrammatic -WindowHandle ([IntPtr]$windowHandle) | Out-Null
+                    Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
+                }
             }
         }
         # Keep enforcing the state briefly after discovery. The global
@@ -2768,8 +3027,8 @@ function Test-CodexProcessHasVisibleWindow {
     param([Parameter(Mandatory)]$Process)
 
     try {
-        $liveProcess = Get-Process -Id $Process.ProcessId -ErrorAction Stop
-        return ($liveProcess.MainWindowHandle -ne 0)
+        $handles = @(Get-CodexVisibleWindowHandles -ProcessId ([int]$Process.ProcessId))
+        return ($handles.Count -gt 0)
     } catch {
         return $false
     }

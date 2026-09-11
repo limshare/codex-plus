@@ -54,7 +54,7 @@ function Rotate-CodexPlusManagerLog {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.10.10'
+    '2026.09.11.12'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -605,6 +605,44 @@ function Start-CodexPlusGlobalManager {
             )
         }
 
+        function Set-ManagerNativeWindowTitle {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][int]$ProcessId,
+                [Parameter(Mandatory)][int64]$WindowHandle
+            )
+
+            if (-not $Instance -or $WindowHandle -le 0) { return $false }
+            $visibleHandles = @(Get-CodexVisibleWindowHandles -ProcessId $ProcessId)
+            if ([IntPtr]$WindowHandle -notin $visibleHandles) { return $false }
+
+            if (-not $Instance.WindowTitleOrdinals) {
+                $Instance.WindowTitleOrdinals = [hashtable]::Synchronized(@{})
+            }
+            $handleKey = '{0}:{1}' -f $ProcessId, $WindowHandle
+            $ordinal = 0
+            if ($Instance.WindowTitleOrdinals.ContainsKey($handleKey)) {
+                $ordinal = [int]$Instance.WindowTitleOrdinals[$handleKey]
+            } else {
+                $ordinal = Get-CodexNextWindowTitleOrdinal -ReservedOrdinals @($Instance.WindowTitleOrdinals.Values)
+                $Instance.WindowTitleOrdinals[$handleKey] = $ordinal
+            }
+
+            $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $ordinal
+            $changed = Set-CodexNativeWindowTitle -WindowHandle ([IntPtr]$WindowHandle) -Title $desiredTitle
+            if ($changed) {
+                Write-ManagerLog -Event 'native-window-title-assigned' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    process_id=$ProcessId
+                    window_handle=$WindowHandle
+                    title=$desiredTitle
+                    ordinal=$ordinal
+                }
+            }
+            return [bool]$changed
+        }
+
         function Get-ManagerProcessTreeDiagnostics {
             param([Parameter(Mandatory)]$Instance)
 
@@ -685,6 +723,11 @@ function Start-CodexPlusGlobalManager {
                 foreach ($instance in @($instances.Values)) {
                     $processDiagnostics = @(Get-ManagerProcessDiagnostics -Instance $instance)
                     $processTree = @(Get-ManagerProcessTreeDiagnostics -Instance $instance)
+                    $visibleWinMeasure = @($processDiagnostics | ForEach-Object { $_.visible_window_count } | Measure-Object -Sum)
+                    $visibleWinSum = if ($visibleWinMeasure) { [int]$visibleWinMeasure.Sum } else { 0 }
+                    if ($instance.HasSeenWindow -and $visibleWinSum -eq 0) {
+                        Set-ManagerTask -Key ("close:$($instance.Key)") -DelayMilliseconds 50 -Kind 'close-check' -Data $instance.Key
+                    }
                     [ordered]@{
                         launcher_key = $instance.Key
                         port = $instance.Port
@@ -693,7 +736,7 @@ function Start-CodexPlusGlobalManager {
                         cdp_connected = [bool]$instance.CdpConnected
                         cdp_attempt = [int]$instance.CdpAttempt
                         browser_process_count = @($processDiagnostics | Where-Object { $_.process_role -eq 'browser' }).Count
-                        visible_window_count = @($processDiagnostics | ForEach-Object { $_.visible_window_count } | Measure-Object -Sum).Sum
+                        visible_window_count = $visibleWinSum
                         window_titles = @($processDiagnostics | ForEach-Object { $_.windows } | ForEach-Object { $_.title } | Where-Object { $_ } | Select-Object -First 20)
                         process_tree_count = $processTree.Count
                         process_tree_roles = @(
@@ -988,7 +1031,9 @@ try {
                         -WebSocketDebuggerUrl $WebSocketDebuggerUrl `
                         -Command (New-CodexCdpCommand -Id 7101 -Method 'Target.closeTarget' -Params @{ targetId = $TargetId }) `
                         -TimeoutMilliseconds 2000
-                    $result = $response | ConvertFrom-Json
+                    $responseText = @($response | Where-Object { $_ -is [string] } | Select-Object -Last 1)
+                    if ($responseText.Count -eq 0) { return $false }
+                    $result = $responseText[0] | ConvertFrom-Json
                     if ([bool]$result.result.success) { return $true }
                 } catch {
                 }
@@ -1022,7 +1067,7 @@ try {
             try {
                 # Open first so a single-window session is not left without a
                 # usable Codex surface if closing the broken target succeeds.
-                $replacementOpened = [bool](Open-CodexNativeNewWindow -Port $Instance.Port -Path '/')
+                $replacementOpened = [bool](Open-CodexNativeNewWindow -Port $Instance.Port -Path '/' -StartMinimized)
             } catch {
                 Write-ManagerLog -Event 'snag-window-replacement-open-error' -Fields @{
                     launcher_key=$Instance.Key
@@ -1109,7 +1154,9 @@ try {
                     returnByValue = $true
                 }) `
                 -TimeoutMilliseconds 1500
-            $payload = $response | ConvertFrom-Json
+            $responseText = @($response | Where-Object { $_ -is [string] } | Select-Object -Last 1)
+            if ($responseText.Count -eq 0) { continue }
+            $payload = $responseText[0] | ConvertFrom-Json
             $value = [string]$payload.result.result.value
             if ([string]::IsNullOrWhiteSpace($value)) { continue }
             $health = $value | ConvertFrom-Json
@@ -1117,6 +1164,7 @@ try {
                 [void]$Shared.Queue.Enqueue([pscustomobject]@{
                     kind='page-health-snag'
                     launcher_key=$LauncherKey
+                    port=$Port
                     target_id=[string]$target.id
                     target_url=[string]$target.url
                     target_websocket_debugger_url=[string]$target.webSocketDebuggerUrl
@@ -1132,6 +1180,7 @@ try {
     [void]$Shared.Queue.Enqueue([pscustomobject]@{
         kind='page-health-scan-complete'
         launcher_key=$LauncherKey
+        port=$Port
         error=$errorMessage
     })
     [void]$Shared.Signal.Set()
@@ -1172,6 +1221,7 @@ try {
     $script:CodexPlusPrimaryWindowHandles = $Instance.PrimaryWindowHandles
     $script:CodexPlusWindowProjectNames = $Instance.WindowProjectNames
     $script:CodexPlusWindowTitleOrdinals = $Instance.WindowTitleOrdinals
+    $script:CodexPlusWindowOrdinalCandidates = $Instance.WindowOrdinalCandidates
     $script:CodexPlusProjectWindowOrder = @($Instance.ProjectWindowOrder)
 
     $expectedUserDataDir = Normalize-CodexRtlMatchPath -Path $Instance.UserDataDirectory
@@ -1192,17 +1242,28 @@ try {
         }
     }
     if ($matching.Count -gt 0) { $Instance.HasSeenProcess = $true }
-    if (@($matching | Where-Object { Test-CodexProcessHasVisibleWindow -Process $_ }).Count -gt 0) {
-        $Instance.HasSeenWindow = $true
+    $hasVisibleWindow = @($matching | Where-Object { Test-CodexProcessHasVisibleWindow -Process $_ }).Count -gt 0
+    if (-not $hasVisibleWindow) {
+        $Instance.VisibleWindowObservationCount = 0
+        $Instance.LastVisibleWindowObservationAt = [DateTime]::MinValue
+    } else {
+        $now = [DateTime]::UtcNow
+        $last = $Instance.LastVisibleWindowObservationAt
+        if ($last -eq [DateTime]::MinValue -or ($now - $last).TotalMilliseconds -ge 1000) {
+            $Instance.VisibleWindowObservationCount = [int]$Instance.VisibleWindowObservationCount + 1
+            $Instance.LastVisibleWindowObservationAt = $now
+        }
+        if ($Instance.VisibleWindowObservationCount -ge 2) {
+            $Instance.HasSeenWindow = $true
+        }
     }
 
     # Page injection is owned by the persistent CDP worker. Ordinary refreshes
     # only reconcile native process/window state. A usage refresh also publishes
     # the new cached title to every live Codex page so the header is not stale.
     Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key | Out-Null
-    if ($PublishUsage) {
-        Update-CodexWindowTitles -Port $Instance.Port -LauncherKey $Instance.Key | Out-Null
-    }
+    Update-CodexWindowTitles -Port $Instance.Port -LauncherKey $Instance.Key | Out-Null
+
     # Discovered target injection remains owned by the persistent browser CDP
     # session. It opens a bounded page socket only for the injection itself; the
     # usage-only call above performs one additional bounded Runtime.evaluate.
@@ -1211,6 +1272,7 @@ try {
     $Instance.PrimaryWindowHandles = $script:CodexPlusPrimaryWindowHandles
     $Instance.WindowProjectNames = $script:CodexPlusWindowProjectNames
     $Instance.WindowTitleOrdinals = $script:CodexPlusWindowTitleOrdinals
+    $Instance.WindowOrdinalCandidates = $script:CodexPlusWindowOrdinalCandidates
     $Instance.ProjectWindowOrder = @($script:CodexPlusProjectWindowOrder)
     $Instance.LastRefresh = [DateTimeOffset]::UtcNow
 } catch {
@@ -1272,7 +1334,7 @@ try {
         function Invoke-ManagerOrphanProcessPrompt {
             param(
                 [Parameter(Mandatory)]$Instance,
-                [Parameter(Mandatory)][object[]]$ProcessDiagnostics,
+                [object[]]$ProcessDiagnostics = @(),
                 [Parameter(Mandatory)]$CdpSnapshot,
                 [Parameter(Mandatory)][string]$Reason
             )
@@ -1311,22 +1373,23 @@ Do you want to terminate the orphaned process(es)?
                 cdp_snapshot=$CdpSnapshot
             }
 
-            $decision = 'keep'
             $promptError = ''
-            try {
-                Add-Type -AssemblyName System.Windows.Forms
-                $answer = [System.Windows.Forms.MessageBox]::Show(
-                    $message,
-                    'Codex Plus orphaned process detected',
-                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning,
-                    [System.Windows.Forms.MessageBoxDefaultButton]::Button2
-                )
-                if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { $decision = 'kill' }
-            } catch {
-                $promptError = $_.Exception.ToString()
-                # Failing closed is safer than killing a process without an answer.
-                $decision = 'keep'
+            $decision = 'kill'
+            if ($env:CODEX_PLUS_PROMPT_ORPHANS -eq '1') {
+                try {
+                    Add-Type -AssemblyName System.Windows.Forms
+                    $answer = [System.Windows.Forms.MessageBox]::Show(
+                        $message,
+                        'Codex Plus orphaned process detected',
+                        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                        [System.Windows.Forms.MessageBoxIcon]::Warning,
+                        [System.Windows.Forms.MessageBoxDefaultButton]::Button2
+                    )
+                    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { $decision = 'keep' }
+                } catch {
+                    $promptError = $_.Exception.ToString()
+                    $decision = 'kill'
+                }
             }
 
             Write-ManagerLog -Event 'orphan-process-prompt-result' -Fields @{
@@ -1348,7 +1411,7 @@ Do you want to terminate the orphaned process(es)?
         function Resolve-ManagerOrphanProcesses {
             param(
                 [Parameter(Mandatory)]$Instance,
-                [Parameter(Mandatory)][object[]]$ProcessDiagnostics,
+                [object[]]$ProcessDiagnostics = @(),
                 [Parameter(Mandatory)]$CdpSnapshot,
                 [Parameter(Mandatory)][string]$Reason
             )
@@ -1416,24 +1479,75 @@ Do you want to terminate the orphaned process(es)?
             $visible = @($matching | Where-Object { Test-CodexProcessHasVisibleWindow -Process $_ }).Count
             $windowSnapshot = @(
                 foreach ($process in $matching) {
+                    $topLevelHandles = @()
                     $handles = @()
-                    try { $handles = @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId)) } catch { }
+                    try { $topLevelHandles = @(Get-CodexTopLevelWindowHandles -ProcessId ([int]$process.ProcessId)) } catch { }
+                    try { $handles = @($topLevelHandles | Where-Object { $_ -in @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId)) }) } catch { }
                     $mainWindowHandle = 0
                     try { $mainWindowHandle = [int64](Get-Process -Id $process.ProcessId -ErrorAction Stop).MainWindowHandle } catch { }
                     [ordered]@{
                         process_id = [int]$process.ProcessId
                         main_window_handle = $mainWindowHandle
+                        top_level_window_handles = @($topLevelHandles | ForEach-Object { [int64]$_ })
+                        top_level_window_count = $topLevelHandles.Count
                         visible_window_handles = @($handles | ForEach-Object { [int64]$_ })
                     }
                 }
             )
+            $topLevelWindowCount = @($windowSnapshot | ForEach-Object { [int]$_.top_level_window_count } | Measure-Object -Sum).Sum
             $visibleWindowCount = @($windowSnapshot | ForEach-Object { @($_.visible_window_handles) }).Count
+            $hasVisibleWindow = ($visible -gt 0 -or $visibleWindowCount -gt 0)
+            $hasMainWindowHandle = @($windowSnapshot | Where-Object { [int64]$_.main_window_handle -ne 0 }).Count -gt 0
+            if (-not $hasVisibleWindow) {
+                $Instance.VisibleWindowObservationCount = 0
+                $Instance.LastVisibleWindowObservationAt = [DateTime]::MinValue
+            } else {
+                $now = [DateTime]::UtcNow
+                $last = $Instance.LastVisibleWindowObservationAt
+                if ($last -eq [DateTime]::MinValue -or ($now - $last).TotalMilliseconds -ge 1000) {
+                    $Instance.VisibleWindowObservationCount = [int]$Instance.VisibleWindowObservationCount + 1
+                    $Instance.LastVisibleWindowObservationAt = $now
+                }
+                if ($Instance.VisibleWindowObservationCount -ge 2) {
+                    $Instance.HasSeenWindow = $true
+                }
+            }
             $allProcessDiagnostics = @(Get-ManagerProcessDiagnostics -Instance $Instance)
             $processTreeDiagnostics = @(Get-ManagerProcessTreeDiagnostics -Instance $Instance)
             $allTargets = @(Get-CodexDevToolsTargets -Port $Instance.Port)
             $targets = @($allTargets | Where-Object { Test-CodexDevToolsTarget -Target $_ })
             $cdpSnapshot = Get-ManagerCdpDiagnostics -Port $Instance.Port -KnownTargets $allTargets
             $isAgent = ($Instance.Key -like 'codex-agent-*')
+            # Hidden Chromium utility windows are diagnostic artifacts, not
+            # evidence that a user-facing Codex window is still open. A
+            # minimized window remains visible to IsWindowVisible, so the
+            # visible application-window count is sufficient for lifecycle
+            # decisions. Keep top-level handles in the snapshot for diagnosis,
+            # but only preserve them during hidden/minimized startup while the
+            # renderer still has a live Codex target. Once a user-facing
+            # window has been seen, hidden handles must not block cleanup.
+            if (-not $Instance.HasSeenWindow -and
+                $hasMainWindowHandle -and
+                $topLevelWindowCount -gt 0 -and
+                $visibleWindowCount -eq 0 -and
+                $targets.Count -gt 0) {
+                Write-ManagerLog -Event 'close-check' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    matching_process_count=$matching.Count
+                    visible_process_count=$visible
+                    top_level_window_count=$topLevelWindowCount
+                    visible_window_count=$visibleWindowCount
+                    devtools_target_count=$targets.Count
+                    process_snapshot=$windowSnapshot
+                    has_seen_window=[bool]$Instance.HasSeenWindow
+                    action='keep-hidden-startup-window'
+                    process_diagnostics=$allProcessDiagnostics
+                    process_tree=$processTreeDiagnostics
+                    cdp_snapshot=$cdpSnapshot
+                }
+                return
+            }
             if ($targets.Count -eq 0 -and $matching.Count -gt 0 -and
                 ([DateTime]::UtcNow -ge $Instance.StartupDeadline -or $Instance.HasSeenTarget)) {
                 if ($visible -gt 0 -or $visibleWindowCount -gt 0) {
@@ -1472,8 +1586,10 @@ Do you want to terminate the orphaned process(es)?
                 Resolve-ManagerOrphanProcesses -Instance $Instance -ProcessDiagnostics $allProcessDiagnostics -CdpSnapshot $cdpSnapshot -Reason 'empty-devtools-target-list'
                 return
             }
-            if ($visible -gt 0 -or $visibleWindowCount -gt 0) {
-                $Instance.HasSeenWindow = $true
+            if ($hasVisibleWindow) {
+                if ($Instance.VisibleWindowObservationCount -ge 2) {
+                    $Instance.HasSeenWindow = $true
+                }
                 Write-ManagerLog -Event 'close-check' -Fields @{
                     launcher_key=$Instance.Key
                     port=$Instance.Port
@@ -1990,6 +2106,8 @@ Do you want to terminate the orphaned process(es)?
                         HasSeenProcess = $false
                         HasSeenTarget = $false
                         HasSeenWindow = $false
+                        VisibleWindowObservationCount = 0
+                        LastVisibleWindowObservationAt = [DateTime]::MinValue
                         SeenProcessIds = [hashtable]::Synchronized(@{})
                         AssignedProcessIds = [hashtable]::Synchronized(@{})
                         InjectedTargetIds = [hashtable]::Synchronized(@{})
@@ -1999,6 +2117,7 @@ Do you want to terminate the orphaned process(es)?
                         PrimaryWindowHandles = [hashtable]::Synchronized(@{})
                         WindowProjectNames = [hashtable]::Synchronized(@{})
                         WindowTitleOrdinals = [hashtable]::Synchronized(@{})
+                        WindowOrdinalCandidates = [hashtable]::Synchronized(@{})
                         KnownTargetUrls = [hashtable]::Synchronized(@{})
                         ProjectWindowOrder = @()
                         PageHealthScanPowerShell = $null
@@ -2270,7 +2389,26 @@ Do you want to terminate the orphaned process(es)?
                                 # A new Codex window can create its content page
                                 # after the avatar target announces itself. A
                                 # show/hide event is the precise trigger for a
-                                # one-shot target reconciliation.
+                                # target reconciliation. Assign the native title
+                                # immediately when the event is for a real,
+                                # application-sized visible window; retries are
+                                # cheap and do nothing for utility surfaces.
+                                if ($eventType -eq 32770) {
+                                    # Try in the event callback first so the
+                                    # taskbar title does not wait behind the
+                                    # manager's other scheduled work.
+                                    Set-ManagerNativeWindowTitle `
+                                        -Instance $instance `
+                                        -ProcessId $processId `
+                                        -WindowHandle $windowHandle | Out-Null
+                                    foreach ($delay in @(50,150,300)) {
+                                        Set-ManagerTask -Key ("native-title:$($instance.Key):${windowHandle}:$delay") -DelayMilliseconds $delay -Kind 'native-title' -Data ([pscustomobject]@{
+                                            launcher_key=$instance.Key
+                                            process_id=$processId
+                                            window_handle=$windowHandle
+                                        })
+                                    }
+                                }
                                 foreach ($delay in @(100,500,1000,2000)) {
                                     Set-ManagerTask -Key ("target-reconcile:$($instance.Key):$delay") -DelayMilliseconds $delay -Kind 'target-reconcile' -Data $instance.Key
                                 }
@@ -2345,19 +2483,57 @@ Do you want to terminate the orphaned process(es)?
                 }
                 'page-health-snag' {
                     $key = [string]$Message.launcher_key
+                    $instance = $null
                     if ($instances.ContainsKey($key)) {
-                        Replace-ManagerSnaggedWindow `
-                            -Instance $instances[$key] `
-                            -TargetId ([string]$Message.target_id) `
-                            -TargetUrl ([string]$Message.target_url) `
-                            -TargetWebSocketDebuggerUrl ([string]$Message.target_websocket_debugger_url) `
-                            -BodyText ([string]$Message.body_text)
+                        $instance = $instances[$key]
+                    } elseif ($Message.port) {
+                        $messagePort = 0
+                        [void][int]::TryParse([string]$Message.port, [ref]$messagePort)
+                        $portMatches = @($instances.Values | Where-Object { [int]$_.Port -eq $messagePort })
+                        if ($portMatches.Count -eq 1) {
+                            $instance = $portMatches[0]
+                            $key = [string]$instance.Key
+                        }
+                    }
+                    if ($instance) {
+                        try {
+                            Replace-ManagerSnaggedWindow `
+                                -Instance $instance `
+                                -TargetId ([string]$Message.target_id) `
+                                -TargetUrl ([string]$Message.target_url) `
+                                -TargetWebSocketDebuggerUrl ([string]$Message.target_websocket_debugger_url) `
+                                -BodyText ([string]$Message.body_text)
+                        } catch {
+                            Write-ManagerLog -Event 'snag-window-replacement-error' -Fields @{
+                                launcher_key=$key
+                                target_id=[string]$Message.target_id
+                                error=$_.Exception.ToString()
+                            }
+                        }
+                    } else {
+                        Write-ManagerLog -Event 'snag-window-replacement-skipped' -Fields @{
+                            launcher_key=$key
+                            port=[int]$Message.port
+                            target_id=[string]$Message.target_id
+                            reason='instance-not-registered'
+                        }
                     }
                 }
                 'page-health-scan-complete' {
                     $key = [string]$Message.launcher_key
+                    $instance = $null
                     if ($instances.ContainsKey($key)) {
                         $instance = $instances[$key]
+                    } elseif ($Message.port) {
+                        $messagePort = 0
+                        [void][int]::TryParse([string]$Message.port, [ref]$messagePort)
+                        $portMatches = @($instances.Values | Where-Object { [int]$_.Port -eq $messagePort })
+                        if ($portMatches.Count -eq 1) {
+                            $instance = $portMatches[0]
+                            $key = [string]$instance.Key
+                        }
+                    }
+                    if ($instance) {
                         $pending = [bool]$instance.PageHealthScanPending
                         try {
                             if ($instance.PageHealthScanPowerShell -and $instance.PageHealthScanAsync) {
@@ -2387,7 +2563,11 @@ Do you want to terminate the orphaned process(es)?
                         if ($Message.error) {
                             Write-ManagerLog -Event 'refresh-error' -Fields @{ launcher_key=$key; error=[string]$Message.error }
                         }
+                        Write-ManagerHealth -State 'running'
                         if ($pending) { Set-ManagerTask -Key ("refresh:$key") -DelayMilliseconds 0 -Kind 'refresh' -Data $key }
+                        elseif ($instance.WindowOrdinalCandidates.Count -gt 0) {
+                            Set-ManagerTask -Key ("title-settle:$key") -DelayMilliseconds 750 -Kind 'refresh' -Data $key
+                        }
                     }
                 }
             }
@@ -2450,6 +2630,16 @@ Do you want to terminate the orphaned process(es)?
                 'target-reconcile' {
                     $key = [string]$Task.Data
                     if ($instances.ContainsKey($key)) { Reconcile-CdpTargets -Instance $instances[$key] }
+                }
+                'native-title' {
+                    $data = $Task.Data
+                    $key = [string]$data.launcher_key
+                    if ($instances.ContainsKey($key)) {
+                        Set-ManagerNativeWindowTitle `
+                            -Instance $instances[$key] `
+                            -ProcessId ([int]$data.process_id) `
+                            -WindowHandle ([int64]$data.window_handle) | Out-Null
+                    }
                 }
                 <# Usage Dashboard disabled: dashboard tasks are not dispatched.
                 'dashboard-start' { Start-ManagerDashboard }

@@ -183,7 +183,10 @@ function Get-CodexNewWindowButtonPayload {
         button.addEventListener('click', () => {
           if (button.disabled) return;
           button.disabled = true;
-          try { launchSharedWindow(currentProjectContext()); }
+          // The application-menu action is intentionally project-agnostic.
+          // Only the action rendered inside a project row should carry project
+          // context into the new window.
+          try { launchSharedWindow(null); }
           finally { window.setTimeout(() => { button.disabled = false; }, 800); }
         });
         menuGroup.appendChild(button);

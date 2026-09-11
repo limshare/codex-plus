@@ -679,7 +679,7 @@ $script:MockCodexProcesses = @(
     }
 )
 function Get-CodexDesktopProcesses { @($script:MockCodexProcesses) }
-Assert-Equal 5 (Get-CodexNextWindowTitleOrdinal) 'Next taskbar title ordinal should advance past the highest live managed ordinal.'
+Assert-Equal 5 (Get-CodexNextWindowTitleOrdinal) 'Next taskbar title ordinal should advance beyond the highest opened window instead of filling a gap.'
 
 $script:CodexPlusWindowTitleOrdinals = @{
     '701:1001' = 2
@@ -687,8 +687,10 @@ $script:CodexPlusWindowTitleOrdinals = @{
 $stableProcess = [pscustomobject]@{ ProcessId = 701 }
 $stablePrimaryHandle = [IntPtr]1000
 Assert-Equal 2 (Get-CodexWindowTitleOrdinal -Process $stableProcess -WindowHandle ([IntPtr]1001) -PrimaryWindowHandle $stablePrimaryHandle -ProcessOrdinal 1) 'A window should keep its assigned taskbar ordinal when its native title changes.'
-Assert-Equal 5 (Get-CodexWindowTitleOrdinal -Process $stableProcess -WindowHandle ([IntPtr]1002) -PrimaryWindowHandle $stablePrimaryHandle -ProcessOrdinal 1) 'A new window should receive a fresh taskbar ordinal without reassigning existing windows.'
+Assert-Equal 5 (Get-CodexWindowTitleOrdinal -Process $stableProcess -WindowHandle ([IntPtr]1002) -PrimaryWindowHandle $stablePrimaryHandle -ProcessOrdinal 1) 'A new window should receive the next ordinal after the highest opened window.'
 Assert-Equal 2 $script:CodexPlusWindowTitleOrdinals['701:1001'] 'The stable taskbar ordinal map should preserve the original window assignment.'
+$script:CodexPlusWindowTitleOrdinals['701:1003'] = 3
+Assert-Equal 6 (Get-CodexNextWindowTitleOrdinal) 'Next taskbar title ordinal should advance to 6 after opening the fifth window.'
 
 $script:DirectStartProcessCalls = @()
 function Start-Process {
@@ -1466,7 +1468,8 @@ Assert-True (-not ($newWindowPayload.Contains('00000000-0000-0000-0000-000000000
 Assert-True ($newWindowPayload.Contains("const path = context?.id && context?.name ? getProjectStartupPath(context) : '/';")) 'Project new-window payload should use the native bridge home route only when no project context exists.'
 Assert-True ($newWindowPayload.Contains('createdAt: Date.now()')) 'Project new-window payload should timestamp the handoff for the newly created page.'
 Assert-True ($newWindowPayload.Contains('codexPlusPendingProjectWindows')) 'Project context should be queued through the shared Plus session.'
-Assert-True ($newWindowPayload.Contains('currentProjectContext')) 'Menu new-window action should resolve the current project.'
+Assert-True ($newWindowPayload.Contains('try { launchSharedWindow(null); }')) 'Menu new-window action should always open a non-project window.'
+Assert-True ($newWindowPayload.Contains('launchSharedWindow(projectContextFromRow(row))')) 'Project-row new-window action should carry the selected project context.'
 Assert-True ($newWindowPayload.Contains('__CODEX_PLUS_PROJECT_WINDOW_CLICK_GUARD')) 'Project new-window actions should survive native row rerenders through delegated click handling.'
 Assert-True ($newWindowPayload.Contains("setStatus('- Launching '")) 'New-window launch should publish its status to the badge.'
 Assert-True (-not ($newWindowPayload.Contains('New Plus'))) 'New window payload should not expose the removed independent Plus button.'
@@ -1715,6 +1718,8 @@ Assert-True ($launchSource.Contains('GetWindow(IntPtr hWnd, uint command)')) 'Na
 Assert-True ($launchSource.Contains('const uint GW_OWNER = 4')) 'Native window discovery should use the Win32 owner relationship to distinguish app windows from popups.'
 Assert-True ($launchSource.Contains('GetWindow(hWnd, GW_OWNER) == IntPtr.Zero')) 'Native window discovery should exclude owned select and menu popup windows.'
 Assert-True ($launchSource.Contains('function Maximize-CodexPlusWindows')) 'The Plus runtime should have a managed-window maximize helper.'
+Assert-True ($launchSource.Contains('function Set-CodexNativeWindowTitleForProcessWindow')) 'Native window titles should have an immediate process-window path.'
+Assert-True ($managerSource.Contains('Assign the native title')) 'Native titles should be assigned immediately when a real window appears.'
 Assert-True ($managerSource.Contains('Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key')) 'The global manager should maximize newly event-discovered Plus windows.'
 Assert-True ($launchSource.Contains('$script:CodexPlusKnownWindowHandles')) 'Window maximization should retain per-handle state.'
 Assert-True ($launchSource.Contains('$script:CodexPlusWindowTitleOrdinals')) 'Native title ordinals should be retained per native window handle.'
