@@ -16,7 +16,7 @@ function Get-CodexNewChatButtonPayload {
   const TASK_UTILITY_BAR_ATTR = 'data-codex-plus-task-utility-bar';
   const TASK_UTILITY_HIDDEN_ATTR = 'data-codex-plus-task-utility-hidden';
   const CONVERSATION_ID_ATTR = 'data-above-composer-conversation-id';
-  const UTILITY_BAR_STORAGE_KEY = 'codex-plus-composer-utility-bars-v7';
+  const UTILITY_BAR_STORAGE_KEY = 'codex-plus-composer-utility-bars-v8';
   const PENDING_CONTEXT_STORAGE_KEY = 'codex-plus-new-chat-pending-context-v1';
   const MAX_STORED_UTILITY_BARS = 50;
   const PERSISTENT_UTILITY_BAR_BACKGROUND = '#f1f1f1';
@@ -679,6 +679,22 @@ function Get-CodexNewChatButtonPayload {
     if (!isElement(bar)) return;
     const button = bar.querySelector('button[' + BUTTON_ATTR + ']') || bar.querySelector('button[aria-label="New chat"]');
     if (!button) return;
+    const icon = button.querySelector('svg');
+    if (icon) {
+      icon.setAttribute('width', '16');
+      icon.setAttribute('height', '16');
+      icon.style.setProperty('width', '16px', 'important');
+      icon.style.setProperty('height', '16px', 'important');
+      icon.style.setProperty('flex', '0 0 16px', 'important');
+      icon.style.setProperty('position', 'static', 'important');
+      icon.classList.remove('absolute', 'inset-0', 'size-full');
+      icon.classList.add('icon-xs', 'shrink-0');
+    }
+    // The surrounding composer is RTL, but this English control should read
+    // and lay out left-to-right: icon first, then the New chat label.
+    button.setAttribute('dir', 'ltr');
+    button.style.direction = 'ltr';
+    button.style.unicodeBidi = 'isolate';
     button.style.pointerEvents = 'auto';
     button.removeAttribute('tabindex');
     button.addEventListener('click', (event) => {
@@ -795,6 +811,17 @@ function Get-CodexNewChatButtonPayload {
     if (nativeIcon) {
       const icon = nativeIcon.cloneNode(true);
       if (icon?.classList) {
+        // The sidebar icon can carry a larger responsive size class. This
+        // button lives in the compact composer utility row, so keep the
+        // cloned native shape but normalize its rendered footprint.
+        icon.setAttribute('width', '16');
+        icon.setAttribute('height', '16');
+        icon.style.setProperty('width', '16px', 'important');
+        icon.style.setProperty('height', '16px', 'important');
+        icon.style.setProperty('flex', '0 0 16px', 'important');
+        icon.style.setProperty('position', 'static', 'important');
+        icon.classList.remove('absolute', 'inset-0', 'size-full');
+        icon.classList.add('icon-xs');
         icon.classList.add('shrink-0');
       }
       return icon;
@@ -1460,6 +1487,9 @@ function Get-CodexNewChatButtonPayload {
     button.setAttribute('aria-label', 'New chat');
     button.title = 'Start a new chat';
     button.className = 'no-drag rounded-md border border-transparent px-2.5 py-1 text-base font-normal leading-none outline-none transition-colors text-token-text-primary hover:bg-token-foreground/5 hover:text-token-foreground focus-visible:bg-token-foreground/5 focus-visible:text-token-foreground flex items-center gap-2 whitespace-nowrap';
+    button.setAttribute('dir', 'ltr');
+    button.style.direction = 'ltr';
+    button.style.unicodeBidi = 'isolate';
 
     const icon = createNewChatIcon();
     if (icon) {
