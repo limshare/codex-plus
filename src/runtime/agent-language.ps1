@@ -6,7 +6,16 @@ function Get-CodexPlusAgentLanguageInstruction {
 }
 
 function Get-CodexPlusAgentHome {
-    return Join-Path (Get-CodexRtlStateRoot) 'codex-home'
+    # Use the regular Windows Codex home, including when launched from an old
+    # Plus process whose inherited CODEX_HOME still points at the private home.
+    $userProfilePath = $env:USERPROFILE
+    if ([string]::IsNullOrWhiteSpace($userProfilePath)) {
+        $userProfilePath = [Environment]::GetFolderPath('UserProfile')
+    }
+    if ([string]::IsNullOrWhiteSpace($userProfilePath)) {
+        throw 'Cannot resolve the Windows user profile for the shared Codex home.'
+    }
+    return Join-Path $userProfilePath '.codex'
 }
 
 function Get-CodexPlusAgentConfigPath {
@@ -58,26 +67,36 @@ function Set-CodexPlusAgentLanguageConfig {
     }
 
     $existing = if (Test-Path -LiteralPath $path) {
-        Get-Content -LiteralPath $path -Raw
+        [System.IO.File]::ReadAllText($path)
     } else {
         ''
     }
-    $escapedMarker = [regex]::Escape($script:CodexPlusAgentLanguageMarker)
-    $clean = [regex]::Replace(
-        $existing,
-        "(?ms)^$escapedMarker\r?\n(?:developer_instructions\s*=.*\r?\n)?",
-        ''
-    ).Trim()
 
+    # Remove only the block owned by Codex Plus. Do not use dot-all matching:
+    # the managed developer_instructions value must never consume the rest of
+    # the shared TOML file.
+    $escapedMarker = [regex]::Escape($script:CodexPlusAgentLanguageMarker)
+    $managedPattern = "(?m)^$escapedMarker\r?\n^developer_instructions\s*=\s*.*(?:\r?\n|$)"
+    $hadManagedBlock = [regex]::IsMatch($existing, $managedPattern)
+    $clean = [regex]::Replace($existing, $managedPattern, '')
+
+    # A second unowned developer_instructions key would make TOML invalid.
+    # Refuse to overwrite a user's instruction rather than silently replacing
+    # it; the user can remove or merge that line explicitly and retry.
+    if ($Enabled -and $clean -match '(?m)^\s*developer_instructions\s*=') {
+        throw 'Shared config already contains developer_instructions outside the Codex Plus managed block.'
+    }
+
+    $trimmed = $clean.Trim()
     $content = if ($Enabled) {
         $line = 'developer_instructions = ' + (ConvertTo-CodexPlusTomlString -Value (Get-CodexPlusAgentLanguageInstruction))
-        if ($clean) {
-            "$script:CodexPlusAgentLanguageMarker`r`n$line`r`n`r`n$clean`r`n"
+        if ($trimmed) {
+            "$script:CodexPlusAgentLanguageMarker`r`n$line`r`n`r`n$trimmed`r`n"
         } else {
             "$script:CodexPlusAgentLanguageMarker`r`n$line`r`n"
         }
-    } elseif ($clean) {
-        "$clean`r`n"
+    } elseif ($trimmed) {
+        "$trimmed`r`n"
     } else {
         ''
     }

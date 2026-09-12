@@ -120,7 +120,9 @@ function New-CodexLauncherShortcutSpec {
     $desktopArgument = if ([System.IO.Path]::GetFullPath($ShortcutPath) -ieq [System.IO.Path]::GetFullPath($desktopPath)) { ' "desktop"' } else { '' }
     [pscustomobject]@{
         TargetPath = "$env:SystemRoot\System32\wscript.exe"
-        Arguments = "`"$launcherScript`" `"$launcherKey`"$desktopArgument"
+        # Keep the user-facing shortcut explicit: Hebrew replies remain enabled
+        # even when no saved preference exists or an older state is present.
+        Arguments = "`"$launcherScript`" `"$launcherKey`"$desktopArgument hebrew-reply=on"
         WorkingDirectory = Get-CodexRtlWorkingDirectory
         IconLocation = Get-CodexIconLocation -InstallInfo $InstallInfo
         LauncherKey = $launcherKey

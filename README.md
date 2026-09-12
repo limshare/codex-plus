@@ -48,7 +48,7 @@ irm https://raw.githubusercontent.com/limudim972/codex-plus/main/install.ps1 | i
 
 The installer downloads `patch.ps1`, stages the required module files, and opens the Codex Plus menu without prompting for elevation by default.
 
-The Hebrew reply instruction is enabled by default. To install with it disabled, use `-HebrewReply off`:
+New installs and subsequent launches use the regular Codex settings folder, `%USERPROFILE%\.codex`. Existing settings, account, plugins, and task history are shared. Hebrew replies are enabled by default; use `-HebrewReply off` to remove the Codex Plus instruction from the shared configuration:
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File .\install.ps1 -HebrewReply off
@@ -108,7 +108,7 @@ Codex Desktop: Found
 ## Using It
 
 - Launch Codex through a `Codex Plus` shortcut when you want the enhanced runtime.
-- The Hebrew reply instruction defaults to Hebrew while preserving code, commands, paths, URLs, and product names. Pass `-HebrewReply off` to a direct launch to disable it for that run, or `-HebrewReply on` to enable it explicitly.
+- Reply language defaults to Hebrew while preserving code, commands, paths, URLs, and product names. Pass `-HebrewReply off` to remove the Codex Plus instruction for that installation or launch, or `-HebrewReply on` to restore it.
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File .\patch.ps1 -LaunchCodexRtl -HebrewReply off
@@ -180,7 +180,7 @@ A complete pass is recorded at `%LOCALAPPDATA%\Codex Plus\compatibility.json` wi
 
 `install.ps1` downloads `patch.ps1` and the module files it needs, then stages them locally before running the patch. `patch.ps1` still pins SHA-256 hashes for every dot-sourced module it loads.
 
-The setting is stored in the Plus-only `CODEX_HOME` under `%LOCALAPPDATA%\Codex Plus\codex-home`; the normal Codex configuration is not changed. The launcher also accepts `hebrew-reply=on` or `hebrew-reply=off` as an extra argument when a per-shortcut override is needed.
+The installer and launcher use `%USERPROFILE%\.codex` as `CODEX_HOME`. When enabled, Codex Plus adds a marked `developer_instructions` entry to the shared `config.toml`; when disabled, it removes only that marked entry. The Electron window profile remains separate. Older data in `%LOCALAPPDATA%\Codex Plus\codex-home` is preserved without being merged or deleted.
 
 For local development, run the installer from a checkout you trust and review the files in `src/` before patching a machine you care about.
 
