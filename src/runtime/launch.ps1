@@ -1921,6 +1921,20 @@ function Set-CodexNativeWindowMinimized {
     return [CodexPlusNativeWindows]::MinimizeWindow($WindowHandle)
 }
 
+function Test-CodexNativeWindowMinimized {
+    param([Parameter(Mandatory)][IntPtr]$WindowHandle)
+
+    if ($WindowHandle -eq [IntPtr]::Zero) {
+        return $false
+    }
+
+    if (-not ('CodexPlusNativeWindows' -as [type])) {
+        Get-CodexNativeWindowTitle -WindowHandle ([IntPtr]::Zero) | Out-Null
+    }
+
+    return [CodexPlusNativeWindows]::IsWindowMinimized($WindowHandle)
+}
+
 function Set-CodexNativeWindowProgrammatic {
     param([Parameter(Mandatory)][IntPtr]$WindowHandle)
 

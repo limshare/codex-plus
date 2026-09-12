@@ -1481,8 +1481,10 @@ Do you want to terminate the orphaned process(es)?
                 foreach ($process in $matching) {
                     $topLevelHandles = @()
                     $handles = @()
+                    $minimizedHandles = @()
                     try { $topLevelHandles = @(Get-CodexTopLevelWindowHandles -ProcessId ([int]$process.ProcessId)) } catch { }
                     try { $handles = @($topLevelHandles | Where-Object { $_ -in @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId)) }) } catch { }
+                    try { $minimizedHandles = @($topLevelHandles | Where-Object { Test-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$_) }) } catch { }
                     $mainWindowHandle = 0
                     try { $mainWindowHandle = [int64](Get-Process -Id $process.ProcessId -ErrorAction Stop).MainWindowHandle } catch { }
                     [ordered]@{
@@ -1491,12 +1493,16 @@ Do you want to terminate the orphaned process(es)?
                         top_level_window_handles = @($topLevelHandles | ForEach-Object { [int64]$_ })
                         top_level_window_count = $topLevelHandles.Count
                         visible_window_handles = @($handles | ForEach-Object { [int64]$_ })
+                        minimized_window_handles = @($minimizedHandles | ForEach-Object { [int64]$_ })
+                        minimized_window_count = $minimizedHandles.Count
                     }
                 }
             )
             $topLevelWindowCount = @($windowSnapshot | ForEach-Object { [int]$_.top_level_window_count } | Measure-Object -Sum).Sum
             $visibleWindowCount = @($windowSnapshot | ForEach-Object { @($_.visible_window_handles) }).Count
+            $minimizedWindowCount = @($windowSnapshot | ForEach-Object { @($_.minimized_window_handles) }).Count
             $hasVisibleWindow = ($visible -gt 0 -or $visibleWindowCount -gt 0)
+            $hasMinimizedWindow = $minimizedWindowCount -gt 0
             $hasMainWindowHandle = @($windowSnapshot | Where-Object { [int64]$_.main_window_handle -ne 0 }).Count -gt 0
             if (-not $hasVisibleWindow) {
                 $Instance.VisibleWindowObservationCount = 0
@@ -1546,6 +1552,25 @@ Do you want to terminate the orphaned process(es)?
                     process_tree=$processTreeDiagnostics
                     cdp_snapshot=$cdpSnapshot
                 }
+                return
+            }
+            if ($hasMinimizedWindow -and $matching.Count -gt 0) {
+                Write-ManagerLog -Event 'close-check' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    matching_process_count=$matching.Count
+                    visible_process_count=$visible
+                    visible_window_count=$visibleWindowCount
+                    minimized_window_count=$minimizedWindowCount
+                    devtools_target_count=$targets.Count
+                    process_snapshot=$windowSnapshot
+                    has_seen_window=[bool]$Instance.HasSeenWindow
+                    action='keep-minimized-window'
+                    process_diagnostics=$allProcessDiagnostics
+                    process_tree=$processTreeDiagnostics
+                    cdp_snapshot=$cdpSnapshot
+                }
+                $Instance.HasSeenWindow = $true
                 return
             }
             if ($targets.Count -eq 0 -and $matching.Count -gt 0 -and

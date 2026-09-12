@@ -3,7 +3,9 @@
 param(
     [switch]$LocalDev,
     [ValidateRange(1024, 65535)]
-    [int]$Port = 0
+    [int]$Port = 0,
+    [ValidateSet('on', 'off')]
+    [string]$HebrewReply = 'on'
 )
 
 function Pause-ForInstallerExit {
@@ -148,6 +150,7 @@ $ModuleFiles = @(
     'src/codex/split-model-effort-selector.ps1',
     'src/codex/sidebar-paging.ps1',
     'src/runtime/state.ps1',
+    'src/runtime/agent-language.ps1',
     'src/runtime/files.ps1',
     'src/runtime/shortcuts.ps1',
     'src/runtime/launch.ps1',
@@ -180,7 +183,7 @@ if ($LocalDev) {
 
 if ($LocalDev) {
     Write-Host "Launching local Codex Plus installer..." -ForegroundColor Green
-    & (Join-Path $SourceRoot 'patch.ps1') -InstallCodexPlus
+    & (Join-Path $SourceRoot 'patch.ps1') -InstallCodexPlus -HebrewReply $HebrewReply
     Write-Host "Codex Plus installer finished." -ForegroundColor Green
     Start-CodexPlusAfterInstall -Port $requestedPort
 } else {
@@ -210,7 +213,7 @@ if ($LocalDev) {
 
     [System.IO.File]::WriteAllText($TmpFile, $content, [System.Text.UTF8Encoding]::new($true))
     Write-Host "Codex Plus downloaded ($($patchBytes.Length) bytes) and modules staged. Running installer..." -ForegroundColor Green
-    & $TmpFile -InstallCodexPlus
+    & $TmpFile -InstallCodexPlus -HebrewReply $HebrewReply
     Write-Host "Codex Plus installer finished." -ForegroundColor Green
     Start-CodexPlusAfterInstall -Port $requestedPort
 }

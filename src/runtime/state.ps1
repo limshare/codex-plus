@@ -93,6 +93,13 @@ function Read-CodexRtlState {
             AppExe = $state.AppExe
             RuntimeRoot = if ($state.RuntimeRoot) { $state.RuntimeRoot } else { Get-CodexRtlRuntimeRoot }
             LauncherScriptPath = if ($state.LauncherScriptPath) { $state.LauncherScriptPath } else { Get-CodexPlusLauncherScriptPath }
+            HebrewReplyEnabled = if ($state.PSObject.Properties.Name -contains 'HebrewReplyEnabled') {
+                [bool]$state.HebrewReplyEnabled
+            } elseif ($state.PSObject.Properties.Name -contains 'AgentLanguageEnabled') {
+                [bool]$state.AgentLanguageEnabled
+            } else {
+                $true
+            }
             ShortcutBackups = @($state.ShortcutBackups)
             OwnedArtifacts = @($ownedArtifacts)
             UpdatedAt = $state.UpdatedAt
@@ -117,6 +124,7 @@ function New-CodexRtlState {
     param(
         [Parameter(Mandatory)]$InstallInfo,
         [int]$Port = (Get-CodexRtlDefaultPort),
+        [bool]$HebrewReplyEnabled = $true,
         [object[]]$ShortcutBackups = @(),
         [string[]]$OwnedArtifacts = @()
     )
@@ -134,6 +142,7 @@ function New-CodexRtlState {
         AppExe = $InstallInfo.AppExe
         RuntimeRoot = Get-CodexRtlRuntimeRoot
         LauncherScriptPath = Get-CodexPlusLauncherScriptPath
+        HebrewReplyEnabled = $HebrewReplyEnabled
         ShortcutBackups = @($ShortcutBackups)
         OwnedArtifacts = @($allOwnedArtifacts)
         UpdatedAt = [DateTimeOffset]::Now.ToString('o')

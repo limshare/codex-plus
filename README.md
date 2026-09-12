@@ -48,6 +48,12 @@ irm https://raw.githubusercontent.com/limudim972/codex-plus/main/install.ps1 | i
 
 The installer downloads `patch.ps1`, stages the required module files, and opens the Codex Plus menu without prompting for elevation by default.
 
+The Hebrew reply instruction is enabled by default. To install with it disabled, use `-HebrewReply off`:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\install.ps1 -HebrewReply off
+```
+
 ## If You Prefer To Run From A Local Checkout
 
 ```powershell
@@ -102,6 +108,12 @@ Codex Desktop: Found
 ## Using It
 
 - Launch Codex through a `Codex Plus` shortcut when you want the enhanced runtime.
+- The Hebrew reply instruction defaults to Hebrew while preserving code, commands, paths, URLs, and product names. Pass `-HebrewReply off` to a direct launch to disable it for that run, or `-HebrewReply on` to enable it explicitly.
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\patch.ps1 -LaunchCodexRtl -HebrewReply off
+```
+
 - Launching `Codex Plus` again reuses the shared Codex profile and asks the already-running Codex process to open another native window; other non-Plus Codex sessions stay open.
 - Launch Codex through the normal Codex shortcut when you want the unpatched app.
 - If Codex is already open during patch or restore, the tool may restart it so the runtime state is consistent.
@@ -167,6 +179,8 @@ A complete pass is recorded at `%LOCALAPPDATA%\Codex Plus\compatibility.json` wi
 ## Security And Verification
 
 `install.ps1` downloads `patch.ps1` and the module files it needs, then stages them locally before running the patch. `patch.ps1` still pins SHA-256 hashes for every dot-sourced module it loads.
+
+The setting is stored in the Plus-only `CODEX_HOME` under `%LOCALAPPDATA%\Codex Plus\codex-home`; the normal Codex configuration is not changed. The launcher also accepts `hebrew-reply=on` or `hebrew-reply=off` as an extra argument when a per-shortcut override is needed.
 
 For local development, run the installer from a checkout you trust and review the files in `src/` before patching a machine you care about.
 

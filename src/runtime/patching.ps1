@@ -1,4 +1,9 @@
 function Install-CodexRtlPatch {
+    param(
+        [ValidateSet('on', 'off')]
+        [string]$HebrewReply = 'on'
+    )
+
     $installInfo = Get-CodexInstallInfo
     if (-not $installInfo.PackageFound -or -not $installInfo.AppExe -or -not (Test-Path -LiteralPath $installInfo.AppExe)) {
         throw 'Codex Desktop was not found.'
@@ -9,6 +14,8 @@ function Install-CodexRtlPatch {
     $runtimePatchScript = Join-Path $runtimeRoot 'patch.ps1'
 
     $existingState = Read-CodexRtlState
+    $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State $existingState
+    Set-CodexPlusAgentLanguageConfig -Enabled $hebrewReplyEnabled | Out-Null
     $preferredPort = if ($existingState -and $existingState.Port) { [int]$existingState.Port } else { 0 }
     $port = Get-CodexRtlLaunchPort -PreferredPort $preferredPort
     Install-CodexRtlLauncherScript -PatchScriptPath $runtimePatchScript | Out-Null
@@ -63,6 +70,7 @@ function Install-CodexRtlPatch {
     $state = New-CodexRtlState `
         -InstallInfo $installInfo `
         -Port $port `
+        -HebrewReplyEnabled $hebrewReplyEnabled `
         -ShortcutBackups @() `
         -OwnedArtifacts $ownedArtifacts
     Save-CodexRtlState -State $state
@@ -70,6 +78,7 @@ function Install-CodexRtlPatch {
     Write-Host "Codex Plus launcher installed." -ForegroundColor Green
     Write-Host "Created or refreshed $createdOrRefreshedCount Codex Plus shortcut(s)." -ForegroundColor Green
     Write-Host "Skipped $($skippedCodexShortcuts.Count) candidate location(s)." -ForegroundColor Green
+    Write-Host ("Hebrew reply instruction: " + $(if ($hebrewReplyEnabled) { 'on' } else { 'off' })) -ForegroundColor Green
     Write-Host "Launch Codex using a Codex Plus shortcut." -ForegroundColor Green
 }
 
@@ -141,7 +150,9 @@ function Restore-CodexRtlPatch {
 function Launch-CodexRtl {
     param(
         [AllowEmptyString()][string]$LauncherKey,
-        [int]$PreferredPort = 0
+        [int]$PreferredPort = 0,
+        [AllowEmptyString()]
+        [string]$HebrewReply = ''
     )
 
     $installInfo = Get-CodexInstallInfo
@@ -153,6 +164,9 @@ function Launch-CodexRtl {
         $LauncherKey = $env:CODEX_PLUS_LAUNCHER_KEY
     }
     $state = Read-CodexRtlState
+    $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State $state
+    Set-CodexPlusAgentLanguageConfig -Enabled $hebrewReplyEnabled | Out-Null
+    $env:CODEX_HOME = Get-CodexPlusAgentHome
     $statePreferredPort = if ($state -and $state.Port) { [int]$state.Port } else { 0 }
     # A desktop shortcut supplies a fresh candidate port on every invocation.
     # Resolve that candidate against the live shared profile before registering
@@ -208,12 +222,20 @@ function Launch-CodexRtl {
 }
 
 function Launch-CodexAgentWindow {
+    param(
+        [AllowEmptyString()]
+        [string]$HebrewReply = ''
+    )
+
     $installInfo = Get-CodexInstallInfo
     if (-not $installInfo.PackageFound -or -not $installInfo.AppExe -or -not (Test-Path -LiteralPath $installInfo.AppExe)) {
         throw 'Codex Desktop was not found.'
     }
 
     $agentKey = 'codex-agent-{0}' -f ([guid]::NewGuid().ToString('N'))
+    $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State (Read-CodexRtlState)
+    Set-CodexPlusAgentLanguageConfig -Enabled $hebrewReplyEnabled | Out-Null
+    $env:CODEX_HOME = Get-CodexPlusAgentHome
     $port = Get-CodexRtlAvailablePort -StartPort ((Get-CodexRtlDefaultPort) + 1)
     $userDataDirectory = Get-CodexPlusAgentUserDataDirectory -AgentKey $agentKey
     $registration = Register-CodexPlusManagerInstance `

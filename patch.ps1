@@ -12,6 +12,8 @@ param(
     [AllowEmptyString()][string]$LauncherKey,
     [switch]$InstallCodexPlus,
     [switch]$LaunchCodexAgent,
+    [AllowEmptyString()]
+    [string]$HebrewReply = '',
     [switch]$SkipMain
 )
 
@@ -38,6 +40,7 @@ foreach ($module in @(
     'src/codex/sidebar-paging.ps1',
     'src/codex/auto-continue.ps1',
     'src/runtime/state.ps1',
+    'src/runtime/agent-language.ps1',
     'src/runtime/gpu.ps1',
     'src/runtime/files.ps1',
     'src/runtime/shortcuts.ps1',
@@ -70,17 +73,17 @@ if ($SkipMain) {
 }
 
 if ($InstallCodexPlus) {
-    Install-CodexRtlPatch
+    Install-CodexRtlPatch -HebrewReply $HebrewReply
     return
 }
 
 if ($LaunchCodexAgent) {
-    Launch-CodexAgentWindow | ConvertTo-Json -Depth 8 -Compress
+    Launch-CodexAgentWindow -HebrewReply $HebrewReply | ConvertTo-Json -Depth 8 -Compress
     return
 }
 
 if ($LaunchCodexRtl) {
-    Launch-CodexRtl -PreferredPort $PreferredPort -LauncherKey $LauncherKey
+    Launch-CodexRtl -PreferredPort $PreferredPort -LauncherKey $LauncherKey -HebrewReply $HebrewReply
     return
 }
 

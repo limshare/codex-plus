@@ -33,6 +33,7 @@ function Install-CodexRtlRuntimeFiles {
         'src/codex/sidebar-paging.ps1',
         'src/codex/auto-continue.ps1',
         'src/runtime/state.ps1',
+        'src/runtime/agent-language.ps1',
         'src/runtime/gpu.ps1',
         'src/runtime/files.ps1',
         'src/runtime/shortcuts.ps1',
@@ -82,6 +83,16 @@ End If
 If WScript.Arguments.Count > 1 Then
     desktopLaunch = (LCase(WScript.Arguments(1)) = "desktop")
 End If
+hebrewReply = ""
+For argumentIndex = 1 To WScript.Arguments.Count - 1
+    argumentValue = LCase(WScript.Arguments(argumentIndex))
+    If Left(argumentValue, 13) = "hebrew-reply=" Then
+        candidateReply = Mid(argumentValue, 14)
+        If candidateReply = "on" Or candidateReply = "off" Then
+            hebrewReply = candidateReply
+        End If
+    End If
+Next
 preferredPort = 0
 portFromEnvironment = shell.Environment("Process")("CODEX_PLUS_REQUESTED_PORT")
 If portFromEnvironment <> "" Then
@@ -115,6 +126,10 @@ End If
 If instanceKey <> "" Then
     command = command & " -LauncherKey " & Chr(34) & instanceKey & Chr(34)
     launchSplashCommand = launchSplashCommand & " -LauncherKey " & Chr(34) & instanceKey & Chr(34)
+End If
+If hebrewReply <> "" Then
+    command = command & " -HebrewReply " & hebrewReply
+    launchSplashCommand = launchSplashCommand & " -HebrewReply " & hebrewReply
 End If
 shell.Run launchSplashCommand, 0, False
 shell.Run command, 7, False

@@ -31,6 +31,8 @@ $expectedFunctions = @(
     'Start-CodexPlusGlobalManager',
     'Send-CodexPlusManagerCommand',
     'Get-CodexGraphicsDriverStatus',
+    'Get-CodexPlusAgentLanguageInstruction',
+    'Set-CodexPlusAgentLanguageConfig',
     'Invoke-CodexGraphicsDriverCheck',
     'Get-CodexProcessSuspensionState',
     'Get-CodexSuspendedHeadlessProcess',
