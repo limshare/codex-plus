@@ -1969,6 +1969,7 @@ function Maximize-CodexPlusWindows {
     }
 
     $currentWindowHandleKeys = @{}
+    $isAgentLauncher = Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey
     $maximized = $false
     foreach ($process in $matchingProcesses) {
         $processOrdinal = Get-CodexProcessWindowTitleOrdinal -Process $process
@@ -1989,8 +1990,10 @@ function Maximize-CodexPlusWindows {
                 -WindowHandle ([IntPtr]$windowHandle) `
                 -PrimaryWindowHandle $primaryWindowHandle `
                 -ProcessOrdinal $processOrdinal | Out-Null
-            if (Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey) {
-                Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
+            if ($isAgentLauncher) {
+                if (-not $script:CodexPlusKnownWindowHandles.ContainsKey($handleKey)) {
+                    Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
+                }
                 [CodexPlusNativeWindows]::MarkWindowLayoutHandled([IntPtr]$windowHandle) | Out-Null
                 $script:CodexPlusKnownWindowHandles[$handleKey] = $true
                 continue
@@ -2018,6 +2021,18 @@ function Maximize-CodexPlusWindows {
 
     foreach ($handleKey in @($script:CodexPlusKnownWindowHandles.Keys)) {
         if (-not $currentWindowHandleKeys.ContainsKey($handleKey)) {
+            if ($isAgentLauncher) {
+                $separatorIndex = $handleKey.IndexOf(':')
+                $windowHandleValue = 0L
+                if ($separatorIndex -ge 0 -and [Int64]::TryParse($handleKey.Substring($separatorIndex + 1), [ref]$windowHandleValue)) {
+                    try {
+                        if (Test-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandleValue)) {
+                            continue
+                        }
+                    } catch {
+                    }
+                }
+            }
             $script:CodexPlusKnownWindowHandles.Remove($handleKey)
         }
     }
