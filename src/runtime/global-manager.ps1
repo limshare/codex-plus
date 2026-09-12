@@ -1554,7 +1554,8 @@ Do you want to terminate the orphaned process(es)?
                 }
                 return
             }
-            if ($hasMinimizedWindow -and $matching.Count -gt 0) {
+            if ($hasMinimizedWindow -and $matching.Count -gt 0 -and
+                ($isAgent -or -not $Instance.HasSeenWindow -or $hasVisibleWindow)) {
                 Write-ManagerLog -Event 'close-check' -Fields @{
                     launcher_key=$Instance.Key
                     port=$Instance.Port
