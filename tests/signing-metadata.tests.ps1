@@ -48,6 +48,8 @@ Assert-Match $install 'CreateShortcut\(\$shortcutPath\)' 'install.ps1 should res
 Assert-Match $install '\$launcherArguments \+= \[string\]\$Port' 'install.ps1 should append the selected port to the launcher arguments.'
 Assert-Match $install '\$env:CODEX_PLUS_REQUESTED_PORT = \[string\]\$Port' 'install.ps1 should pass the selected port to the launcher process environment as a fallback.'
 Assert-Match $install 'Start-Sleep -Seconds 10' 'install.ps1 should keep the launcher port environment alive through asynchronous shortcut startup.'
+Assert-Match $install 'codex-plus-installer-' 'install.ps1 should isolate each remote installer staging directory.'
+Assert-Match $install 'Remove-InstallerStagingRoot' 'install.ps1 should clean temporary installer files after completion or download failure.'
 Assert-Match $patch 'PreferredPort' 'patch.ps1 should accept the installer-selected port.'
 Assert-Match $patch 'Launch-CodexRtl' 'patch.ps1 should expose the launcher entrypoint.'
 Assert-Match $patch 'LauncherKey' 'patch.ps1 should accept a launcher identity for scoped relaunches.'

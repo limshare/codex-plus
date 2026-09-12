@@ -65,6 +65,10 @@ try {
     foreach ($requiredRuntimeFile in $requiredRuntimeFiles) {
         Assert-True (Test-Path -LiteralPath (Join-Path $runtimeRoot $requiredRuntimeFile)) "Runtime copy should include '$requiredRuntimeFile'."
     }
+
+    $runtimeInstallerBody = (Get-Command -Name Install-CodexRtlRuntimeFiles -CommandType Function).ScriptBlock.ToString()
+    Assert-True ($runtimeInstallerBody.Contains('stageRoot')) 'Runtime installation should stage files before replacing the active runtime.'
+    Assert-True ($runtimeInstallerBody.Contains('Parser]::ParseFile')) 'Runtime installation should parse staged PowerShell files before commit.'
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppData
     if (Test-Path -LiteralPath $tmpRuntimeRoot) {
@@ -161,6 +165,7 @@ $launchBody = (Get-Command -Name Launch-CodexRtl -CommandType Function).ScriptBl
 Assert-True ($launchBody.Contains('Start-CodexForRtl')) 'Codex launch should delegate to the approved-verb launch helper.'
 Assert-True ($launchBody.Contains('Register-CodexPlusManagerInstance')) 'Codex launch should register with the independent manager before starting the app.'
 Assert-True ($launchBody.Contains('Wait-CodexPlusManagerInstanceTarget')) 'Codex launch should verify that the manager survives until the renderer target appears.'
+Assert-True ($launchBody.Contains('Wait-CodexPlusManagerInstanceInjection')) 'Codex launch should gate completion on renderer injection readiness.'
 Assert-True ($launchBody.Contains('using one-shot launch injection')) 'Codex launch should fall back to one-shot injection when manager readiness is lost.'
 Assert-True ($launchBody.Contains('Invoke-CodexPlusInjection -Port $port -LauncherKey $LauncherKey')) 'Codex launch should fall back to direct Plus injection when manager registration is unavailable.'
 $agentLaunchBody = (Get-Command -Name Launch-CodexAgentWindow -CommandType Function).ScriptBlock.ToString()
@@ -197,7 +202,7 @@ Assert-True ($splashBody.Contains('$image.Width = 36')) 'Launch splash should ke
 Assert-True ($splashBody.Contains('$text.FontSize = 28')) 'Launch splash should keep the Plus label at the original compact size.'
 Assert-True ($splashBody.Contains('DoubleAnimation')) 'Launch splash should animate the icon while Codex is loading.'
 Assert-True ($splashBody.Contains('RepeatBehavior]::Forever')) 'Launch splash icon animation should loop until the Codex window is visible.'
-Assert-True ($splashBody.Contains('Get-CodexVisibleProcessCount')) 'Launch splash should close itself when the real Codex window becomes visible.'
+Assert-True ($splashBody.Contains('Wait-CodexPlusManagerInstanceInjection')) 'Launch splash should close itself when renderer injection becomes ready.'
 $desktopProcessNames = @(Get-CodexDesktopProcessNames)
 Assert-Equal 2 @($desktopProcessNames).Count 'Desktop process lookup should include the two supported Codex executable names by default.'
 Assert-Equal 'ChatGPT.exe' $desktopProcessNames[0] 'Desktop process lookup should prefer ChatGPT.exe first by default.'
@@ -798,6 +803,11 @@ try {
         return $true
     }
 
+    function Wait-CodexPlusManagerInstanceInjection {
+        param([string]$LauncherKey, [int]$Port, [int]$TimeoutMilliseconds = 30000)
+        return $true
+    }
+
     function Read-CodexRtlState {
         [pscustomobject]@{
             Port = 18317
@@ -1314,6 +1324,14 @@ Assert-True ($newChatPayload.Contains("normalizeText(candidate.textContent) === 
 Assert-True ($newChatPayload.Contains('hideNativeComposerNewChatButton')) 'Composer access row should hide the native + new-chat control when present.'
 Assert-True ($newChatPayload.Contains('nativeButton.hidden = true')) 'Native + new-chat control should be hidden once the icon button is installed.'
 Assert-True ($newChatPayload.Contains('createNewChatIcon')) 'Composer new-chat button should reuse the native icon styling.'
+Assert-True ($newChatPayload.Contains("icon.setAttribute('width', '16')")) 'Composer new-chat icon should normalize the cloned SVG width.'
+Assert-True ($newChatPayload.Contains("icon.setAttribute('height', '16')")) 'Composer new-chat icon should normalize the cloned SVG height.'
+Assert-True ($newChatPayload.Contains("icon.style.setProperty('width', '16px', 'important')")) 'Composer new-chat icon should keep its compact width despite native size classes.'
+Assert-True ($newChatPayload.Contains("icon.style.setProperty('height', '16px', 'important')")) 'Composer new-chat icon should keep its compact height despite native size classes.'
+Assert-True ($newChatPayload.Contains("icon.style.setProperty('position', 'static', 'important')")) 'Composer new-chat icon should participate in the utility-row flex layout.'
+Assert-True ($newChatPayload.Contains("icon.classList.remove('absolute', 'inset-0', 'size-full')")) 'Composer new-chat icon should remove sidebar-only absolute positioning classes.'
+Assert-True ($newChatPayload.Contains("button.setAttribute('dir', 'ltr')")) 'Composer new-chat button should keep the English icon-label order in RTL layouts.'
+Assert-True ($newChatPayload.Contains("button.style.direction = 'ltr'")) 'Composer new-chat button should render icon before label in RTL layouts.'
 Assert-True ($newChatPayload.Contains('button.appendChild(icon)')) 'Composer new-chat button should render the icon before the label.'
 Assert-True ($newChatPayload.Contains("button.title = 'Start a new chat'")) 'Composer new-chat button should present a descriptive tooltip.'
 Assert-True ($newChatPayload.Contains("label.textContent = 'New chat'")) 'Composer new-chat button should render the visible label.'
@@ -1326,7 +1344,7 @@ Assert-True ($newChatPayload.Contains('restorePendingNewChatContext')) 'Composer
 Assert-True ($newChatPayload.Contains('data-codex-plus-persistent-composer-utility-bar')) 'Composer context row should expose a dedicated marker after the native row is removed.'
 Assert-True ($newChatPayload.Contains('data-composer-utility-bar-scroll-area')) 'Composer context persistence should capture the native utility bar before the first message hides it.'
 Assert-True ($newChatPayload.Contains('data-above-composer-conversation-id')) 'Composer context persistence should key captured utility bars to the created conversation.'
-Assert-True ($newChatPayload.Contains('codex-plus-composer-utility-bars-v7')) 'Composer context persistence should use a new storage version after changing snapshot structure.'
+Assert-True ($newChatPayload.Contains('codex-plus-composer-utility-bars-v8')) 'Composer context persistence should use a new storage version after changing snapshot structure.'
 Assert-True ($newChatPayload.Contains('data-codex-plus-task-utility-bar')) 'Task composer rows should expose a dedicated compact layout marker.'
 Assert-True ($newChatPayload.Contains('data-codex-plus-task-utility-hidden')) 'Task composer rows should mark controls hidden only by the task layout.'
 Assert-True ($newChatPayload.Contains('function isTaskUtilityContext')) 'Task composer rows should detect projectless threads from the Tasks list.'
