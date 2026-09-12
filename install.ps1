@@ -41,6 +41,14 @@ function Test-InstallerPortAvailable {
     }
 }
 
+function Remove-InstallerStagingRoot {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (Test-Path -LiteralPath $Path) {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-RandomInstallerPort {
     param(
         [int]$Minimum = 20000,
@@ -128,7 +136,7 @@ if ($requestedPort -gt 0 -and -not (Test-InstallerPortAvailable -Port $requested
 }
 
 $RepoBase = 'https://raw.githubusercontent.com/limudim972/codex-plus/main'
-$TmpRoot  = Join-Path $env:TEMP 'codex_rtl_fix_patch'
+$TmpRoot  = Join-Path $env:TEMP ('codex-plus-installer-' + [guid]::NewGuid().ToString('N'))
 $TmpFile  = Join-Path $TmpRoot 'patch.ps1'
 $LocalRepoRoot = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { Get-Location }
 $SourceRoot = if ($LocalDev) { $LocalRepoRoot } else { $null }
@@ -208,12 +216,17 @@ if ($LocalDev) {
         Write-Host ""
         Write-Host "Network error downloading required modules: $($_.Exception.Message)" -ForegroundColor Red
         Write-Host "Check connectivity and retry." -ForegroundColor Yellow
+        Remove-InstallerStagingRoot -Path $TmpRoot
         return
     }
 
-    [System.IO.File]::WriteAllText($TmpFile, $content, [System.Text.UTF8Encoding]::new($true))
-    Write-Host "Codex Plus downloaded ($($patchBytes.Length) bytes) and modules staged. Running installer..." -ForegroundColor Green
-    & $TmpFile -InstallCodexPlus -HebrewReply $HebrewReply
-    Write-Host "Codex Plus installer finished." -ForegroundColor Green
-    Start-CodexPlusAfterInstall -Port $requestedPort
+    try {
+        [System.IO.File]::WriteAllText($TmpFile, $content, [System.Text.UTF8Encoding]::new($true))
+        Write-Host "Codex Plus downloaded ($($patchBytes.Length) bytes) and modules staged. Running installer..." -ForegroundColor Green
+        & $TmpFile -InstallCodexPlus -HebrewReply $HebrewReply
+        Write-Host "Codex Plus installer finished." -ForegroundColor Green
+        Start-CodexPlusAfterInstall -Port $requestedPort
+    } finally {
+        Remove-InstallerStagingRoot -Path $TmpRoot
+    }
 }

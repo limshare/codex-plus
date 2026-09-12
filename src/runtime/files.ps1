@@ -42,31 +42,67 @@ function Install-CodexRtlRuntimeFiles {
         'src/ui/menu.ps1'
     )
 
-    foreach ($item in $items) {
-        $source = Join-Path $SourceRoot $item
-        if (-not (Test-Path -LiteralPath $source)) {
-            throw "Runtime source file not found: $source"
+    # Stage and validate every managed file before touching the active runtime.
+    # A failed download, copy, or parse therefore leaves the previous runtime
+    # untouched. There is no rollback after the validated commit starts.
+    $stageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('codex-plus-runtime-stage-' + [guid]::NewGuid().ToString('N'))
+    $commitStarted = $false
+    try {
+        foreach ($item in $items) {
+            $source = Join-Path $SourceRoot $item
+            if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+                throw "Runtime source file not found: $source"
+            }
+            $staged = Join-Path $stageRoot $item
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $staged) | Out-Null
+            Copy-Item -LiteralPath $source -Destination $staged -Force
         }
-        $destination = Join-Path $runtimeRoot $item
-        $destinationDir = Split-Path -Parent $destination
-        if (-not (Test-Path -LiteralPath $destinationDir)) {
-            New-Item -ItemType Directory -Force -Path $destinationDir | Out-Null
+
+        foreach ($item in $items) {
+            $staged = Join-Path $stageRoot $item
+            if (-not (Test-Path -LiteralPath $staged -PathType Leaf)) {
+                throw "Staged runtime file is missing: $staged"
+            }
+            $file = Get-Item -LiteralPath $staged -ErrorAction Stop
+            if ($file.Length -le 0) {
+                throw "Staged runtime file is empty: $staged"
+            }
+            if ([IO.Path]::GetExtension($item) -ieq '.ps1') {
+                $tokens = $null
+                $errors = $null
+                [System.Management.Automation.Language.Parser]::ParseFile($staged, [ref]$tokens, [ref]$errors) | Out-Null
+                if (@($errors).Count -gt 0) {
+                    throw "Staged runtime PowerShell file failed validation: $item"
+                }
+            }
         }
-        $sourceFullPath = [System.IO.Path]::GetFullPath($source)
-        $destinationFullPath = [System.IO.Path]::GetFullPath($destination)
-        if ($sourceFullPath -ine $destinationFullPath) {
-            Copy-Item -LiteralPath $source -Destination $destination -Force
+
+        New-Item -ItemType Directory -Force -Path $runtimeRoot | Out-Null
+        $commitStarted = $true
+        foreach ($item in $items) {
+            $staged = Join-Path $stageRoot $item
+            $destination = Join-Path $runtimeRoot $item
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+            Copy-Item -LiteralPath $staged -Destination $destination -Force
+        }
+        foreach ($obsoleteItem in @('src/runtime/project-order.ps1', 'src/codex/new-session-button.ps1')) {
+            $obsoletePath = Join-Path $runtimeRoot $obsoleteItem
+            if (Test-Path -LiteralPath $obsoletePath) {
+                Remove-Item -LiteralPath $obsoletePath -Force
+            }
+        }
+
+        return $runtimeRoot
+    } catch {
+        if (-not $commitStarted) {
+            throw "Codex Plus runtime staging/validation failed; existing runtime was kept. $($_.Exception.Message)"
+        }
+        throw
+    } finally {
+        if (Test-Path -LiteralPath $stageRoot) {
+            Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-
-    foreach ($obsoleteItem in @('src/runtime/project-order.ps1', 'src/codex/new-session-button.ps1')) {
-        $obsoletePath = Join-Path $runtimeRoot $obsoleteItem
-        if (Test-Path -LiteralPath $obsoletePath) {
-            Remove-Item -LiteralPath $obsoletePath -Force
-        }
-    }
-
-    return $runtimeRoot
 }
 
 function New-CodexRtlLauncherScriptContent {
