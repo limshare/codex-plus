@@ -185,6 +185,37 @@ function Wait-CodexPlusManagerInstanceTarget {
     return $false
 }
 
+function Wait-CodexPlusManagerInstanceInjection {
+    param(
+        [AllowEmptyString()][string]$LauncherKey,
+        [Parameter(Mandatory)][int]$Port,
+        [int]$TimeoutMilliseconds = 30000,
+        [AllowEmptyString()][string]$ManagerKey
+    )
+
+    $resolvedKey = if ([string]::IsNullOrWhiteSpace($ManagerKey)) {
+        Get-CodexPlusSharedManagerKey
+    } else {
+        $ManagerKey
+    }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $TimeoutMilliseconds))
+    do {
+        $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 500 -ConnectTimeoutMilliseconds 200
+        if ($status) {
+            $instance = @($status.instances | Where-Object {
+                [string]$_.launcher_key -eq $resolvedKey -and [int]$_.port -eq $Port
+            } | Select-Object -First 1)
+            if ($instance.Count -gt 0 -and [bool]$instance[0].injection_ready) {
+                return $true
+            }
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds 150
+    } while ($true)
+
+    return $false
+}
+
 function Get-CodexPlusGlobalManagerProcesses {
     $scriptPath = Get-CodexRtlPatchScriptPath
     $runtimeScriptPath = Join-Path (Get-CodexRtlRuntimeRoot) 'patch.ps1'
@@ -474,6 +505,10 @@ function Start-CodexPlusGlobalManager {
                             process_ids = @($instance.SeenProcessIds.Keys | ForEach-Object { [int]$_ })
                             cdp_connected = [bool]$instance.CdpConnected
                             cdp_attempt = [int]$instance.CdpAttempt
+                            targets_seen = [bool]$instance.HasSeenTarget
+                            injection_ready = [bool]($instance.InjectedTargetIds.Count -gt 0)
+                            injection_target_count = $instance.InjectedTargetIds.Count
+                            last_error = $instance.LastError
                             visible_window_seen = [bool]$instance.HasSeenWindow
                             browser_process_count = @($processDiagnostics | Where-Object { $_.process_role -eq 'browser' }).Count
                             visible_window_count = @($processDiagnostics | ForEach-Object { [int]$_.visible_window_count } | Measure-Object -Sum).Sum
@@ -2035,6 +2070,7 @@ Do you want to terminate the orphaned process(es)?
                     user_data_dir = $instance.UserDataDirectory
                     cdp_connected = [bool]$instance.CdpConnected
                     targets_seen = [bool]$instance.HasSeenTarget
+                    injection_ready = [bool]($instance.InjectedTargetIds.Count -gt 0)
                     visible_window_seen = [bool]$instance.HasSeenWindow
                     process_ids = @($instance.SeenProcessIds.Keys | ForEach-Object { [int]$_ })
                     injected_target_count = $instance.InjectedTargetIds.Count
@@ -2129,6 +2165,7 @@ Do you want to terminate the orphaned process(es)?
                         CdpPowerShell = $null
                         CdpCancellation = $null
                         CdpAsync = $null
+                        LastError = $null
                         HasSeenProcess = $false
                         HasSeenTarget = $false
                         HasSeenWindow = $false
@@ -2500,8 +2537,10 @@ Do you want to terminate the orphaned process(es)?
                         $instance.InjectionWorkers.Remove($targetId)
                         $instance.InjectingTargetIds.Remove($targetId)
                         if ($Message.error) {
+                            $instance.LastError = [string]$Message.error
                             Write-ManagerLog -Event 'cdp-injection-error' -Fields @{ launcher_key=$key; target_id=$targetId; error=[string]$Message.error }
                         } else {
+                            $instance.LastError = $null
                             $instance.InjectedTargetIds[$targetId] = $true
                             Write-ManagerLog -Event 'cdp-injected' -Fields @{ launcher_key=$key; target_id=$targetId }
                         }

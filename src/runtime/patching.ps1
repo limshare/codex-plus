@@ -208,16 +208,27 @@ function Launch-CodexRtl {
         if ($managerRegistered) { Unregister-CodexPlusManagerInstance -LauncherKey $LauncherKey | Out-Null }
         throw
     }
+    $injectionReady = $false
     if ($managerRegistered -and -not (Wait-CodexPlusManagerInstanceTarget -LauncherKey $LauncherKey -Port $port)) {
         Write-Warn 'Codex Plus manager did not remain ready through renderer startup; using one-shot launch injection.'
         $managerRegistered = $false
     }
-    if (-not $managerRegistered) {
+    if ($managerRegistered) {
+        $injectionReady = Wait-CodexPlusManagerInstanceInjection -LauncherKey $LauncherKey -Port $port
+        if (-not $injectionReady) {
+            Write-Warn 'Codex Plus renderer injection did not become ready before the startup gate timed out.'
+            Write-CodexPlusManagerClientLog -Event 'startup-injection-timeout' -Fields @{ launcher_key=$LauncherKey; port=$port }
+        }
+    } else {
         try {
-            Invoke-CodexPlusInjection -Port $port -LauncherKey $LauncherKey | Out-Null
+            $injectionReady = [bool](Invoke-CodexPlusInjection -Port $port -LauncherKey $LauncherKey)
         } catch {
             Write-Warn "One-shot Codex Plus injection failed: $($_.Exception.Message)"
+            Write-CodexPlusManagerClientLog -Event 'startup-injection-error' -Fields @{ launcher_key=$LauncherKey; port=$port; error=$_.Exception.Message }
         }
+    }
+    if ($injectionReady) {
+        Write-CodexPlusManagerClientLog -Event 'startup-injection-ready' -Fields @{ launcher_key=$LauncherKey; port=$port }
     }
 }
 

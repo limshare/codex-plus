@@ -174,7 +174,7 @@ function Show-CodexLaunchSplash {
             [action]{}
         )
 
-        $visibleProcessCount = 0
+        $injectionReady = $false
         try {
             $state = Read-CodexRtlState
             $statePreferredPort = if ($state -and $state.Port) { [int]$state.Port } else { 0 }
@@ -184,12 +184,12 @@ function Show-CodexLaunchSplash {
                 Get-CodexRtlLaunchPort -PreferredPort $statePreferredPort -LauncherKey $LauncherKey
             }
             if ($port -gt 0) {
-                $visibleProcessCount = Get-CodexVisibleProcessCount -Port $port -LauncherKey $LauncherKey
+                $injectionReady = Wait-CodexPlusManagerInstanceInjection -LauncherKey $LauncherKey -Port $port -TimeoutMilliseconds 250
             }
         } catch {
         }
 
-        if ($visibleProcessCount -gt 0) {
+        if ($injectionReady) {
             break
         }
 
@@ -201,7 +201,7 @@ function Show-CodexLaunchSplash {
     } catch {
     }
 
-    return $true
+    return $injectionReady
 }
 
 function Test-TcpPortAvailable {
@@ -3203,6 +3203,7 @@ function Invoke-CodexPlusInjection {
     if (-not $script:CodexPlusInjectedTargetIds) {
         $script:CodexPlusInjectedTargetIds = @{}
     }
+    $injectedCount = 0
 
     $payload = Get-CodexPlusPayloadBundle
     $targets = @(Wait-CodexDevToolsTargets -Port $Port)
@@ -3219,6 +3220,7 @@ function Invoke-CodexPlusInjection {
         try {
             $targetId = [string]$target.id
             if ($targetId -and $script:CodexPlusInjectedTargetIds.ContainsKey($targetId)) {
+                $injectedCount++
                 continue
             }
 
@@ -3226,6 +3228,7 @@ function Invoke-CodexPlusInjection {
             if ($targetId) {
                 $script:CodexPlusInjectedTargetIds[$targetId] = $true
             }
+            $injectedCount++
             # A newly opened project target exposes its project context as soon as
             # this injection completes. Sync native titles before moving on to
             # other targets so the taskbar does not wait for the whole batch.
@@ -3246,5 +3249,5 @@ function Invoke-CodexPlusInjection {
         }
     }
     Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey | Out-Null
-    return $true
+    return ($injectedCount -gt 0)
 }
