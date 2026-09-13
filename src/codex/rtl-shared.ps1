@@ -45,6 +45,34 @@ function Get-CodexPlusSharedPayload {
     return null;
   }
 
+  function lastStrongDirection(text) {
+    const value = String(text || '');
+    let last = null;
+    for (let index = 0; index < value.length;) {
+      const codePoint = value.codePointAt(index);
+      if (isRtlCodePoint(codePoint)) {
+        last = 'rtl';
+      } else if ((codePoint >= 0x41 && codePoint <= 0x5a) || (codePoint >= 0x61 && codePoint <= 0x7a)) {
+        last = 'ltr';
+      }
+      index += codePoint > 0xffff ? 2 : 1;
+    }
+    return last;
+  }
+
+  function proseDirection(text) {
+    const value = String(text || '');
+    const first = firstStrongDirection(value);
+    return first;
+  }
+
+  function hasMixedTerminalLtrTail(text) {
+    const value = String(text || '');
+    return firstStrongDirection(value) === 'rtl'
+      && hasRtlCodePoint(value)
+      && lastStrongDirection(value) === 'ltr';
+  }
+
   function stripLeadingLtr(text) {
     return String(text || '')
       .replace(/^[\s]*(?:[\w.\-]+\.[\w]{1,5})\s*/g, '')
@@ -124,6 +152,9 @@ function Get-CodexPlusSharedPayload {
       classifyDirection,
       hasRtlCodePoint,
       firstStrongDirection,
+      lastStrongDirection,
+      proseDirection,
+      hasMixedTerminalLtrTail,
       stripLeadingLtr,
       cellDirection,
       tableDirectionFromCells

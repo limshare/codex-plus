@@ -1833,11 +1833,17 @@ Assert-True ($contextBadgePayload.Contains('records.some(mutationTouchesBadgeSou
 $sharedPayload = Get-CodexPlusSharedPayload
 Assert-True ($sharedPayload.Contains('ensureHelpers')) 'Shared bidi payload should expose the helpers on a shared window namespace.'
 Assert-True ($sharedPayload.Contains('classifyDirection')) 'Shared bidi payload should own the direction classifier used by multiple surfaces.'
+Assert-True ($sharedPayload.Contains('lastStrongDirection')) 'Shared bidi payload should detect the final strong script in mixed prose.'
+Assert-True ($sharedPayload.Contains('proseDirection')) 'Shared bidi payload should expose prose direction detection.'
+Assert-True ($sharedPayload.Contains('hasMixedTerminalLtrTail')) 'Shared bidi payload should detect terminal Latin runs in RTL prose.'
 Assert-True (-not $sharedPayload.Contains('segmentText')) 'Shared bidi payload should not expose a text-segmentation path that can rewrite message text.'
 Assert-True ($sharedPayload.Contains('tableDirectionFromCells')) 'Shared bidi payload should expose RTL table direction detection.'
 $rtlPayload = Get-CodexPlusPayload
 Assert-True (-not $rtlPayload.Contains('data-codex-rtl-math-island')) 'RTL payload should not wrap or replace math text nodes.'
 Assert-True ($rtlPayload.Contains('unicode-bidi: plaintext !important;')) 'RTL prose should use plaintext bidi through a resilient important CSS rule.'
+Assert-True ($rtlPayload.Contains('ensureMixedLtrTail')) 'RTL prose should isolate a terminal Latin run without changing message text.'
+Assert-True ($rtlPayload.Contains('data-codex-rtl-ltr-tail')) 'Mixed RTL/LTR message blocks should mark their isolated terminal Latin run.'
+Assert-True ($rtlPayload.Contains('createTreeWalker')) 'RTL prose should locate terminal text without flattening the message DOM.'
 Assert-True (-not $rtlPayload.Contains('replaceChild(fragment')) 'RTL payload should preserve original text nodes.'
 Assert-True ($rtlPayload.Contains('data-codex-rtl-table-direction')) 'RTL payload should flip RTL table column order.'
 Assert-True (-not $rtlPayload.Contains('codex-plus-rtl-settings-v1')) 'RTL payload should not persist removed widget settings.'
@@ -1908,6 +1914,21 @@ for (const [expected, input] of cases) {
   if (actual !== expected) {
     throw new Error(`${input}: expected ${expected}, got ${actual}`);
   }
+}
+
+const proseCases = [
+  ['rtl', '\u05e0\u05d5\u05e1\u05e3 \u05de\u05e8\u05d5\u05d5\u05d7 \u05ea\u05d7\u05ea Projects.'],
+  ['rtl', '\u05e0\u05d5\u05e1\u05e3 \u05de\u05e8\u05d5\u05d5\u05d7 \u05ea\u05d7\u05ea \u05e4\u05e8\u05d5\u05d9\u05e7\u05d8.'],
+  ['ltr', 'Please review \u05e9\u05dc\u05d5\u05dd world.']
+];
+for (const [expected, input] of proseCases) {
+  const actual = helpers.proseDirection(input);
+  if (actual !== expected) {
+    throw new Error(`${input}: expected prose direction ${expected}, got ${actual}`);
+  }
+}
+if (!helpers.hasMixedTerminalLtrTail(proseCases[0][1]) || helpers.hasMixedTerminalLtrTail(proseCases[1][1])) {
+  throw new Error('Terminal Latin tail detection did not distinguish mixed RTL prose from Hebrew-ending prose');
 }
 
 if (helpers.segmentText) {

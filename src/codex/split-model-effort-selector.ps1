@@ -256,7 +256,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
       [${HOST_ATTR}] { align-items: center; display: inline-flex; gap: 0; min-width: 0; }
       [${HOST_ATTR}] .cp-split-selector-wrap { display: inline-flex; min-width: 0; position: relative; }
       [${HOST_ATTR}] .cp-split-selector {
-        align-items: center; appearance: none; background-color: transparent; display: inline-flex;
+        align-items: center; appearance: none; background-color: var(--token-main-surface); display: inline-flex;
         font-size: 13px; font-weight: 445; height: 28px; justify-content: space-between;
         line-height: 18px; max-width: 118px; padding-block: 0; padding-inline-end: 14px; padding-inline-start: 8px;
       }
@@ -280,7 +280,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
       [${HOST_ATTR}] .cp-split-selector:not(:disabled):hover { background-color: rgba(0, 0, 0, 0.08); color: inherit; }
       .cp-split-selector-option:focus-visible { outline: 2px solid var(--token-focus-border); outline-offset: -2px; }
       [${HOST_ATTR}] .cp-split-selector-speed-button {
-        align-items: center; appearance: none; background-color: transparent; display: inline-flex; height: 28px;
+        align-items: center; appearance: none; background-color: var(--token-main-surface); display: inline-flex; height: 28px;
         justify-content: center; padding: 0; width: 28px;
       }
       [${HOST_ATTR}] .cp-split-selector-speed-button:not(:disabled):hover { background-color: var(--token-list-hover-background); }

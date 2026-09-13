@@ -133,6 +133,14 @@ function Get-CodexPlusPayload {
   function classifyDirection(input) {
     return RTL_SHARED.classifyDirection(input, INLINE_TECHNICAL_SELECTOR);
   }
+  function classifyProseDirection(input) {
+    const normalized = getMeaningfulText(input);
+    if (!normalized) return 'neutral';
+
+    return RTL_SHARED.proseDirection(normalized) || classifyDirection(normalized);
+  }
+
+  const MIXED_LTR_TAIL_ATTRIBUTE = 'data-codex-rtl-ltr-tail';
 
   function shouldSkipElement(element) {
     return Boolean(element.closest(SKIP_SELECTOR));
@@ -187,6 +195,10 @@ function Get-CodexPlusPayload {
       '  direction: ltr !important;',
       '  unicode-bidi: isolate !important;',
       '  text-align: left !important;',
+      '}',
+      '[' + MIXED_LTR_TAIL_ATTRIBUTE + '="true"] {',
+      '  direction: ltr !important;',
+      '  unicode-bidi: isolate !important;',
       '}',
       'blockquote[data-codex-rtl-fix="rtl"] {',
       '  border-left: 0 !important;',
@@ -263,6 +275,61 @@ function Get-CodexPlusPayload {
     cleanupOwnedDirection(element);
   }
 
+  function unwrapMixedLtrTails(root) {
+    for (const wrapper of root.querySelectorAll('[' + MIXED_LTR_TAIL_ATTRIBUTE + '="true"]')) {
+      const parent = wrapper.parentNode;
+      if (!parent) continue;
+      while (wrapper.firstChild) parent.insertBefore(wrapper.firstChild, wrapper);
+      wrapper.remove();
+    }
+  }
+
+  function getTrailingTextNode(root) {
+    const walker = document.createTreeWalker(root, 4);
+    let current = walker.nextNode();
+    let last = null;
+    while (current) {
+      const parent = current.parentElement;
+      if (current.textContent?.trim()
+          && parent
+          && !parent.closest(SKIP_SELECTOR)
+          && !parent.closest('[' + MIXED_LTR_TAIL_ATTRIBUTE + '="true"]')) {
+        last = current;
+      }
+      current = walker.nextNode();
+    }
+    return last;
+  }
+
+  function ensureMixedLtrTail(element) {
+    const normalized = getMeaningfulText(element);
+    const needsTailIsolation = RTL_SHARED.hasMixedTerminalLtrTail(normalized);
+    const existing = element.querySelector('[' + MIXED_LTR_TAIL_ATTRIBUTE + '="true"]');
+    if (!needsTailIsolation) {
+      if (existing) unwrapMixedLtrTails(element);
+      return;
+    }
+    if (existing) return;
+
+    const textNode = getTrailingTextNode(element);
+    if (!textNode) return;
+    const match = /[A-Za-z][A-Za-z0-9._/?#:@%+~=-]*[.!?,;:)\]}]*(?=\s*$)/u.exec(textNode.textContent || '');
+    if (!match || match.index <= 0) return;
+
+    const tail = textNode.splitText(match.index);
+    const wrapper = element.ownerDocument.createElement('span');
+    wrapper.setAttribute(MIXED_LTR_TAIL_ATTRIBUTE, 'true');
+    wrapper.setAttribute('dir', 'ltr');
+    wrapper.style.unicodeBidi = 'isolate';
+    tail.parentNode.insertBefore(wrapper, tail);
+    wrapper.appendChild(tail);
+  }
+
+  function applyProseDirection(element) {
+    ensureMixedLtrTail(element);
+    applyBlockDirection(element, classifyProseDirection(element));
+  }
+
   function applyDirection(element, direction) {
     applyBlockDirection(element, direction);
   }
@@ -277,7 +344,7 @@ function Get-CodexPlusPayload {
       return;
     }
 
-    applyBlockDirection(element, classifyDirection(element));
+    applyProseDirection(element);
   }
 
   function processTitles() {
@@ -430,13 +497,14 @@ function Get-CodexPlusPayload {
       const listText = Array.from(list.querySelectorAll(':scope > ' + LIST_ITEM_SELECTOR))
         .map((item) => getListItemOwnText(item))
         .join(' ');
-      const listDirection = classifyDirection(listText || list);
-      applyBlockDirection(list, listDirection);
+      const listDirection = classifyProseDirection(listText || list);
+      applyProseDirection(list);
 
       for (const item of list.querySelectorAll(':scope > ' + LIST_ITEM_SELECTOR)) {
         if (item.closest('pre, code, kbd, samp, [contenteditable="false"]')) continue;
-        const itemDirection = classifyDirection(getListItemOwnText(item));
+        const itemDirection = classifyProseDirection(getListItemOwnText(item));
         const direction = itemDirection === 'neutral' ? listDirection : itemDirection;
+        ensureMixedLtrTail(item);
         applyBlockDirection(item, direction, { forceLtr: listDirection === 'rtl' });
         processInlineTechnicalIslands(item);
       }
@@ -446,7 +514,7 @@ function Get-CodexPlusPayload {
   function processBlockquotes(root) {
     for (const blockquote of root.querySelectorAll(BLOCKQUOTE_SELECTOR)) {
       if (shouldSkipElement(blockquote)) continue;
-      applyBlockDirection(blockquote, classifyDirection(blockquote));
+      applyProseDirection(blockquote);
       processInlineTechnicalIslands(blockquote);
     }
   }
@@ -508,8 +576,8 @@ function Get-CodexPlusPayload {
 
   function processUserMessageBubbles() {
     for (const bubble of document.querySelectorAll(USER_BUBBLE_SELECTOR)) {
-      const bubbleDirection = classifyDirection(bubble);
-      applyBlockDirection(bubble, bubbleDirection);
+      const bubbleDirection = classifyProseDirection(bubble);
+      applyProseDirection(bubble);
 
       processInlineTechnicalIslands(bubble);
       processLists(bubble);
@@ -582,6 +650,7 @@ function Get-CodexPlusPayload {
   };
 
   function cleanupOwnedEngine() {
+    unwrapMixedLtrTails(document);
     document.querySelectorAll('[data-codex-rtl-fix]').forEach((element) => cleanupOwnedDirection(element));
     document.querySelectorAll('[' + TABLE_DIRECTION_ATTRIBUTE + ']').forEach((table) => {
       table.removeAttribute(TABLE_DIRECTION_ATTRIBUTE);
