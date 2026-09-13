@@ -54,7 +54,7 @@ function Rotate-CodexPlusManagerLog {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.12.1'
+    '2026.09.13.1'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -219,6 +219,7 @@ function Wait-CodexPlusManagerInstanceInjection {
 function Get-CodexPlusGlobalManagerProcesses {
     $scriptPath = Get-CodexPlusPatchScriptPath
     $runtimeScriptPath = Join-Path (Get-CodexPlusRuntimeRoot) 'patch.ps1'
+    $managerExecutablePath = Get-CodexPlusManagerExecutablePath
     $normalizedScriptPaths = @(
         $scriptPath
         $runtimeScriptPath
@@ -227,17 +228,21 @@ function Get-CodexPlusGlobalManagerProcesses {
         ForEach-Object { ([string]$_).Replace('/', '\') } |
         Select-Object -Unique
     try {
+        $managerExecutableName = [IO.Path]::GetFileName($managerExecutablePath)
         return @(
-            Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction Stop |
+            Get-CimInstance Win32_Process -ErrorAction Stop |
                 Where-Object {
                     $process = $_
-                    $process.ProcessId -ne $PID -and
-                    $process.CommandLine -and
-                    $process.CommandLine -like '*-StartGlobalManager*' -and
-                    (@($normalizedScriptPaths | Where-Object {
-                        $candidatePath = $_
-                        $process.CommandLine.IndexOf([string]$candidatePath, [StringComparison]::OrdinalIgnoreCase) -ge 0
-                    }).Count -gt 0)
+                    if ($process.ProcessId -eq $PID -or -not $process.CommandLine) { return $false }
+                    if ($process.Name -ieq 'powershell.exe') {
+                        return ($process.CommandLine -like '*-StartGlobalManager*' -and
+                            @($normalizedScriptPaths | Where-Object {
+                                $candidatePath = $_
+                                $process.CommandLine.IndexOf([string]$candidatePath, [StringComparison]::OrdinalIgnoreCase) -ge 0
+                            }).Count -gt 0)
+                    }
+                    return ($process.Name -ieq $managerExecutableName -and
+                        $process.CommandLine.IndexOf([string]$managerExecutablePath, [StringComparison]::OrdinalIgnoreCase) -ge 0)
                 }
         )
     } catch {
@@ -316,16 +321,23 @@ function Ensure-CodexPlusGlobalManager {
         Start-Sleep -Milliseconds 200
     }
 
-    $scriptPath = Get-CodexPlusPatchScriptPath
-    $arguments = @(
-        '-NoProfile',
-        '-ExecutionPolicy', 'Bypass',
-        '-WindowStyle', 'Hidden',
-        '-File', ('"{0}"' -f $scriptPath),
-        '-SkipMain',
-        '-StartGlobalManager'
-    )
-    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList $arguments | Out-Null
+    $managerExecutablePath = Get-CodexPlusManagerExecutablePath
+    if (Test-Path -LiteralPath $managerExecutablePath -PathType Leaf) {
+        Start-Process -FilePath $managerExecutablePath -WindowStyle Hidden -WorkingDirectory (Get-CodexPlusRuntimeRoot) | Out-Null
+    } else {
+        # Keep source-tree and older installations usable until the next
+        # runtime sync has staged the named executable.
+        $scriptPath = Get-CodexPlusPatchScriptPath
+        $arguments = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-WindowStyle', 'Hidden',
+            '-File', ('"{0}"' -f $scriptPath),
+            '-SkipMain',
+            '-StartGlobalManager'
+        )
+        Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList $arguments | Out-Null
+    }
 
     # This is a bounded startup handshake, not a recurring runtime poll.
     $status = Wait-CodexPlusManagerStatus `
@@ -350,11 +362,27 @@ function Register-CodexPlusManagerInstance {
     } else {
         $ManagerKey
     }
-    $response = Send-CodexPlusManagerCommand -Command @{
-        action = 'register'
-        launcher_key = $resolvedKey
-        port = $Port
-        user_data_dir = $UserDataDirectory
+    $response = $null
+    $lastError = $null
+    # Registration is idempotent for the same launcher identity. A newly
+    # started executable can briefly close its first pipe instance while the
+    # coordinator is installing its event sources, so retry the exact request
+    # before falling back to one-shot injection.
+    for ($attempt = 0; $attempt -lt 4 -and -not $response; $attempt++) {
+        try {
+            $response = Send-CodexPlusManagerCommand -Command @{
+                action = 'register'
+                launcher_key = $resolvedKey
+                port = $Port
+                user_data_dir = $UserDataDirectory
+            }
+        } catch {
+            $lastError = $_.Exception.Message
+            if ($attempt -lt 3) { Start-Sleep -Milliseconds 150 }
+        }
+    }
+    if (-not $response -and $lastError) {
+        throw "Codex Plus manager registration request failed: $lastError"
     }
     if (-not $response.ok) {
         throw "Codex Plus manager registration failed: $($response.error)"
@@ -1409,22 +1437,21 @@ Do you want to terminate the orphaned process(es)?
             }
 
             $promptError = ''
-            $decision = 'kill'
-            if ($env:CODEX_PLUS_PROMPT_ORPHANS -eq '1') {
-                try {
-                    Add-Type -AssemblyName System.Windows.Forms
-                    $answer = [System.Windows.Forms.MessageBox]::Show(
-                        $message,
-                        'Codex Plus orphaned process detected',
-                        [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                        [System.Windows.Forms.MessageBoxIcon]::Warning,
-                        [System.Windows.Forms.MessageBoxDefaultButton]::Button2
-                    )
-                    if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { $decision = 'keep' }
-                } catch {
-                    $promptError = $_.Exception.ToString()
-                    $decision = 'kill'
-                }
+            $decision = 'keep'
+            try {
+                Add-Type -AssemblyName System.Windows.Forms
+                $answer = [System.Windows.Forms.MessageBox]::Show(
+                    $message,
+                    'Codex Plus orphaned process detected',
+                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                    [System.Windows.Forms.MessageBoxIcon]::Warning,
+                    [System.Windows.Forms.MessageBoxDefaultButton]::Button2
+                )
+                if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { $decision = 'kill' }
+            } catch {
+                $promptError = $_.Exception.ToString()
+                # If the safety prompt cannot be shown, preserve the process.
+                $decision = 'keep'
             }
 
             Write-ManagerLog -Event 'orphan-process-prompt-result' -Fields @{
@@ -1451,26 +1478,14 @@ Do you want to terminate the orphaned process(es)?
                 [Parameter(Mandatory)][string]$Reason
             )
 
-            $isAgent = ($Instance.Key -like 'codex-agent-*')
-            if ($isAgent) {
-                $currentMatching = @(Get-ManagerMatchingProcesses -Instance $Instance)
-                Write-ManagerLog -Event 'orphan-processes-auto-kill-agent' -Fields @{
-                    launcher_key=$Instance.Key
-                    port=$Instance.Port
-                    reason=$Reason
-                    process_ids=@($currentMatching | ForEach-Object { [int]$_.ProcessId })
-                }
-                Remove-ManagerInstance -Key $Instance.Key -StopProcesses
-                return
-            }
-
+            if (Test-ManagerInstanceHasOpenWindow -Instance $Instance) { return }
             $prompt = Invoke-ManagerOrphanProcessPrompt -Instance $Instance -ProcessDiagnostics $ProcessDiagnostics -CdpSnapshot $CdpSnapshot -Reason $Reason
             $currentMatching = @(Get-ManagerMatchingProcesses -Instance $Instance)
             $currentVisibleWindowCount = 0
             foreach ($process in @($currentMatching)) {
                 try { $currentVisibleWindowCount += @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId)).Count } catch { }
             }
-            if ($currentVisibleWindowCount -gt 0) {
+            if ($currentVisibleWindowCount -gt 0 -or (Test-ManagerInstanceHasOpenWindow -Instance $Instance)) {
                 Write-ManagerLog -Event 'orphan-process-prompt-stale' -Fields @{
                     prompt_id=$prompt.prompt_id
                     launcher_key=$Instance.Key
@@ -1501,6 +1516,22 @@ Do you want to terminate the orphaned process(es)?
                 # Stop managing the orphan, but leave the user's process alone.
                 Remove-ManagerInstance -Key $Instance.Key
             }
+        }
+
+        function Test-ManagerInstanceHasOpenWindow {
+            param($Instance)
+            try {
+                foreach ($process in @(Get-ManagerMatchingProcesses -Instance $Instance)) {
+                    if (@(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId)).Count -gt 0) { return $true }
+                    foreach ($handle in @(Get-CodexTopLevelWindowHandles -ProcessId ([int]$process.ProcessId))) {
+                        if (Test-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$handle)) { return $true }
+                    }
+                }
+            } catch {
+                # A failed native-window query cannot establish that a process is orphaned.
+                return $true
+            }
+            return $false
         }
 
         function Test-ManagerInstanceClosed {
@@ -1560,13 +1591,9 @@ Do you want to terminate the orphaned process(es)?
             $cdpSnapshot = Get-ManagerCdpDiagnostics -Port $Instance.Port -KnownTargets $allTargets
             $isAgent = ($Instance.Key -like 'codex-agent-*')
             # Hidden Chromium utility windows are diagnostic artifacts, not
-            # evidence that a user-facing Codex window is still open. A
-            # minimized window remains visible to IsWindowVisible, so the
-            # visible application-window count is sufficient for lifecycle
-            # decisions. Keep top-level handles in the snapshot for diagnosis,
-            # but only preserve them during hidden/minimized startup while the
-            # renderer still has a live Codex target. Once a user-facing
-            # window has been seen, hidden handles must not block cleanup.
+            # evidence that a user-facing Codex window is still open.
+            # Minimized windows are open regardless of visibility, startup
+            # history, launcher identity, or the availability of CDP targets.
             if (-not $Instance.HasSeenWindow -and
                 $hasMainWindowHandle -and
                 $topLevelWindowCount -gt 0 -and
@@ -1589,8 +1616,7 @@ Do you want to terminate the orphaned process(es)?
                 }
                 return
             }
-            if ($hasMinimizedWindow -and $matching.Count -gt 0 -and
-                ($isAgent -or -not $Instance.HasSeenWindow -or $hasVisibleWindow)) {
+            if ($hasMinimizedWindow -and $matching.Count -gt 0) {
                 Write-ManagerLog -Event 'close-check' -Fields @{
                     launcher_key=$Instance.Key
                     port=$Instance.Port
@@ -1638,7 +1664,7 @@ Do you want to terminate the orphaned process(es)?
                     devtools_target_count=0
                     process_snapshot=$windowSnapshot
                     has_seen_target=[bool]$Instance.HasSeenTarget
-                    action=if ($isAgent) { 'auto-kill-agent-orphan-processes' } else { 'prompt-orphan-processes' }
+                    action='prompt-orphan-processes'
                     prompt_reason='empty-devtools-target-list'
                     process_diagnostics=$allProcessDiagnostics
                     process_tree=$processTreeDiagnostics
@@ -1675,7 +1701,7 @@ Do you want to terminate the orphaned process(es)?
                     visible_window_count=$visibleWindowCount
                     process_snapshot=$windowSnapshot
                     has_seen_window=[bool]$Instance.HasSeenWindow
-                    action=if ($isAgent) { 'auto-kill-agent-orphan-processes' } else { 'prompt-orphan-processes' }
+                    action='prompt-orphan-processes'
                     prompt_reason='all-windows-closed'
                     process_diagnostics=$allProcessDiagnostics
                     process_tree=$processTreeDiagnostics

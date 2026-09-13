@@ -6,12 +6,17 @@ function Get-CodexUsageDashboardServerScriptPath {
     Join-Path (Get-CodexPlusRuntimeRoot) 'dashboard-server.ps1'
 }
 
+function Get-CodexPlusManagerExecutablePath {
+    Join-Path (Get-CodexPlusRuntimeRoot) 'src\runtime\ChatGPT Codex Plus Manager.exe'
+}
+
 function Install-CodexPlusRuntimeFiles {
     param([Parameter(Mandatory)][string]$SourceRoot)
 
     $runtimeRoot = Get-CodexPlusRuntimeRoot
     $items = @(
         'patch.ps1',
+        'src/runtime/ChatGPT Codex Plus Manager.exe',
         'src/runtime/assets/codex-plus.ico',
         'src/runtime/dashboard-server.ps1',
         'src/runtime/dashboard/index.html',
@@ -83,6 +88,15 @@ function Install-CodexPlusRuntimeFiles {
             $staged = Join-Path $stageRoot $item
             $destination = Join-Path $runtimeRoot $item
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+            if (Test-Path -LiteralPath $destination -PathType Leaf) {
+                $existing = Get-Item -LiteralPath $destination -ErrorAction Stop
+                $incoming = Get-Item -LiteralPath $staged -ErrorAction Stop
+                if ($existing.Length -eq $incoming.Length -and
+                    (Get-FileHash -LiteralPath $existing.FullName -Algorithm SHA256).Hash -eq
+                    (Get-FileHash -LiteralPath $incoming.FullName -Algorithm SHA256).Hash) {
+                    continue
+                }
+            }
             Copy-Item -LiteralPath $staged -Destination $destination -Force
         }
         foreach ($obsoleteItem in @('src/runtime/project-order.ps1', 'src/codex/new-session-button.ps1')) {

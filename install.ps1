@@ -146,6 +146,7 @@ $ModuleFiles = @(
     'src/shared/asar.ps1',
     'src/codex/rtl-shared.ps1',
     'src/runtime/assets/codex-plus.ico',
+    'src/runtime/ChatGPT Codex Plus Manager.exe',
     'src/runtime/dashboard-server.ps1',
     'src/runtime/global-manager.ps1',
     'src/codex/detection.ps1',
