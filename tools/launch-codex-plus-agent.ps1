@@ -10,7 +10,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$result = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'patch.ps1') -LaunchCodexAgent
+$result = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'patch.ps1') -LaunchByAgent
 if ($LASTEXITCODE -ne 0) {
     throw "Codex Plus agent launch failed with exit code $LASTEXITCODE."
 }

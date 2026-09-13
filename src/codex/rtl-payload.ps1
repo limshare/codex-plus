@@ -1,4 +1,4 @@
-function Get-CodexRtlPayload {
+function Get-CodexPlusPayload {
     @'
 (function () {
   const usageStatusStyle = document.createElement('style');
@@ -640,10 +640,10 @@ function Get-CodexRtlPayload {
 
 function Get-CodexPlusPayloadBundle {
     @(
-        Get-CodexRtlSharedPayload
+        Get-CodexPlusSharedPayload
         Get-CodexNewChatButtonPayload
-        Get-CodexRtlPayload
-        Get-CodexRtlPayloadPlan
+        Get-CodexPlusPayload
+        Get-CodexPlusPayloadPlan
         Get-CodexContextBadgePayload
         Get-CodexSplitModelEffortSelectorPayload
         Get-CodexProjectSelectorGuardPayload

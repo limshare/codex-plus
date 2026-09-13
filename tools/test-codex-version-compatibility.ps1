@@ -523,7 +523,7 @@ if ($OfflineOnly) {
 
 Assert-CodexCompatibility ($Port -gt 0) 'Pass -Port with the debug port of the fresh Codex Plus instance launched from this chat.'
 
-$recordPath = Join-Path (Get-CodexRtlStateRoot) 'compatibility.json'
+$recordPath = Join-Path (Get-CodexPlusStateRoot) 'compatibility.json'
 $existingRecord = $null
 if (Test-Path -LiteralPath $recordPath) {
     try { $existingRecord = Get-Content -LiteralPath $recordPath -Raw | ConvertFrom-Json } catch { }
@@ -537,8 +537,8 @@ if ((-not $Force) -and $existingRecord -and
 
 $instance = Get-CodexCompatibilityInstance -DebugPort $Port
 if (-not [string]::IsNullOrWhiteSpace($ExpectedProfile)) {
-    $expected = Normalize-CodexRtlMatchPath -Path $ExpectedProfile
-    $actual = Normalize-CodexRtlMatchPath -Path $instance.Profile
+    $expected = Normalize-CodexPlusMatchPath -Path $ExpectedProfile
+    $actual = Normalize-CodexPlusMatchPath -Path $instance.Profile
     Assert-CodexCompatibility ($actual -eq $expected) "Port $Port belongs to profile '$($instance.Profile)', not expected profile '$ExpectedProfile'."
 }
 

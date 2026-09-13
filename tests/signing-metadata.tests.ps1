@@ -51,7 +51,7 @@ Assert-Match $install 'Start-Sleep -Seconds 10' 'install.ps1 should keep the lau
 Assert-Match $install 'codex-plus-installer-' 'install.ps1 should isolate each remote installer staging directory.'
 Assert-Match $install 'Remove-InstallerStagingRoot' 'install.ps1 should clean temporary installer files after completion or download failure.'
 Assert-Match $patch 'PreferredPort' 'patch.ps1 should accept the installer-selected port.'
-Assert-Match $patch 'Launch-CodexRtl' 'patch.ps1 should expose the launcher entrypoint.'
+Assert-Match $patch 'Launch-Codex' 'patch.ps1 should expose the launcher entrypoint.'
 Assert-Match $patch 'LauncherKey' 'patch.ps1 should accept a launcher identity for scoped relaunches.'
 Assert-Match $install 'Codex Plus' 'install.ps1 should use Codex Plus branding.'
 Assert-NotMatch $readme 'Public-key fingerprint' 'README should no longer document a signing fingerprint.'

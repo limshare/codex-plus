@@ -1,9 +1,9 @@
-function Get-CodexRtlShortcutPath {
+function Get-CodexPlusShortcutPath {
     Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Codex Plus.lnk'
 }
 
-function Get-CodexRtlIconPath {
-    $runtimeIconPath = Join-Path (Get-CodexRtlRuntimeRoot) 'src\runtime\assets\codex-plus.ico'
+function Get-CodexPlusIconPath {
+    $runtimeIconPath = Join-Path (Get-CodexPlusRuntimeRoot) 'src\runtime\assets\codex-plus.ico'
     if (Test-Path -LiteralPath $runtimeIconPath) {
         return $runtimeIconPath
     }
@@ -94,7 +94,7 @@ function Get-CodexSiblingRtlShortcutPath {
 function Get-CodexIconLocation {
     param($InstallInfo)
 
-    $runtimeIconPath = Get-CodexRtlIconPath
+    $runtimeIconPath = Get-CodexPlusIconPath
     if ($runtimeIconPath) {
         return $runtimeIconPath
     }
@@ -123,7 +123,7 @@ function New-CodexLauncherShortcutSpec {
         # Keep the user-facing shortcut explicit: Hebrew replies remain enabled
         # even when no saved preference exists or an older state is present.
         Arguments = "`"$launcherScript`" `"$launcherKey`"$desktopArgument hebrew-reply=on"
-        WorkingDirectory = Get-CodexRtlWorkingDirectory
+        WorkingDirectory = Get-CodexPlusWorkingDirectory
         IconLocation = Get-CodexIconLocation -InstallInfo $InstallInfo
         LauncherKey = $launcherKey
     }
@@ -148,7 +148,7 @@ function New-CodexLauncherShortcut {
     $shortcut.Save()
 }
 
-function Test-CodexRtlOwnedShortcut {
+function Test-CodexPlusOwnedShortcut {
     param([Parameter(Mandatory)][string]$ShortcutPath)
 
     if (-not (Test-Path -LiteralPath $ShortcutPath)) { return $false }
@@ -161,10 +161,10 @@ function Test-CodexRtlOwnedShortcut {
     }
 }
 
-function Remove-CodexRtlOwnedShortcut {
+function Remove-CodexPlusOwnedShortcut {
     param([Parameter(Mandatory)][string]$ShortcutPath)
 
-    if (Test-CodexRtlOwnedShortcut -ShortcutPath $ShortcutPath) {
+    if (Test-CodexPlusOwnedShortcut -ShortcutPath $ShortcutPath) {
         Remove-Item -LiteralPath $ShortcutPath -Force
         return $true
     }
@@ -194,7 +194,7 @@ function Install-CodexParallelRtlShortcutIfPossible {
 
     $rtlShortcutPath = Get-CodexSiblingRtlShortcutPath -ShortcutPath $SourceShortcut.Path
     if (Test-Path -LiteralPath $rtlShortcutPath) {
-        if (-not (Test-CodexRtlOwnedShortcut -ShortcutPath $rtlShortcutPath)) {
+        if (-not (Test-CodexPlusOwnedShortcut -ShortcutPath $rtlShortcutPath)) {
             return $false
         }
     }
@@ -206,9 +206,9 @@ function Install-CodexParallelRtlShortcutIfPossible {
 function Install-CodexStartMenuRtlShortcut {
     param([Parameter(Mandatory)]$Spec)
 
-    $shortcutPath = Get-CodexRtlShortcutPath
+    $shortcutPath = Get-CodexPlusShortcutPath
     if (Test-Path -LiteralPath $shortcutPath) {
-        if (-not (Test-CodexRtlOwnedShortcut -ShortcutPath $shortcutPath)) {
+        if (-not (Test-CodexPlusOwnedShortcut -ShortcutPath $shortcutPath)) {
             return $false
         }
     }

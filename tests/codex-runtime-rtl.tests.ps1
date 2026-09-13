@@ -28,11 +28,11 @@ function Assert-Equal {
     }
 }
 
-$statePath = Get-CodexRtlStatePath
+$statePath = Get-CodexPlusStatePath
 Assert-True ($statePath.EndsWith('Codex Plus\state.json')) 'State path should be under the per-user Codex Plus folder.'
-Assert-True ((Get-CodexRtlRuntimeRoot).EndsWith('Codex Plus\runtime')) 'Runtime root should be under LocalAppData.'
-Assert-True (-not [bool](Get-Command -Name Get-CodexRtlWatcherTaskName -CommandType Function -ErrorAction SilentlyContinue)) 'Codex runtime patch should not expose watcher task helpers.'
-Assert-True (-not [bool](Get-Command -Name Start-CodexRtlWatcher -CommandType Function -ErrorAction SilentlyContinue)) 'Codex runtime patch should not expose a background watcher.'
+Assert-True ((Get-CodexPlusRuntimeRoot).EndsWith('Codex Plus\runtime')) 'Runtime root should be under LocalAppData.'
+Assert-True (-not [bool](Get-Command -Name Get-CodexPlusWatcherTaskName -CommandType Function -ErrorAction SilentlyContinue)) 'Codex runtime patch should not expose watcher task helpers.'
+Assert-True (-not [bool](Get-Command -Name Start-CodexPlusWatcher -CommandType Function -ErrorAction SilentlyContinue)) 'Codex runtime patch should not expose a background watcher.'
 Assert-True ((Get-CodexPlusAgentUserDataDirectory -AgentKey 'codex-agent-test').EndsWith('Codex Plus\profile\agent-codex-agent-test')) 'Codex agent launches should use a distinct profile namespace.'
 Assert-True (Test-CodexPlusAgentLauncherKey -LauncherKey 'codex-agent-test') 'Codex agent launcher keys should be recognized by runtime window management.'
 Assert-True (-not (Test-CodexPlusAgentLauncherKey -LauncherKey 'shared')) 'The shared user launcher must not be treated as an agent launcher.'
@@ -42,7 +42,7 @@ New-Item -ItemType Directory -Force -Path $tmpRuntimeRoot | Out-Null
 $oldLocalAppData = $env:LOCALAPPDATA
 try {
     $env:LOCALAPPDATA = Join-Path $tmpRuntimeRoot 'LocalAppData'
-    $runtimeRoot = Install-CodexRtlRuntimeFiles -SourceRoot $repoRoot
+    $runtimeRoot = Install-CodexPlusRuntimeFiles -SourceRoot $repoRoot
     $requiredRuntimeFiles = @(
         'patch.ps1',
         'src/shared/logging.ps1',
@@ -66,7 +66,7 @@ try {
         Assert-True (Test-Path -LiteralPath (Join-Path $runtimeRoot $requiredRuntimeFile)) "Runtime copy should include '$requiredRuntimeFile'."
     }
 
-    $runtimeInstallerBody = (Get-Command -Name Install-CodexRtlRuntimeFiles -CommandType Function).ScriptBlock.ToString()
+    $runtimeInstallerBody = (Get-Command -Name Install-CodexPlusRuntimeFiles -CommandType Function).ScriptBlock.ToString()
     Assert-True ($runtimeInstallerBody.Contains('stageRoot')) 'Runtime installation should stage files before replacing the active runtime.'
     Assert-True ($runtimeInstallerBody.Contains('Parser]::ParseFile')) 'Runtime installation should parse staged PowerShell files before commit.'
 } finally {
@@ -76,7 +76,7 @@ try {
     }
 }
 
-$state = New-CodexRtlState -InstallInfo ([pscustomobject]@{
+$state = New-CodexPlusState -InstallInfo ([pscustomobject]@{
     PackageVersion = '1.2.3'
     InstallLocation = 'C:\Program Files\WindowsApps\OpenAI.Codex_fake'
     AppExe = 'C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\Codex.exe'
@@ -109,9 +109,9 @@ try {
     }
 }
 
-$launcherScript = New-CodexRtlLauncherScriptContent -PatchScriptPath (Join-Path (Get-CodexRtlRuntimeRoot) 'patch.ps1')
+$launcherScript = New-CodexPlusLauncherScriptContent -PatchScriptPath (Join-Path (Get-CodexPlusRuntimeRoot) 'patch.ps1')
 Assert-True ($launcherScript.Contains('powershell.exe')) 'VBS launcher should run PowerShell internally.'
-Assert-True ($launcherScript.Contains('-LaunchCodexRtl')) 'VBS launcher should call the explicit Codex launch entrypoint.'
+Assert-True ($launcherScript.Contains('-Launch')) 'VBS launcher should call the explicit Codex launch entrypoint.'
 Assert-True ($launcherScript.Contains('-ShowLaunchSplash')) 'VBS launcher should start the launch splash helper before Codex appears.'
 Assert-True ($launcherScript.Contains('WScript.Arguments(0)')) 'VBS launcher should forward the shortcut-specific launcher identity.'
 Assert-True ($launcherScript.Contains('For argumentIndex = 1 To WScript.Arguments.Count - 1')) 'VBS launcher should accept an installer-selected port regardless of shortcut argument position.'
@@ -128,7 +128,7 @@ Assert-True ($launcherScript.Contains('Scriptlet.TypeLib')) 'VBS launcher should
 Assert-True ($launcherScript.Contains('instanceKey = launcherKey & "-"')) 'VBS launcher should derive each instance identity from the shortcut identity.'
 Assert-True (-not $launcherScript.Contains('dashboard-server.ps1')) 'VBS launcher should leave the dashboard under the global manager.'
 Assert-True ($launcherScript.Contains('Chr(34)')) 'VBS launcher should build the quoted patch path using Chr(34).'
-Assert-True ($launcherScript -match 'command = "powershell\.exe .* -File " & Chr\(34\) & ".*" & Chr\(34\) & " -LaunchCodexRtl"') 'VBS launcher should concatenate the quoted patch path safely.'
+Assert-True ($launcherScript -match 'command = "powershell\.exe .* -File " & Chr\(34\) & ".*" & Chr\(34\) & " -Launch"') 'VBS launcher should concatenate the quoted patch path safely.'
 Assert-True ($launcherScript.Contains(', 0, False')) 'VBS launcher should hide the window and not wait.'
 Assert-Equal 0 ([regex]::Matches($launcherScript, '-StartCloseWatchdog').Count) 'VBS launcher should not create a per-window close watchdog.'
 
@@ -154,14 +154,14 @@ try {
     $env:LOCALAPPDATA = $oldIconLocalAppData
     if (Test-Path -LiteralPath $tmpIconRoot) { Remove-Item -LiteralPath $tmpIconRoot -Recurse -Force }
 }
-$installBody = (Get-Command -Name Install-CodexRtlPatch -CommandType Function).ScriptBlock.ToString()
+$installBody = (Get-Command -Name Install-CodexPlusPatch -CommandType Function).ScriptBlock.ToString()
 Assert-True ($installBody.Contains('OwnedArtifacts')) 'Patch flow should persist owned artifacts explicitly.'
 Assert-True ($installBody.Contains('Codex Plus')) 'Patch flow should create sibling Codex Plus shortcuts.'
 Assert-True (-not $installBody.Contains('Install-CodexPlusProtocolHandler')) 'Patch flow should not register an independent Codex Plus launch protocol.'
 Assert-True (-not $installBody.Contains('-AllowRestart')) 'Patch flow should not restart or kill an existing Codex process during install.'
 Assert-True (-not $installBody.Contains('Start-CodexForRtl')) 'Patch flow should not launch Codex during install.'
-Assert-True (-not $installBody.Contains('Invoke-CodexRtlInjection')) 'Patch flow should not inject Codex during install.'
-$launchBody = (Get-Command -Name Launch-CodexRtl -CommandType Function).ScriptBlock.ToString()
+Assert-True (-not $installBody.Contains('Invoke-CodexPlusInjection')) 'Patch flow should not inject Codex during install.'
+$launchBody = (Get-Command -Name Launch-Codex -CommandType Function).ScriptBlock.ToString()
 Assert-True ($launchBody.Contains('Start-CodexForRtl')) 'Codex launch should delegate to the approved-verb launch helper.'
 Assert-True ($launchBody.Contains('Register-CodexPlusManagerInstance')) 'Codex launch should register with the independent manager before starting the app.'
 Assert-True ($launchBody.Contains('Wait-CodexPlusManagerInstanceTarget')) 'Codex launch should verify that the manager survives until the renderer target appears.'
@@ -169,7 +169,7 @@ Assert-True ($launchBody.Contains('Wait-CodexPlusManagerInstanceInjection')) 'Co
 Assert-True ($launchBody.Contains('using one-shot launch injection')) 'Codex launch should fall back to one-shot injection when manager readiness is lost.'
 Assert-True ($launchBody.Contains('Invoke-CodexPlusInjection -Port $port -LauncherKey $LauncherKey')) 'Codex launch should fall back to direct Plus injection when manager registration is unavailable.'
 $agentLaunchBody = (Get-Command -Name Launch-CodexAgentWindow -CommandType Function).ScriptBlock.ToString()
-Assert-True ($agentLaunchBody.Contains('Get-CodexRtlAvailablePort')) 'Codex agent launch should allocate a fresh debug port.'
+Assert-True ($agentLaunchBody.Contains('Get-CodexPlusAvailablePort')) 'Codex agent launch should allocate a fresh debug port.'
 Assert-True ($agentLaunchBody.Contains('Get-CodexPlusAgentUserDataDirectory')) 'Codex agent launch should allocate an isolated profile.'
 Assert-True ($agentLaunchBody.Contains('-ManagerKey $agentKey')) 'Codex agent launch should register its manager instance under a unique key.'
 Assert-True ($agentLaunchBody.Contains('-StartMinimized')) 'Codex agent launch should start minimized.'
@@ -314,7 +314,7 @@ Assert-True (-not (Test-CodexShortcutCandidate -Shortcut $ambiguousShortcut)) 'A
 Assert-True (-not (Test-CodexShortcutSeedable -Shortcut $codexFolderOnlyShortcut)) 'A parent folder named Codex should not make an unrelated shortcut seedable.'
 Assert-Equal 'C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Codex Plus.lnk' (Get-CodexSiblingRtlShortcutPath -ShortcutPath $fakeCodexShortcut.Path) 'Sibling Codex Plus path should be derived next to the source shortcut.'
 Assert-Equal 'C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\OpenAI\Codex Plus.lnk' (Get-CodexSiblingRtlShortcutPath -ShortcutPath 'C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\OpenAI\Codex.lnk') 'Sibling Codex Plus path should stay inside nested Start Menu folders.'
-Assert-Equal (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Codex Plus.lnk') (Get-CodexRtlShortcutPath) 'Canonical user Start Menu Codex Plus path should target the user Programs folder.'
+Assert-Equal (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Codex Plus.lnk') (Get-CodexPlusShortcutPath) 'Canonical user Start Menu Codex Plus path should target the user Programs folder.'
 
 $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-shortcut-test-{0}" -f ([guid]::NewGuid()))
 New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
@@ -342,7 +342,7 @@ try {
     New-CodexParallelRtlShortcut -SourceShortcut $realShortcut -Spec $realSpec | Out-Null
     Assert-True (Test-Path -LiteralPath $rtlShortcutPath) 'Parallel Codex Plus shortcut should be created next to the source shortcut.'
     Assert-Equal 'original shortcut bytes' (Get-Content -LiteralPath $sourceShortcutPath -Raw).Trim() 'Creating a parallel Codex Plus shortcut should not modify the original Codex shortcut.'
-    Assert-True (Test-CodexRtlOwnedShortcut -ShortcutPath $rtlShortcutPath) 'Created sibling Codex Plus shortcut should be Codex Plus-owned.'
+    Assert-True (Test-CodexPlusOwnedShortcut -ShortcutPath $rtlShortcutPath) 'Created sibling Codex Plus shortcut should be Codex Plus-owned.'
 
     New-CodexParallelRtlShortcut -SourceShortcut $realShortcut -Spec $realSpec | Out-Null
     Assert-True (Test-Path -LiteralPath $rtlShortcutPath) 'Re-running patch should refresh an existing owned Codex Plus shortcut in place.'
@@ -406,10 +406,10 @@ try {
             AppExe = $fakeAppExe
         }
     }
-    function Install-CodexRtlRuntimeFiles { param([string]$SourceRoot) return (Get-CodexRtlRuntimeRoot) }
+    function Install-CodexPlusRuntimeFiles { param([string]$SourceRoot) return (Get-CodexPlusRuntimeRoot) }
     function Get-CodexShortcutInventory { @() }
-    function Read-CodexRtlState { $null }
-    function Save-CodexRtlState { param($State) $script:SavedState = $State }
+    function Read-CodexPlusState { $null }
+    function Save-CodexPlusState { param($State) $script:SavedState = $State }
     function Wait-CodexWindowTitleSync { param([int]$Port, [string]$LauncherKey, [int]$TimeoutSeconds = 15) $true }
     function Start-CodexForRtl {
         param($Inspection, [int]$Port, [switch]$AllowRestart)
@@ -417,11 +417,11 @@ try {
         'started'
     }
     function Invoke-CodexPlusInjection { param([int]$Port) $true }
-    Install-CodexRtlPatch
+    Install-CodexPlusPatch
 
-    $fallbackStartMenuShortcut = Get-CodexRtlShortcutPath
+    $fallbackStartMenuShortcut = Get-CodexPlusShortcutPath
     Assert-True (Test-Path -LiteralPath $fallbackStartMenuShortcut) 'Patch should always create a user Start Menu Codex Plus shortcut even when no seedable Codex shortcut exists there.'
-    Assert-True (Test-CodexRtlOwnedShortcut -ShortcutPath $fallbackStartMenuShortcut) 'Fallback user Start Menu Codex Plus shortcut should be Codex Plus-owned.'
+    Assert-True (Test-CodexPlusOwnedShortcut -ShortcutPath $fallbackStartMenuShortcut) 'Fallback user Start Menu Codex Plus shortcut should be Codex Plus-owned.'
     Assert-True (@($script:SavedState.OwnedArtifacts) -contains $fallbackStartMenuShortcut) 'Saved state should track the fallback user Start Menu Codex Plus shortcut.'
     Assert-True (($script:Output -join "`n") -match 'Codex Plus launcher installed\.') 'Patch wording should start with a clear success summary.'
     Assert-True (($script:Output -join "`n") -match 'Created or refreshed 2 Codex Plus shortcut') 'Patch wording should count the fallback Start Menu Codex Plus shortcut creation.'
@@ -509,7 +509,7 @@ try {
         PackageVersion = '1.2.3'
         InstallLocation = $tmpRestoreRoot
         AppExe = Join-Path $tmpRestoreRoot 'Codex.exe'
-        RuntimeRoot = Get-CodexRtlRuntimeRoot
+        RuntimeRoot = Get-CodexPlusRuntimeRoot
         LauncherScriptPath = $launcherScriptPath
         ShortcutBackups = @(
             [pscustomobject]@{
@@ -524,15 +524,15 @@ try {
         OwnedArtifacts = @($ownedShortcutPath)
         UpdatedAt = [DateTimeOffset]::Now.ToString('o')
     }
-    Save-CodexRtlState -State $state
+    Save-CodexPlusState -State $state
 
-    Restore-CodexRtlPatch
+    Restore-CodexPlusPatch
 
     Assert-Equal 'original codex shortcut bytes' (Get-Content -LiteralPath $originalShortcutPath -Raw).Trim() 'Restore patch should leave the original Codex shortcut untouched.'
     Assert-Equal 'original good shortcut bytes' (Get-Content -LiteralPath $goodOriginalPath -Raw).Trim() 'Restore patch should restore backups that can be copied successfully.'
     Assert-True (-not (Test-Path -LiteralPath $ownedShortcutPath)) 'Restore patch should still remove owned shortcuts after one backup restore fails.'
     Assert-True (-not (Test-Path -LiteralPath $launcherScriptPath)) 'Restore patch should still remove the launcher script after one backup restore fails.'
-    Assert-True (-not (Test-Path -LiteralPath (Get-CodexRtlStatePath))) 'Restore patch should still remove the state file after one backup restore fails.'
+    Assert-True (-not (Test-Path -LiteralPath (Get-CodexPlusStatePath))) 'Restore patch should still remove the state file after one backup restore fails.'
     Assert-Equal 1 @($script:StartedProcesses).Count 'Restore should restart Codex normally when the patched RTL session is currently running.'
     Assert-Equal (Join-Path $tmpRestoreRoot 'Codex.exe') $script:StartedProcesses[0].FilePath 'Restore restart should use the normal Codex executable path.'
     Assert-True (-not $script:StartedProcesses[0].HasArgumentList) 'Restore restart should omit normal-launch ArgumentList entirely.'
@@ -593,20 +593,20 @@ try {
         }
     }
 
-    Save-CodexRtlState -State ([pscustomobject]@{
+    Save-CodexPlusState -State ([pscustomobject]@{
         Version = 1
         Port = 18317
         PackageVersion = '1.2.3'
         InstallLocation = $tmpRestoreNoRestartRoot
         AppExe = Join-Path $tmpRestoreNoRestartRoot 'Codex.exe'
-        RuntimeRoot = Get-CodexRtlRuntimeRoot
+        RuntimeRoot = Get-CodexPlusRuntimeRoot
         LauncherScriptPath = $launcherScriptPath
         ShortcutBackups = @()
         OwnedArtifacts = @($ownedShortcutPath)
         UpdatedAt = [DateTimeOffset]::Now.ToString('o')
     })
 
-    Restore-CodexRtlPatch
+    Restore-CodexPlusPatch
 
     Assert-Equal 0 @($script:StartedProcesses).Count 'Restore should not restart Codex when the current session is not the RTL-patched one.'
     Assert-True (($script:Output -join "`n") -match 'Codex Plus runtime removed\.') 'Restore wording should still start with a clear success summary when no restart happens.'
@@ -620,12 +620,12 @@ try {
     }
 }
 
-$args = New-CodexRtlLaunchArguments -Port 18317
+$args = New-CodexPlusLaunchArguments -Port 18317
 Assert-True ($args -contains '--remote-debugging-port=18317') 'Launch args should enable CDP on the chosen port.'
 Assert-True ($args -contains '--remote-debugging-address=127.0.0.1') 'Launch args should bind CDP to loopback only.'
-$argsWithOrdinal = New-CodexRtlLaunchArguments -Port 18317 -WindowTitleOrdinal 2
+$argsWithOrdinal = New-CodexPlusLaunchArguments -Port 18317 -WindowTitleOrdinal 2
 Assert-True ($argsWithOrdinal -contains '--codex-plus-window-title-ordinal=2') 'Launch args should carry the taskbar title ordinal when one is assigned.'
-$agentArgs = New-CodexRtlLaunchArguments -Port 18318 -LauncherKey 'codex-agent-test' -UserDataDirectory 'C:\Temp\codex-agent-profile'
+$agentArgs = New-CodexPlusLaunchArguments -Port 18318 -LauncherKey 'codex-agent-test' -UserDataDirectory 'C:\Temp\codex-agent-profile'
 Assert-True ($agentArgs -contains '--remote-debugging-port=18318') 'Agent launch args should use the requested fresh port.'
 Assert-True ($agentArgs -contains '--user-data-dir=C:\Temp\codex-agent-profile') 'Agent launch args should use the isolated profile override.'
 
@@ -634,7 +634,7 @@ $oldLocalAppDataForLaunchArgs = $env:LOCALAPPDATA
 try {
     $env:LOCALAPPDATA = Join-Path $tmpScopedArgsRoot 'LocalAppData'
     $launcherKey = Get-CodexLauncherIdentity -ShortcutPath 'C:\Users\Test\Desktop\Codex Plus.lnk'
-    $scopedArgs = New-CodexRtlLaunchArguments -Port 18317 -LauncherKey $launcherKey
+    $scopedArgs = New-CodexPlusLaunchArguments -Port 18317 -LauncherKey $launcherKey
     Assert-True ($scopedArgs -contains "--user-data-dir=$(Get-CodexPlusUserDataDirectory -LauncherKey $launcherKey)") 'Shared Codex Plus launch args should include the shared user data directory.'
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppDataForLaunchArgs
@@ -643,7 +643,7 @@ try {
     }
 }
 
-$managedProfileRoot = Normalize-CodexRtlMatchPath -Path (Join-Path (Get-CodexRtlStateRoot) 'profile')
+$managedProfileRoot = Normalize-CodexPlusMatchPath -Path (Join-Path (Get-CodexPlusStateRoot) 'profile')
 $windowOrdinalProcess = [pscustomobject]@{
     ProcessId = 700
     CommandLine = ('"C:\Fake\Codex.exe" --user-data-dir="{0}\instance-a" --codex-plus-window-title-ordinal=3' -f $managedProfileRoot)
@@ -808,14 +808,14 @@ try {
         return $true
     }
 
-    function Read-CodexRtlState {
+    function Read-CodexPlusState {
         [pscustomobject]@{
             Port = 18317
         }
     }
 
-    Assert-Equal 18420 (Get-CodexRtlLaunchPort -PreferredPort 18317 -LauncherKey $launcherKeyA) 'Shared-profile launch should detect the matching current session port.'
-    Launch-CodexRtl -LauncherKey $launcherKeyA -PreferredPort 38306
+    Assert-Equal 18420 (Get-CodexPlusLaunchPort -PreferredPort 18317 -LauncherKey $launcherKeyA) 'Shared-profile launch should detect the matching current session port.'
+    Launch-Codex -LauncherKey $launcherKeyA -PreferredPort 38306
     Assert-Equal 0 @($script:StartedProcesses).Count 'Shared-profile launch should not start a second Codex process.'
     Assert-Equal 0 @($script:StoppedProcesses).Count 'Shared-profile launch should leave the already-running matching session open.'
     Assert-Equal 18420 @($script:ManagerRegistrations)[0].Port 'Shared-profile launch should resolve the live port before registering, even when the shortcut supplies a different preferred port.'
@@ -856,7 +856,7 @@ Assert-True (-not (Test-CodexDevToolsTarget -Target $devtoolsTarget)) 'Non-page 
 Assert-True (-not (Test-CodexDevToolsTarget -Target $remoteTarget)) 'Unrelated web page targets should be rejected.'
 Assert-True (-not (Test-CodexDevToolsTarget -Target $codexTitledRemoteTarget)) 'Non-app pages should be rejected even when their title contains Codex.'
 
-$payload = Get-CodexRtlPayload
+$payload = Get-CodexPlusPayload
 Assert-True ($payload.Contains('window.__CODEX_RTL_FIX_CODEX')) 'Payload should be idempotent.'
 Assert-True ($payload.Contains('classifyDirection')) 'Payload should classify text direction.'
 Assert-True ($payload.Contains('RTL_RE')) 'Payload should detect RTL codepoints.'
@@ -1342,15 +1342,14 @@ Assert-True ($newChatPayload.Contains('triggerNewChat')) 'Composer new-chat butt
 Assert-True ($newChatPayload.Contains('captureCurrentChatContext')) 'Composer new-chat button should snapshot the current project and selector state before opening a blank chat.'
 Assert-True ($newChatPayload.Contains('restorePendingNewChatContext')) 'Composer new-chat button should replay the saved chat context after the native new chat opens.'
 Assert-True ($newChatPayload.Contains('data-codex-plus-persistent-composer-utility-bar')) 'Composer context row should expose a dedicated marker after the native row is removed.'
-Assert-True ($newChatPayload.Contains('data-composer-utility-bar-scroll-area')) 'Composer context persistence should capture the native utility bar before the first message hides it.'
-Assert-True ($newChatPayload.Contains('data-above-composer-conversation-id')) 'Composer context persistence should key captured utility bars to the created conversation.'
-Assert-True ($newChatPayload.Contains('codex-plus-composer-utility-bars-v8')) 'Composer context persistence should use a new storage version after changing snapshot structure.'
+Assert-True ($newChatPayload.Contains('const fallbackBar = createFallbackUtilityBar()')) 'Composer context should build a fresh utility row from live state when the native row is gone.'
+Assert-True (-not $newChatPayload.Contains('UTILITY_BAR_STORAGE_KEY')) 'Composer utility rows should not use session storage snapshots.'
 Assert-True ($newChatPayload.Contains('data-codex-plus-task-utility-bar')) 'Task composer rows should expose a dedicated compact layout marker.'
 Assert-True ($newChatPayload.Contains('data-codex-plus-task-utility-hidden')) 'Task composer rows should mark controls hidden only by the task layout.'
 Assert-True ($newChatPayload.Contains('function isTaskUtilityContext')) 'Task composer rows should detect projectless threads from the Tasks list.'
 Assert-True ($newChatPayload.Contains('function applyTaskUtilityBarMode')) 'Task composer rows should centralize the compact layout behavior.'
 Assert-True ($newChatPayload.Contains('row.insertBefore(newChatChild, projectChild.nextSibling)')) 'Task composer rows should place New chat immediately after Task.'
-Assert-True ($newChatPayload.Contains('createPersistentUtilityBarSnapshot')) 'Composer context persistence should clone the native row without moving React-owned nodes.'
+Assert-True (-not $newChatPayload.Contains('createPersistentUtilityBarSnapshot')) 'Composer context should not serialize native utility rows.'
 Assert-True ($newChatPayload.Contains('stylePersistentUtilityBar')) 'Persistent composer rows should normalize their detached surface styling.'
 Assert-True ($newChatPayload.Contains('function styleComposerUtilityBarSurface')) 'Native and persistent composer rows should share one utility-bar surface style contract.'
 Assert-True ($newChatPayload.Contains('function styleComposerUtilityBarRow')) 'Native and persistent composer rows should share the in-chat row geometry.'
@@ -1397,14 +1396,7 @@ Assert-True ($newChatPayload.Contains("layoutRoot.style.gap = '0px'")) 'Composer
 Assert-True ($newChatPayload.Contains('styleComposerUtilityBarRow(bar)')) 'Persistent composer rows should match the rounded top of the blank-chat composer.'
 Assert-True ($newChatPayload.Contains('PERSISTENT_UTILITY_BAR_BACKGROUND')) 'Persistent composer rows should use an explicit solid surface background.'
 Assert-True ($newChatPayload.Contains("bar.style.opacity = '1'")) 'Persistent composer rows should remain fully opaque.'
-Assert-True ($newChatPayload.Contains('isComposerUtilityBarReady')) 'Composer context persistence should wait for the native utility row to finish rendering before cloning it.'
-Assert-True ($newChatPayload.Contains('getComposerUtilityBarSignature')) 'Composer context persistence should detect changes while the native utility row is still assembling.'
-Assert-True ($newChatPayload.Contains('persistentSnapshotStableSince')) 'Composer context persistence should wait for the native utility row to remain stable before cloning it.'
-Assert-True ($newChatPayload.Contains('run-location')) 'Composer context persistence should include the native Local location control before caching the row.'
-Assert-True ($newChatPayload.Contains('retryPersistentUtilityBarSnapshot')) 'Composer context persistence should retry while the native utility row is still being assembled.'
-Assert-True ($newChatPayload.Contains("className.startsWith('hover:')")) 'The synthetic composer context row should remove copied hover styling.'
-Assert-True ($newChatPayload.Contains("data-tooltip-visibility-target")) 'The synthetic composer context row should remove copied project hover tooltip hooks.'
-Assert-True ($newChatPayload.Contains('installPersistentComposerUtilityBar')) 'Composer context persistence should restore the copied row above existing conversation composers.'
+Assert-True ($newChatPayload.Contains('installPersistentComposerUtilityBar')) 'Composer context should install the live-state utility row above existing conversation composers.'
 Assert-True ($newChatPayload.Contains('button[title="Switch branch"]')) 'Persistent composer branch should read the live existing-thread branch control.'
 Assert-True ($newChatPayload.Contains('data-codex-plus-branch-value')) 'Persistent composer snapshots should mark the exact branch value for live updates.'
 Assert-True ($newChatPayload.Contains('syncPersistentBranchLabels')) 'Persistent composer branch should refresh after existing-thread metadata appears.'
@@ -1806,12 +1798,12 @@ Assert-True ($contextBadgePayload.Contains('Record timestamp:')) 'Premature-sess
 Assert-True ($contextBadgePayload.Contains('Triggered by:')) 'Premature-session alert should explain its trigger.'
 Assert-True ($contextBadgePayload.Contains('setStatus(nextStatus)')) 'Context badge should expose a live status setter.'
 Assert-True ($contextBadgePayload.Contains('records.some(mutationTouchesBadgeSource)')) 'Context badge should ignore unrelated composer and conversation mutations.'
-$sharedPayload = Get-CodexRtlSharedPayload
+$sharedPayload = Get-CodexPlusSharedPayload
 Assert-True ($sharedPayload.Contains('ensureHelpers')) 'Shared bidi payload should expose the helpers on a shared window namespace.'
 Assert-True ($sharedPayload.Contains('classifyDirection')) 'Shared bidi payload should own the direction classifier used by multiple surfaces.'
 Assert-True (-not $sharedPayload.Contains('segmentText')) 'Shared bidi payload should not expose a text-segmentation path that can rewrite message text.'
 Assert-True ($sharedPayload.Contains('tableDirectionFromCells')) 'Shared bidi payload should expose RTL table direction detection.'
-$rtlPayload = Get-CodexRtlPayload
+$rtlPayload = Get-CodexPlusPayload
 Assert-True (-not $rtlPayload.Contains('data-codex-rtl-math-island')) 'RTL payload should not wrap or replace math text nodes.'
 Assert-True ($rtlPayload.Contains('unicode-bidi: plaintext !important;')) 'RTL prose should use plaintext bidi through a resilient important CSS rule.'
 Assert-True (-not $rtlPayload.Contains('replaceChild(fragment')) 'RTL payload should preserve original text nodes.'
@@ -1821,7 +1813,7 @@ Assert-True (-not $rtlPayload.Contains('codex-plus-rtl-widget')) 'RTL payload sh
 Assert-True (-not $rtlPayload.Contains('Digit2')) 'RTL payload should not override Persian Shift+2 input.'
 $fontAssetPath = Join-Path $repoRoot 'src\runtime\assets\Vazirmatn-Variable.woff2'
 Assert-True (-not (Test-Path -LiteralPath $fontAssetPath)) 'The removed Vazirmatn font asset should not be shipped.'
-$planPayload = Get-CodexRtlPayloadPlan
+$planPayload = Get-CodexPlusPayloadPlan
 Assert-True ($planPayload.Contains('__CODEX_RTL_SHARED_HELPERS')) 'Plan payload should consume the shared bidi helpers instead of redefining its own classifier.'
 Assert-True ($planPayload.Contains("textAlign !== 'start'")) 'Plan payload should keep the plan surface aligned to the natural block start edge.'
 Assert-True ($planPayload.Contains('hasNestedTextBlock')) 'Plan payload should avoid flattening nested mixed-direction blocks.'
@@ -1916,7 +1908,7 @@ if (helpers.tableDirectionFromCells(['ltr', 'ltr'], ['ltr']) !== null) {
     }
 }
 
-$cdpBody = (Get-Command -Name Invoke-CodexRtlInjectionForTarget -CommandType Function).ScriptBlock.ToString()
+$cdpBody = (Get-Command -Name Invoke-CodexPlusInjectionForTarget -CommandType Function).ScriptBlock.ToString()
 Assert-True ($cdpBody.Contains('Page.addScriptToEvaluateOnNewDocument')) 'Injection should install the payload for future documents.'
 Assert-True ($cdpBody.Contains('Runtime.evaluate')) 'Injection should also evaluate the payload in the current document.'
 

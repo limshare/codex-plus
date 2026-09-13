@@ -39,7 +39,7 @@ try {
     Assert-True (Resolve-CodexPlusAgentLanguageEnabled -Requested 'on' -State ([pscustomobject]@{HebrewReplyEnabled = $false})) 'The on launch flag should override saved state.'
     Assert-True (-not (Get-CodexPlusAgentLanguageEnabled -State ([pscustomobject]@{AgentLanguageEnabled = $false}))) 'Legacy saved state should remain readable.'
 
-    $launcher = New-CodexRtlLauncherScriptContent -PatchScriptPath 'C:\Codex Plus\patch.ps1'
+    $launcher = New-CodexPlusLauncherScriptContent -PatchScriptPath 'C:\Codex Plus\patch.ps1'
     Assert-True ($launcher.Contains('candidateReply = "off"')) 'The launcher should accept a Hebrew reply override argument.'
     Assert-True ($launcher.Contains('hebrew-reply=')) 'The launcher should recognize the Hebrew reply override argument.'
     Assert-True ($launcher.Contains('-HebrewReply')) 'The launcher should forward the Hebrew reply override to PowerShell.'

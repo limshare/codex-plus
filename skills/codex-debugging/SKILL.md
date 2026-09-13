@@ -37,7 +37,7 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
      ```powershell
      $repoRoot = 'C:\Users\Noam\Documents\code\codex-plus'
      . (Join-Path $repoRoot 'patch.ps1') -SkipMain
-     Install-CodexRtlRuntimeFiles -SourceRoot $repoRoot | Out-Null
+     Install-CodexPlusRuntimeFiles -SourceRoot $repoRoot | Out-Null
      ```
    - Launch through the repo-owned agent helper. It creates the new port/profile pair and returns JSON; do not scan the post-launch process list to guess the target:
      ```powershell

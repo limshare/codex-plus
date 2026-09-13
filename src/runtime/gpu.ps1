@@ -158,7 +158,7 @@ function Invoke-CodexGraphicsDriverCheck {
     $status = Get-CodexGraphicsDriverStatus
     if (-not $status -or -not $status.NeedsAttention) { return $false }
 
-    $cachePath = Join-Path (Get-CodexRtlStateRoot) 'graphics-driver-check.json'
+    $cachePath = Join-Path (Get-CodexPlusStateRoot) 'graphics-driver-check.json'
     $fingerprint = "$($status.Name)|$($status.DriverVersion)|$($status.DriverDate)"
     $cache = $null
     if (Test-Path -LiteralPath $cachePath) {

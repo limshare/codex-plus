@@ -1,9 +1,9 @@
 function Get-CodexPlusPayloadBundle {
     return @(
-        Get-CodexRtlSharedPayload
+        Get-CodexPlusSharedPayload
         Get-CodexNewChatButtonPayload
-        Get-CodexRtlPayload
-        Get-CodexRtlPayloadPlan
+        Get-CodexPlusPayload
+        Get-CodexPlusPayloadPlan
         Get-CodexContextBadgePayload
         Get-CodexActivityOnboardingHiderPayload
         Get-CodexSplitModelEffortSelectorPayload

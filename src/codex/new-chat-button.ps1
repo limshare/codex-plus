@@ -16,9 +16,7 @@ function Get-CodexNewChatButtonPayload {
   const TASK_UTILITY_BAR_ATTR = 'data-codex-plus-task-utility-bar';
   const TASK_UTILITY_HIDDEN_ATTR = 'data-codex-plus-task-utility-hidden';
   const CONVERSATION_ID_ATTR = 'data-above-composer-conversation-id';
-  const UTILITY_BAR_STORAGE_KEY = 'codex-plus-composer-utility-bars-v8';
   const PENDING_CONTEXT_STORAGE_KEY = 'codex-plus-new-chat-pending-context-v1';
-  const MAX_STORED_UTILITY_BARS = 50;
   const PERSISTENT_UTILITY_BAR_BACKGROUND = '#f1f1f1';
   const NATIVE_UTILITY_BAR_HEIGHT = '47.4px';
   const NATIVE_UTILITY_BAR_STYLE_ID = 'codex-plus-native-composer-utility-style';
@@ -27,10 +25,6 @@ function Get-CodexNewChatButtonPayload {
   const NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR = 'data-codex-plus-native-composer-bootstrap-ready';
   const RESTORE_TIMEOUT_MS = 15000;
   const RESTORE_POLL_INTERVAL_MS = 120;
-  let pendingUtilityBarSnapshot = '';
-  let persistentSnapshotRetryPending = false;
-  let persistentSnapshotSignature = '';
-  let persistentSnapshotStableSince = 0;
   let selectedThreadProjectName = '';
   let selectedThreadProjectKnown = false;
   let selectedThreadIsTask = false;
@@ -269,33 +263,6 @@ function Get-CodexNewChatButtonPayload {
       || null;
   }
 
-  function getComposerUtilityBarSignature(wrapper) {
-    if (!isElement(wrapper)) return '';
-    const scrollArea = Array.from(wrapper.querySelectorAll(UTILITY_BAR_SCROLL_SELECTOR))
-      .find((candidate) => !candidate.closest('[' + PERSISTENT_UTILITY_BAR_ATTR + ']'));
-    const row = scrollArea?.firstElementChild;
-    if (!isElement(row)) return '';
-
-    // The native row is assembled in stages. Do not cache the early state,
-    // otherwise the persistent copy can permanently miss Local and branch.
-    const projectButton = row.querySelector('button[data-composer-navigation-target="workspace-project"]');
-    const locationButton = row.querySelector('[data-composer-navigation-target="run-location"]');
-    const nativeNewChatButton = row.querySelector('button[aria-label="New chat"]:not([' + BUTTON_ATTR + '])');
-    if (!projectButton || !locationButton || !nativeNewChatButton) return '';
-
-    return Array.from(row.children)
-      .map((child) => [
-        child.getAttribute('data-composer-navigation-target') || '',
-        child.getAttribute('aria-label') || '',
-        normalizeText(child.textContent)
-      ].join(':'))
-      .join('|');
-  }
-
-  function isComposerUtilityBarReady(wrapper) {
-    return Boolean(getComposerUtilityBarSignature(wrapper));
-  }
-
   function utilityBarRow(candidate) {
     if (!isElement(candidate)) return null;
     const scrollArea = candidate.matches(UTILITY_BAR_SCROLL_SELECTOR)
@@ -353,15 +320,6 @@ function Get-CodexNewChatButtonPayload {
     }
   }
 
-  function retryPersistentUtilityBarSnapshot() {
-    if (persistentSnapshotRetryPending) return;
-    persistentSnapshotRetryPending = true;
-    window.setTimeout(() => {
-      persistentSnapshotRetryPending = false;
-      installPersistentComposerUtilityBar();
-    }, 160);
-  }
-
   function currentComposerConversationId(root) {
     return normalizeText(root?.querySelector('[' + CONVERSATION_ID_ATTR + ']')?.getAttribute(CONVERSATION_ID_ATTR));
   }
@@ -369,25 +327,6 @@ function Get-CodexNewChatButtonPayload {
   function isBlankComposer() {
     const root = findComposerRoot();
     return Boolean(root && !currentComposerConversationId(root));
-  }
-
-  function readUtilityBarSnapshots() {
-    try {
-      const stored = JSON.parse(window.sessionStorage.getItem(UTILITY_BAR_STORAGE_KEY) || '{}');
-      return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
-    } catch {
-      return {};
-    }
-  }
-
-  function writeUtilityBarSnapshots(snapshots) {
-    try {
-      const entries = Object.entries(snapshots)
-        .sort((left, right) => Number(right[1]?.capturedAt || 0) - Number(left[1]?.capturedAt || 0))
-        .slice(0, MAX_STORED_UTILITY_BARS);
-      window.sessionStorage.setItem(UTILITY_BAR_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
-    } catch {
-    }
   }
 
   function styleComposerUtilityBarSurface(surface) {
@@ -539,72 +478,6 @@ function Get-CodexNewChatButtonPayload {
     layoutBody.style.transition = 'none';
   }
 
-  function createPersistentUtilityBarSnapshot(wrapper) {
-    if (!isElement(wrapper)) return '';
-    const snapshot = wrapper.cloneNode(true);
-    snapshot.setAttribute(PERSISTENT_UTILITY_BAR_ATTR, 'true');
-    snapshot.setAttribute('aria-label', 'Composer context');
-    stylePersistentUtilityBar(snapshot);
-    snapshot.style.userSelect = 'none';
-    // This is a non-interactive copy of the native composer row. Remove the
-    // native hover affordances from the copied project control only; the live
-    // composer row below remains untouched and keeps its normal hover state.
-    snapshot.querySelectorAll('[class]').forEach((element) => {
-      Array.from(element.classList)
-        .filter((className) => className.startsWith('hover:'))
-        .forEach((className) => element.classList.remove(className));
-    });
-    snapshot.querySelectorAll('[data-tooltip-trigger], [data-tooltip-visibility-target], [title]')
-      .forEach((element) => {
-        element.removeAttribute('data-tooltip-trigger');
-        element.removeAttribute('data-tooltip-visibility-target');
-        element.removeAttribute('title');
-      });
-    snapshot.querySelectorAll('[id], [aria-controls], [aria-expanded], [data-state]')
-      .forEach((element) => {
-        element.removeAttribute('id');
-        element.removeAttribute('aria-controls');
-        element.removeAttribute('aria-expanded');
-        element.removeAttribute('data-state');
-      });
-    snapshot.querySelectorAll('button, a, input, select, textarea, [tabindex]')
-      .forEach((element) => element.setAttribute('tabindex', '-1'));
-    snapshot.querySelectorAll('button, a, input, select, textarea')
-      .forEach((element) => {
-        if (element.hasAttribute(BUTTON_ATTR) || element.hasAttribute(COMMIT_PUSH_BUTTON_ATTR)) {
-          element.style.pointerEvents = 'auto';
-          element.removeAttribute('tabindex');
-          return;
-        }
-        element.style.pointerEvents = 'none';
-      });
-    const snapshotRow = snapshot.querySelector(UTILITY_BAR_SCROLL_SELECTOR)?.firstElementChild;
-    applyTaskUtilityBarMode(snapshotRow, isTaskUtilityContext());
-    const snapshotProject = normalizeText(snapshotRow?.querySelector('[data-composer-navigation-target="workspace-project"]')?.textContent);
-    const snapshotBranch = Array.from(snapshotRow?.children || []).find((child) => {
-      const value = normalizeText(child.textContent);
-      return value && value !== snapshotProject && value !== 'Local' && value !== 'New chat' && value !== 'Commit or push';
-    });
-    if (snapshotBranch) {
-      const valueNode = Array.from(snapshotBranch.querySelectorAll('span')).reverse()
-        .find((candidate) => normalizeText(candidate.textContent) === normalizeText(snapshotBranch.textContent))
-        || snapshotBranch;
-      valueNode.setAttribute('data-codex-plus-branch-value', 'true');
-    }
-    return snapshot.outerHTML;
-  }
-
-  function utilityBarFromSnapshot(snapshotHtml) {
-    if (!normalizeText(snapshotHtml)) return null;
-    const template = document.createElement('template');
-    template.innerHTML = snapshotHtml;
-    const utilityBar = template.content.firstElementChild;
-    if (!isElement(utilityBar) || !utilityBar.hasAttribute(PERSISTENT_UTILITY_BAR_ATTR)) return null;
-    stylePersistentUtilityBar(utilityBar);
-    applyTaskUtilityBarMode(utilityBar, isTaskUtilityContext());
-    return utilityBar;
-  }
-
   function createFallbackUtilityBar() {
     const bar = document.createElement('div');
     bar.setAttribute(PERSISTENT_UTILITY_BAR_ATTR, 'true');
@@ -627,11 +500,16 @@ function Get-CodexNewChatButtonPayload {
     branch.innerHTML = '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="6" cy="5" r="1.7" stroke="currentColor" stroke-width="1.4"/><circle cx="14" cy="15" r="1.7" stroke="currentColor" stroke-width="1.4"/><path d="M6 6.7v4.1c0 1.4 1.1 2.5 2.5 2.5H12M6 6.7v1.1c0 1.4 1.1 2.5 2.5 2.5H12V13.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg><span data-codex-plus-branch-value="true">' + currentBranchName() + '</span>';
     const newChat = document.createElement('button');
     newChat.type = 'button';
-    newChat.textContent = 'New chat';
     newChat.setAttribute(BUTTON_ATTR, 'true');
     newChat.setAttribute('aria-label', 'New chat');
     newChat.className = 'no-drag flex items-center gap-2 rounded-md border border-transparent px-2.5 py-1 text-base text-token-text-primary';
+    newChat.setAttribute('dir', 'ltr');
+    newChat.style.direction = 'ltr';
+    newChat.style.unicodeBidi = 'isolate';
     newChat.appendChild(createNewChatIcon());
+    const newChatLabel = document.createElement('span');
+    newChatLabel.textContent = 'New chat';
+    newChat.appendChild(newChatLabel);
     const commit = document.createElement('button');
     commit.type = 'button';
     commit.textContent = 'Commit or push';
@@ -742,67 +620,21 @@ function Get-CodexNewChatButtonPayload {
       return;
     }
 
+    // The native row is authoritative while it exists. Once it disappears
+    // after a message is created, build a fresh informational row from the
+    // current Codex state instead of restoring a serialized DOM snapshot.
     if (nativeScrollArea) {
-      // Keep an already-mounted copy visible while React assembles the native
-      // row. Removing it here causes a visible disappear/reappear flicker.
-      const nativeWrapper = Array.from(host.children).find((candidate) => candidate.contains(nativeScrollArea));
-      if (!isComposerUtilityBarReady(nativeWrapper)) {
-        pendingUtilityBarSnapshot = '';
-        persistentSnapshotSignature = '';
-        persistentSnapshotStableSince = 0;
-        retryPersistentUtilityBarSnapshot();
-        return;
-      }
-      const snapshotSignature = getComposerUtilityBarSignature(nativeWrapper);
-      if (snapshotSignature !== persistentSnapshotSignature) {
-        persistentSnapshotSignature = snapshotSignature;
-        persistentSnapshotStableSince = Date.now();
-        retryPersistentUtilityBarSnapshot();
-        return;
-      }
-      if (Date.now() - persistentSnapshotStableSince < 320) {
-        retryPersistentUtilityBarSnapshot();
-        return;
-      }
-      const snapshotHtml = createPersistentUtilityBarSnapshot(nativeWrapper);
-      if (!snapshotHtml) return;
-
-      pendingUtilityBarSnapshot = snapshotHtml;
-      if (conversationId) {
-        const snapshots = readUtilityBarSnapshots();
-        snapshots[conversationId] = { html: snapshotHtml, capturedAt: Date.now() };
-        writeUtilityBarSnapshots(snapshots);
-      }
+      existingPersistentBars.forEach((bar) => bar.remove());
       return;
     }
 
     if (existingPersistentBars.length) return;
 
-    const snapshots = readUtilityBarSnapshots();
-    let snapshotHtml = normalizeText(snapshots[conversationId]?.html);
-    if (!snapshotHtml && pendingUtilityBarSnapshot) {
-      snapshotHtml = pendingUtilityBarSnapshot;
-      if (conversationId) {
-        snapshots[conversationId] = { html: snapshotHtml, capturedAt: Date.now() };
-        writeUtilityBarSnapshots(snapshots);
-      }
-    }
-    if (!snapshotHtml) {
-      const fallbackBar = createFallbackUtilityBar();
-      ensureProjectFolderIcon(fallbackBar);
-      wirePersistentNewChatButton(fallbackBar);
-      wirePersistentCommitPushButton(fallbackBar);
-      host.insertBefore(fallbackBar, host.firstElementChild);
-      syncPersistentProjectLabels();
-      return;
-    }
-
-    const persistentBar = utilityBarFromSnapshot(snapshotHtml);
-    if (!persistentBar) return;
-    ensureProjectFolderIcon(persistentBar);
-    wirePersistentNewChatButton(persistentBar);
-    wirePersistentCommitPushButton(persistentBar);
-    host.insertBefore(persistentBar, host.firstElementChild);
+    const fallbackBar = createFallbackUtilityBar();
+    ensureProjectFolderIcon(fallbackBar);
+    wirePersistentNewChatButton(fallbackBar);
+    wirePersistentCommitPushButton(fallbackBar);
+    host.insertBefore(fallbackBar, host.firstElementChild);
     syncPersistentProjectLabels();
   }
 

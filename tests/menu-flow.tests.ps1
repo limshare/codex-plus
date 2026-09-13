@@ -39,8 +39,8 @@ function Clear-Host {}
 function Start-Sleep { param([int]$Seconds) }
 function Read-Host { param([string]$Prompt) return '' }
 
-function Install-CodexRtlPatch { $script:Calls += 'Install-CodexRtlPatch' }
-function Restore-CodexRtlPatch { $script:Calls += 'Restore-CodexRtlPatch' }
+function Install-CodexPlusPatch { $script:Calls += 'Install-CodexPlusPatch' }
+function Restore-CodexPlusPatch { $script:Calls += 'Restore-CodexPlusPatch' }
 
 function New-TestApp {
     param(
@@ -72,7 +72,7 @@ function Read-Host {
     return 'y'
 }
 Invoke-SelectedAppAction -ActionId 'Patch'
-Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'Install-CodexRtlPatch' }).Count 'Codex patch should dispatch runtime RTL patch.'
+Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'Install-CodexPlusPatch' }).Count 'Codex patch should dispatch runtime RTL patch.'
 Assert-True (($script:Prompts | Where-Object { $_ -match '\(y/n\)' }).Count -eq 1) 'Codex patch confirmation should use lowercase y/n wording.'
 Assert-True (($script:Output | Where-Object { $_ -match 'Patch applies to newly opened Codex windows' }).Count -eq 1) 'Codex patch warning should explain that changes apply to new windows only.'
 Assert-True (($script:Output | Where-Object { $_ -match 'Existing Codex windows stay open; launch Codex using the Codex Plus shortcuts after patching' }).Count -eq 1) 'Codex patch warning should explain how to use the patched launcher.'
@@ -84,7 +84,7 @@ function Read-Host {
     return 'y'
 }
 Invoke-SelectedAppAction -ActionId 'Restore'
-Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'Restore-CodexRtlPatch' }).Count 'Codex restore should dispatch runtime RTL restore.'
+Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'Restore-CodexPlusPatch' }).Count 'Codex restore should dispatch runtime RTL restore.'
 Assert-True (($script:Output | Where-Object { $_ -match 'Restore removes the RTL launcher and shortcuts created by this tool' }).Count -eq 1) 'Codex restore warning should explain what restore removes.'
 Assert-True (($script:Output | Where-Object { $_ -match 'If Codex is still open, you may need to restart it afterward' }).Count -eq 1) 'Codex restore warning should explain that a restart may still be needed.'
 
@@ -95,7 +95,7 @@ function Read-Host {
     return 'n'
 }
 Invoke-SelectedAppAction -ActionId 'Restore'
-Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'Restore-CodexRtlPatch' }).Count 'Codex restore should honor cancellation.'
+Assert-Equal 0 @($script:Calls | Where-Object { $_ -eq 'Restore-CodexPlusPatch' }).Count 'Codex restore should honor cancellation.'
 Assert-True (($script:Prompts | Where-Object { $_ -match 'continue' }).Count -eq 1) 'Codex restore should use the standard confirmation prompt.'
 
 Reset-TestState
@@ -110,7 +110,7 @@ function Read-Host {
     return $script:MenuInputs.Dequeue()
 }
 Invoke-SelectedAppAction -ActionId 'Patch'
-Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'Install-CodexRtlPatch' }).Count 'Codex patch should treat Enter as yes for the confirmation prompt.'
+Assert-Equal 1 @($script:Calls | Where-Object { $_ -eq 'Install-CodexPlusPatch' }).Count 'Codex patch should treat Enter as yes for the confirmation prompt.'
 Assert-Equal 1 @($script:Prompts | Where-Object { $_ -match 'continue' }).Count 'Empty confirmation input should not re-prompt when yes is the default.'
 
 Reset-TestState

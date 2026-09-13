@@ -1,15 +1,15 @@
 function Get-CodexPlusLauncherScriptPath {
-    Join-Path (Get-CodexRtlRuntimeRoot) 'launch-codex-plus.vbs'
+    Join-Path (Get-CodexPlusRuntimeRoot) 'launch-codex-plus.vbs'
 }
 
 function Get-CodexUsageDashboardServerScriptPath {
-    Join-Path (Get-CodexRtlRuntimeRoot) 'dashboard-server.ps1'
+    Join-Path (Get-CodexPlusRuntimeRoot) 'dashboard-server.ps1'
 }
 
-function Install-CodexRtlRuntimeFiles {
+function Install-CodexPlusRuntimeFiles {
     param([Parameter(Mandatory)][string]$SourceRoot)
 
-    $runtimeRoot = Get-CodexRtlRuntimeRoot
+    $runtimeRoot = Get-CodexPlusRuntimeRoot
     $items = @(
         'patch.ps1',
         'src/runtime/assets/codex-plus.ico',
@@ -105,7 +105,7 @@ function Install-CodexRtlRuntimeFiles {
     }
 }
 
-function New-CodexRtlLauncherScriptContent {
+function New-CodexPlusLauncherScriptContent {
     param([Parameter(Mandatory)][string]$PatchScriptPath)
 
     $escapedPatchScriptPath = $PatchScriptPath.Replace('"', '""')
@@ -153,7 +153,7 @@ End If
 If desktopLaunch Then
     shell.Environment("Process")("CODEX_PLUS_DESKTOP_LAUNCH") = "1"
 End If
-command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File " & Chr(34) & "$escapedPatchScriptPath" & Chr(34) & " -LaunchCodexRtl"
+command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File " & Chr(34) & "$escapedPatchScriptPath" & Chr(34) & " -Launch"
 launchSplashCommand = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File " & Chr(34) & "$escapedPatchScriptPath" & Chr(34) & " -ShowLaunchSplash"
 If preferredPort > 0 Then
     command = command & " -PreferredPort " & CStr(preferredPort)
@@ -172,7 +172,7 @@ shell.Run command, 7, False
 "@
 }
 
-function Install-CodexRtlLauncherScript {
+function Install-CodexPlusLauncherScript {
     param([Parameter(Mandatory)][string]$PatchScriptPath)
 
     $launcherPath = Get-CodexPlusLauncherScriptPath
@@ -180,13 +180,13 @@ function Install-CodexRtlLauncherScript {
     if (-not (Test-Path -LiteralPath $launcherDir)) {
         New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
     }
-    New-CodexRtlLauncherScriptContent -PatchScriptPath $PatchScriptPath |
+    New-CodexPlusLauncherScriptContent -PatchScriptPath $PatchScriptPath |
         Set-Content -LiteralPath $launcherPath -Encoding ASCII
     return $launcherPath
 }
 
-function Get-CodexRtlPatchScriptPath {
-    if ($script:CodexRtlPatchScriptPath) { return $script:CodexRtlPatchScriptPath }
+function Get-CodexPlusPatchScriptPath {
+    if ($script:CodexPlusPatchScriptPath) { return $script:CodexPlusPatchScriptPath }
     if ($PSCommandPath) { return $PSCommandPath }
     return (Join-Path (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))) 'patch.ps1')
 }

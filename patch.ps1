@@ -5,13 +5,13 @@
     Installs and restores the local Codex Desktop RTL runtime.
 #>
 param(
-    [switch]$LaunchCodexRtl,
+    [switch]$Launch,
     [switch]$ShowLaunchSplash,
     [switch]$StartGlobalManager,
     [int]$PreferredPort,
     [AllowEmptyString()][string]$LauncherKey,
     [switch]$InstallCodexPlus,
-    [switch]$LaunchCodexAgent,
+    [switch]$LaunchByAgent,
     [AllowEmptyString()]
     [string]$HebrewReply = '',
     [switch]$SkipMain
@@ -56,7 +56,7 @@ foreach ($module in @(
     . $modulePath
 }
 
-$script:CodexRtlPatchScriptPath = $PSCommandPath
+$script:CodexPlusPatchScriptPath = $PSCommandPath
 
 if ($StartGlobalManager) {
     Start-CodexPlusGlobalManager
@@ -73,17 +73,17 @@ if ($SkipMain) {
 }
 
 if ($InstallCodexPlus) {
-    Install-CodexRtlPatch -HebrewReply $HebrewReply
+    Install-CodexPlusPatch -HebrewReply $HebrewReply
     return
 }
 
-if ($LaunchCodexAgent) {
+if ($LaunchByAgent) {
     Launch-CodexAgentWindow -HebrewReply $HebrewReply | ConvertTo-Json -Depth 8 -Compress
     return
 }
 
-if ($LaunchCodexRtl) {
-    Launch-CodexRtl -PreferredPort $PreferredPort -LauncherKey $LauncherKey -HebrewReply $HebrewReply
+if ($Launch) {
+    Launch-Codex -PreferredPort $PreferredPort -LauncherKey $LauncherKey -HebrewReply $HebrewReply
     return
 }
 

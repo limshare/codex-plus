@@ -111,7 +111,7 @@ Codex Desktop: Found
 - Reply language defaults to Hebrew while preserving code, commands, paths, URLs, and product names. Pass `-HebrewReply off` to remove the Codex Plus instruction for that installation or launch, or `-HebrewReply on` to restore it.
 
 ```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\patch.ps1 -LaunchCodexRtl -HebrewReply off
+powershell.exe -ExecutionPolicy Bypass -File .\patch.ps1 -Launch -HebrewReply off
 ```
 
 - Launching `Codex Plus` again reuses the shared Codex profile and asks the already-running Codex process to open another native window; other non-Plus Codex sessions stay open.

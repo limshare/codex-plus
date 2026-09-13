@@ -54,12 +54,12 @@ function Invoke-SelectedAppAction {
         'Patch' {
             & $invokeWithConfirmation `
                 -Warning "Patch applies to newly opened Codex windows.`nExisting Codex windows stay open; launch Codex using the Codex Plus shortcuts after patching." `
-                -Action { Install-CodexRtlPatch }
+                -Action { Install-CodexPlusPatch }
         }
         'Restore' {
             & $invokeWithConfirmation `
                 -Warning "Restore removes the RTL launcher and shortcuts created by this tool.`nIf Codex is still open, you may need to restart it afterward." `
-                -Action { Restore-CodexRtlPatch }
+                -Action { Restore-CodexPlusPatch }
         }
         default {
             Write-Warn "Unknown action: $ActionId"

@@ -1,7 +1,7 @@
-﻿# HELPER FUNCTIONS
+# HELPER FUNCTIONS
 # -----------------------------------------------------------------------------
 # Persistent log for Codex Plus operations.
-$global:PatchLogFile = Join-Path $env:ProgramData "CodexRtlFix\patch.log"
+$global:PatchLogFile = Join-Path $env:ProgramData "CodexPlusFix\patch.log"
 
 function Write-LogToFile($level, $msg) {
     try {

@@ -1,17 +1,17 @@
-function Get-CodexRtlStateRoot {
+function Get-CodexPlusStateRoot {
     Join-Path $env:LOCALAPPDATA 'Codex Plus'
 }
 
-function Get-CodexRtlRuntimeRoot {
-    Join-Path (Get-CodexRtlStateRoot) 'runtime'
+function Get-CodexPlusRuntimeRoot {
+    Join-Path (Get-CodexPlusStateRoot) 'runtime'
 }
 
-function Get-CodexRtlStatePath {
-    Join-Path (Get-CodexRtlStateRoot) 'state.json'
+function Get-CodexPlusStatePath {
+    Join-Path (Get-CodexPlusStateRoot) 'state.json'
 }
 
-function Get-CodexRtlWorkingDirectory {
-    $root = Get-CodexRtlStateRoot
+function Get-CodexPlusWorkingDirectory {
+    $root = Get-CodexPlusStateRoot
     if (-not (Test-Path -LiteralPath $root)) {
         New-Item -ItemType Directory -Force -Path $root | Out-Null
     }
@@ -40,7 +40,7 @@ function Get-CodexLauncherIdentity {
 function Get-CodexPlusUserDataDirectory {
     param([AllowEmptyString()][string]$LauncherKey)
 
-    $profileRoot = Join-Path (Get-CodexRtlStateRoot) 'profile'
+    $profileRoot = Join-Path (Get-CodexPlusStateRoot) 'profile'
     # Codex owns the cross-window state only when all Plus windows use the
     # same Electron profile. LauncherKey remains an instance identity for
     # logging and manager calls, but must not split the Codex storage again.
@@ -54,7 +54,7 @@ function Get-CodexPlusUserDataDirectory {
 function Get-CodexPlusAgentUserDataDirectory {
     param([Parameter(Mandatory)][string]$AgentKey)
 
-    $profileRoot = Join-Path (Get-CodexRtlStateRoot) 'profile'
+    $profileRoot = Join-Path (Get-CodexPlusStateRoot) 'profile'
     $safeKey = [regex]::Replace($AgentKey, '[^a-zA-Z0-9._-]', '_')
     $profilePath = Join-Path $profileRoot ("agent-{0}" -f $safeKey)
     if (-not (Test-Path -LiteralPath $profilePath)) {
@@ -73,8 +73,8 @@ function Get-CodexPlusSharedManagerKey {
     'shared'
 }
 
-function Read-CodexRtlState {
-    $path = Get-CodexRtlStatePath
+function Read-CodexPlusState {
+    $path = Get-CodexPlusStatePath
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try {
         $state = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
@@ -91,7 +91,7 @@ function Read-CodexRtlState {
             PackageVersion = $state.PackageVersion
             InstallLocation = $state.InstallLocation
             AppExe = $state.AppExe
-            RuntimeRoot = if ($state.RuntimeRoot) { $state.RuntimeRoot } else { Get-CodexRtlRuntimeRoot }
+            RuntimeRoot = if ($state.RuntimeRoot) { $state.RuntimeRoot } else { Get-CodexPlusRuntimeRoot }
             LauncherScriptPath = if ($state.LauncherScriptPath) { $state.LauncherScriptPath } else { Get-CodexPlusLauncherScriptPath }
             HebrewReplyEnabled = if ($state.PSObject.Properties.Name -contains 'HebrewReplyEnabled') {
                 [bool]$state.HebrewReplyEnabled
@@ -110,20 +110,20 @@ function Read-CodexRtlState {
     }
 }
 
-function Save-CodexRtlState {
+function Save-CodexPlusState {
     param([Parameter(Mandatory)]$State)
 
-    $root = Get-CodexRtlStateRoot
+    $root = Get-CodexPlusStateRoot
     if (-not (Test-Path -LiteralPath $root)) {
         New-Item -ItemType Directory -Force -Path $root | Out-Null
     }
-    $State | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Get-CodexRtlStatePath) -Encoding UTF8
+    $State | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Get-CodexPlusStatePath) -Encoding UTF8
 }
 
-function New-CodexRtlState {
+function New-CodexPlusState {
     param(
         [Parameter(Mandatory)]$InstallInfo,
-        [int]$Port = (Get-CodexRtlDefaultPort),
+        [int]$Port = (Get-CodexPlusDefaultPort),
         [bool]$HebrewReplyEnabled = $true,
         [object[]]$ShortcutBackups = @(),
         [string[]]$OwnedArtifacts = @()
@@ -140,7 +140,7 @@ function New-CodexRtlState {
         PackageVersion = $InstallInfo.PackageVersion
         InstallLocation = $InstallInfo.InstallLocation
         AppExe = $InstallInfo.AppExe
-        RuntimeRoot = Get-CodexRtlRuntimeRoot
+        RuntimeRoot = Get-CodexPlusRuntimeRoot
         LauncherScriptPath = Get-CodexPlusLauncherScriptPath
         HebrewReplyEnabled = $HebrewReplyEnabled
         ShortcutBackups = @($ShortcutBackups)

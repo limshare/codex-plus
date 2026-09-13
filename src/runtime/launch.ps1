@@ -1,4 +1,4 @@
-function Get-CodexRtlDefaultPort {
+function Get-CodexPlusDefaultPort {
     18317
 }
 
@@ -176,12 +176,12 @@ function Show-CodexLaunchSplash {
 
         $injectionReady = $false
         try {
-            $state = Read-CodexRtlState
+            $state = Read-CodexPlusState
             $statePreferredPort = if ($state -and $state.Port) { [int]$state.Port } else { 0 }
             $port = if ($PreferredPort -gt 0) {
                 $PreferredPort
             } else {
-                Get-CodexRtlLaunchPort -PreferredPort $statePreferredPort -LauncherKey $LauncherKey
+                Get-CodexPlusLaunchPort -PreferredPort $statePreferredPort -LauncherKey $LauncherKey
             }
             if ($port -gt 0) {
                 $injectionReady = Wait-CodexPlusManagerInstanceInjection -LauncherKey $LauncherKey -Port $port -TimeoutMilliseconds 250
@@ -219,17 +219,17 @@ function Test-TcpPortAvailable {
     }
 }
 
-function Get-CodexRtlAvailablePort {
+function Get-CodexPlusAvailablePort {
     param([int]$StartPort = 0)
 
-    $start = if ($StartPort -gt 0) { $StartPort } else { Get-CodexRtlDefaultPort }
+    $start = if ($StartPort -gt 0) { $StartPort } else { Get-CodexPlusDefaultPort }
     for ($port = $start; $port -lt ($start + 50); $port++) {
         if (Test-TcpPortAvailable -Port $port) { return $port }
     }
     return $start
 }
 
-function New-CodexRtlLaunchArguments {
+function New-CodexPlusLaunchArguments {
     param(
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
@@ -256,7 +256,7 @@ function New-CodexRtlLaunchArguments {
     return $args
 }
 
-function Join-CodexRtlProcessArguments {
+function Join-CodexPlusProcessArguments {
     param([string[]]$Arguments)
 
     $quoted = @()
@@ -296,7 +296,7 @@ function Test-CodexProcessIsBrowserProcess {
     return -not ([string]$Process.CommandLine -match '(^|\s)--type=')
 }
 
-function Normalize-CodexRtlMatchPath {
+function Normalize-CodexPlusMatchPath {
     param([AllowEmptyString()][string]$Path)
 
     if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
@@ -321,7 +321,7 @@ function Get-CodexProcessUserDataDirectory {
     } else {
         $match.Groups[3].Value
     }
-    return (Normalize-CodexRtlMatchPath -Path $value)
+    return (Normalize-CodexPlusMatchPath -Path $value)
 }
 
 function Get-CodexProcessWindowTitleOrdinal {
@@ -337,7 +337,7 @@ function Get-CodexProcessWindowTitleOrdinal {
 function Test-CodexProcessIsCodexPlusManaged {
     param([Parameter(Mandatory)]$Process)
 
-    $profileRoot = Normalize-CodexRtlMatchPath -Path (Join-Path (Get-CodexRtlStateRoot) 'profile')
+    $profileRoot = Normalize-CodexPlusMatchPath -Path (Join-Path (Get-CodexPlusStateRoot) 'profile')
     $processUserDataDir = Get-CodexProcessUserDataDirectory -Process $Process
     if (-not $profileRoot -or -not $processUserDataDir) {
         return $false
@@ -2331,7 +2331,7 @@ function Test-CodexProcessMatchesCodexPlusInstance {
         return $false
     }
 
-    $expectedUserDataDir = Normalize-CodexRtlMatchPath -Path (Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey)
+    $expectedUserDataDir = Normalize-CodexPlusMatchPath -Path (Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey)
     if ($expectedUserDataDir) {
         return (Get-CodexProcessUserDataDirectory -Process $Process) -eq $expectedUserDataDir
     }
@@ -2606,13 +2606,13 @@ public static class CodexPlusNativeProcesses {
     }
 }
 
-function Get-CodexRtlLaunchPort {
+function Get-CodexPlusLaunchPort {
     param(
         [int]$PreferredPort = 0,
         [AllowEmptyString()][string]$LauncherKey
     )
 
-    $port = if ($PreferredPort -gt 0) { $PreferredPort } else { Get-CodexRtlDefaultPort }
+    $port = if ($PreferredPort -gt 0) { $PreferredPort } else { Get-CodexPlusDefaultPort }
     $matchingProcesses = @(
         Get-CodexDesktopProcesses | Where-Object {
             Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $port -LauncherKey $LauncherKey
@@ -2626,7 +2626,7 @@ function Get-CodexRtlLaunchPort {
         return $port
     }
     if (Test-TcpPortAvailable -Port $port) { return $port }
-    return (Get-CodexRtlAvailablePort -StartPort ($port + 1))
+    return (Get-CodexPlusAvailablePort -StartPort ($port + 1))
 }
 
 function Stop-CodexDesktopProcesses {
@@ -2755,8 +2755,8 @@ function Start-CodexWithRtlDebug {
         [switch]$StartMinimized
     )
 
-    $argList = Join-CodexRtlProcessArguments -Arguments (New-CodexRtlLaunchArguments -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $WindowTitleOrdinal -UserDataDirectory $UserDataDirectory)
-    $workingDir = Get-CodexRtlWorkingDirectory
+    $argList = Join-CodexPlusProcessArguments -Arguments (New-CodexPlusLaunchArguments -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $WindowTitleOrdinal -UserDataDirectory $UserDataDirectory)
+    $workingDir = Get-CodexPlusWorkingDirectory
     $userDataDir = if ([string]::IsNullOrWhiteSpace($UserDataDirectory)) {
         Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey
     } else {
@@ -3101,7 +3101,7 @@ function Wait-CodexInstanceDebugPort {
         Start-Sleep -Milliseconds 500
     }
 
-    return (Get-CodexRtlLaunchPort -PreferredPort $PreferredPort -LauncherKey $LauncherKey)
+    return (Get-CodexPlusLaunchPort -PreferredPort $PreferredPort -LauncherKey $LauncherKey)
 }
 
 function New-CodexCdpCommand {
@@ -3161,7 +3161,7 @@ function Invoke-CodexCdpCommand {
     }
 }
 
-function Invoke-CodexRtlInjectionForTarget {
+function Invoke-CodexPlusInjectionForTarget {
     param(
         [Parameter(Mandatory)]$Target,
         [Parameter(Mandatory)][string]$Payload,
@@ -3224,7 +3224,7 @@ function Invoke-CodexPlusInjection {
                 continue
             }
 
-            Invoke-CodexRtlInjectionForTarget -Target $target -Payload $payload
+            Invoke-CodexPlusInjectionForTarget -Target $target -Payload $payload
             if ($targetId) {
                 $script:CodexPlusInjectedTargetIds[$targetId] = $true
             }

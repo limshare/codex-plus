@@ -11,11 +11,11 @@ function Get-CodexPlusManagerIdentity {
 }
 
 function Get-CodexPlusManagerLogPath {
-    Join-Path (Get-CodexRtlRuntimeRoot) 'manager.log'
+    Join-Path (Get-CodexPlusRuntimeRoot) 'manager.log'
 }
 
 function Get-CodexPlusManagerPreviousLogPath {
-    Join-Path (Get-CodexRtlRuntimeRoot) 'manager.log.old'
+    Join-Path (Get-CodexPlusRuntimeRoot) 'manager.log.old'
 }
 
 function Rotate-CodexPlusManagerLog {
@@ -54,7 +54,7 @@ function Rotate-CodexPlusManagerLog {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.11.12'
+    '2026.09.12.1'
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -217,8 +217,8 @@ function Wait-CodexPlusManagerInstanceInjection {
 }
 
 function Get-CodexPlusGlobalManagerProcesses {
-    $scriptPath = Get-CodexRtlPatchScriptPath
-    $runtimeScriptPath = Join-Path (Get-CodexRtlRuntimeRoot) 'patch.ps1'
+    $scriptPath = Get-CodexPlusPatchScriptPath
+    $runtimeScriptPath = Join-Path (Get-CodexPlusRuntimeRoot) 'patch.ps1'
     $normalizedScriptPaths = @(
         $scriptPath
         $runtimeScriptPath
@@ -316,7 +316,7 @@ function Ensure-CodexPlusGlobalManager {
         Start-Sleep -Milliseconds 200
     }
 
-    $scriptPath = Get-CodexRtlPatchScriptPath
+    $scriptPath = Get-CodexPlusPatchScriptPath
     $arguments = @(
         '-NoProfile',
         '-ExecutionPolicy', 'Bypass',
@@ -402,7 +402,7 @@ function Start-CodexPlusGlobalManager {
         try { $ownsMutex = $mutex.WaitOne(0, $false) } catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
         if (-not $ownsMutex) { return }
 
-        $runtimeRoot = Get-CodexRtlRuntimeRoot
+        $runtimeRoot = Get-CodexPlusRuntimeRoot
         $logPath = Get-CodexPlusManagerLogPath
         $healthPath = Join-Path $runtimeRoot 'manager-health.json'
         $previousHealth = $null
@@ -623,7 +623,7 @@ function Start-CodexPlusGlobalManager {
             if (-not (Test-CodexProcessIsBrowserProcess -Process $Process)) {
                 return $false
             }
-            $expectedUserDataDir = Normalize-CodexRtlMatchPath -Path $Instance.UserDataDirectory
+            $expectedUserDataDir = Normalize-CodexPlusMatchPath -Path $Instance.UserDataDirectory
             if ($expectedUserDataDir) {
                 return (Get-CodexProcessUserDataDirectory -Process $Process) -eq $expectedUserDataDir
             }
@@ -681,7 +681,7 @@ function Start-CodexPlusGlobalManager {
         function Get-ManagerProcessTreeDiagnostics {
             param([Parameter(Mandatory)]$Instance)
 
-            $expectedUserDataDir = Normalize-CodexRtlMatchPath -Path $Instance.UserDataDirectory
+            $expectedUserDataDir = Normalize-CodexPlusMatchPath -Path $Instance.UserDataDirectory
             return @(
                 Get-CodexDesktopProcesses | Where-Object {
                     $commandLine = ([string]$_.CommandLine).Replace('/', '\').ToLowerInvariant()
@@ -1002,7 +1002,7 @@ try {
         title = ''
         webSocketDebuggerUrl = "ws://127.0.0.1:$Port/devtools/page/$TargetId"
     }
-    Invoke-CodexRtlInjectionForTarget -Target $target -Payload $Payload
+    Invoke-CodexPlusInjectionForTarget -Target $target -Payload $Payload
 } catch {
     $errorMessage = $_.Exception.Message
 } finally {
@@ -1259,7 +1259,7 @@ try {
     $script:CodexPlusWindowOrdinalCandidates = $Instance.WindowOrdinalCandidates
     $script:CodexPlusProjectWindowOrder = @($Instance.ProjectWindowOrder)
 
-    $expectedUserDataDir = Normalize-CodexRtlMatchPath -Path $Instance.UserDataDirectory
+    $expectedUserDataDir = Normalize-CodexPlusMatchPath -Path $Instance.UserDataDirectory
     $matching = @(Get-CodexDesktopProcesses | Where-Object {
         if (-not (Test-CodexProcessIsBrowserProcess -Process $_)) { return $false }
         if ($expectedUserDataDir) {

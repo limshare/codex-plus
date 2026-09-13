@@ -1,4 +1,4 @@
-function Get-CodexRtlPayloadPlan {
+function Get-CodexPlusPayloadPlan {
     @'
 (function () {
   if (window.__CODEX_PLUS_RTL_PLAN && window.__CODEX_PLUS_RTL_PLAN.observer) {

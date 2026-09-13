@@ -1,4 +1,4 @@
-function Install-CodexRtlPatch {
+function Install-CodexPlusPatch {
     param(
         [ValidateSet('on', 'off')]
         [string]$HebrewReply = 'on'
@@ -9,17 +9,17 @@ function Install-CodexRtlPatch {
         throw 'Codex Desktop was not found.'
     }
 
-    $sourceRoot = if ($PSScriptRoot) { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) } else { Split-Path -Parent (Get-CodexRtlPatchScriptPath) }
-    $runtimeRoot = Install-CodexRtlRuntimeFiles -SourceRoot $sourceRoot
+    $sourceRoot = if ($PSScriptRoot) { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) } else { Split-Path -Parent (Get-CodexPlusPatchScriptPath) }
+    $runtimeRoot = Install-CodexPlusRuntimeFiles -SourceRoot $sourceRoot
     $runtimePatchScript = Join-Path $runtimeRoot 'patch.ps1'
 
-    $existingState = Read-CodexRtlState
+    $existingState = Read-CodexPlusState
     $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State $existingState
     Set-CodexPlusAgentLanguageConfig -Enabled $hebrewReplyEnabled | Out-Null
     $preferredPort = if ($existingState -and $existingState.Port) { [int]$existingState.Port } else { 0 }
-    $port = Get-CodexRtlLaunchPort -PreferredPort $preferredPort
-    Install-CodexRtlLauncherScript -PatchScriptPath $runtimePatchScript | Out-Null
-    Remove-CodexRtlOwnedShortcut -ShortcutPath (Get-CodexRtlShortcutPath) | Out-Null
+    $port = Get-CodexPlusLaunchPort -PreferredPort $preferredPort
+    Install-CodexPlusLauncherScript -PatchScriptPath $runtimePatchScript | Out-Null
+    Remove-CodexPlusOwnedShortcut -ShortcutPath (Get-CodexPlusShortcutPath) | Out-Null
 
     $ownedArtifacts = @()
     $shortcutInventory = @(Get-CodexShortcutInventory)
@@ -46,18 +46,18 @@ function Install-CodexRtlPatch {
     }
 
     try {
-        $startMenuShortcutSpec = New-CodexLauncherShortcutSpec -ShortcutPath (Get-CodexRtlShortcutPath) -InstallInfo $installInfo
+        $startMenuShortcutSpec = New-CodexLauncherShortcutSpec -ShortcutPath (Get-CodexPlusShortcutPath) -InstallInfo $installInfo
         if (Install-CodexStartMenuRtlShortcut -Spec $startMenuShortcutSpec) {
-            $ownedArtifacts += Get-CodexRtlShortcutPath
+            $ownedArtifacts += Get-CodexPlusShortcutPath
             $createdOrRefreshedCount++
         }
     } catch {
-        Write-Warn "Codex Plus Start Menu shortcut creation skipped for $(Get-CodexRtlShortcutPath): $($_.Exception.Message)"
+        Write-Warn "Codex Plus Start Menu shortcut creation skipped for $(Get-CodexPlusShortcutPath): $($_.Exception.Message)"
     }
 
     try {
         $desktopShortcutPath = Join-Path $env:USERPROFILE 'Desktop\Codex Plus.lnk'
-        if (-not (Test-Path -LiteralPath $desktopShortcutPath) -or (Test-CodexRtlOwnedShortcut -ShortcutPath $desktopShortcutPath)) {
+        if (-not (Test-Path -LiteralPath $desktopShortcutPath) -or (Test-CodexPlusOwnedShortcut -ShortcutPath $desktopShortcutPath)) {
             $desktopSpec = New-CodexLauncherShortcutSpec -ShortcutPath $desktopShortcutPath -InstallInfo $installInfo
             New-CodexLauncherShortcut -ShortcutPath $desktopShortcutPath -Spec $desktopSpec
             $ownedArtifacts += $desktopShortcutPath
@@ -67,13 +67,13 @@ function Install-CodexRtlPatch {
         Write-Warn "Codex Plus Desktop shortcut creation skipped for $env:USERPROFILE\Desktop\Codex Plus.lnk: $($_.Exception.Message)"
     }
 
-    $state = New-CodexRtlState `
+    $state = New-CodexPlusState `
         -InstallInfo $installInfo `
         -Port $port `
         -HebrewReplyEnabled $hebrewReplyEnabled `
         -ShortcutBackups @() `
         -OwnedArtifacts $ownedArtifacts
-    Save-CodexRtlState -State $state
+    Save-CodexPlusState -State $state
 
     Write-Host "Codex Plus launcher installed." -ForegroundColor Green
     Write-Host "Created or refreshed $createdOrRefreshedCount Codex Plus shortcut(s)." -ForegroundColor Green
@@ -82,8 +82,8 @@ function Install-CodexRtlPatch {
     Write-Host "Launch Codex using a Codex Plus shortcut." -ForegroundColor Green
 }
 
-function Restore-CodexRtlPatch {
-    $state = Read-CodexRtlState
+function Restore-CodexPlusPatch {
+    $state = Read-CodexPlusState
     $patchedRunningProcess = $null
     $restoreAppExe = $null
     if ($state -and $state.Port) {
@@ -112,12 +112,12 @@ function Restore-CodexRtlPatch {
 
     $ownedArtifacts = if ($state -and $state.OwnedArtifacts) { @($state.OwnedArtifacts) } else { @() }
     if ($ownedArtifacts.Count -eq 0) {
-        $ownedArtifacts = @((Get-CodexRtlShortcutPath))
+        $ownedArtifacts = @((Get-CodexPlusShortcutPath))
     }
     $removedOwnedShortcutCount = 0
     foreach ($ownedArtifact in $ownedArtifacts) {
         $existedBeforeRemoval = Test-Path -LiteralPath $ownedArtifact
-        Remove-CodexRtlOwnedShortcut -ShortcutPath $ownedArtifact | Out-Null
+        Remove-CodexPlusOwnedShortcut -ShortcutPath $ownedArtifact | Out-Null
         if ($existedBeforeRemoval -and (-not (Test-Path -LiteralPath $ownedArtifact))) {
             $removedOwnedShortcutCount += 1
         }
@@ -128,7 +128,7 @@ function Restore-CodexRtlPatch {
         Remove-Item -LiteralPath $launcherScriptPath -Force
     }
 
-    $statePath = Get-CodexRtlStatePath
+    $statePath = Get-CodexPlusStatePath
     if (Test-Path -LiteralPath $statePath) {
         Remove-Item -LiteralPath $statePath -Force
     }
@@ -147,7 +147,7 @@ function Restore-CodexRtlPatch {
     }
 }
 
-function Launch-CodexRtl {
+function Launch-Codex {
     param(
         [AllowEmptyString()][string]$LauncherKey,
         [int]$PreferredPort = 0,
@@ -163,7 +163,7 @@ function Launch-CodexRtl {
     if ([string]::IsNullOrWhiteSpace($LauncherKey)) {
         $LauncherKey = $env:CODEX_PLUS_LAUNCHER_KEY
     }
-    $state = Read-CodexRtlState
+    $state = Read-CodexPlusState
     $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State $state
     Set-CodexPlusAgentLanguageConfig -Enabled $hebrewReplyEnabled | Out-Null
     $env:CODEX_HOME = Get-CodexPlusAgentHome
@@ -173,11 +173,11 @@ function Launch-CodexRtl {
     # it with the manager; otherwise a second shortcut launch can replace the
     # healthy shared instance and close its auto-kill Job Object.
     $portSeed = if ($PreferredPort -gt 0) { $PreferredPort } else { $statePreferredPort }
-    $port = Get-CodexRtlLaunchPort -PreferredPort $portSeed -LauncherKey $LauncherKey
+    $port = Get-CodexPlusLaunchPort -PreferredPort $portSeed -LauncherKey $LauncherKey
     if ($PreferredPort -le 0 -and ([string]::IsNullOrWhiteSpace($LauncherKey)) -and $state -and $state.Port -ne $port) {
         $state.Port = $port
         $state.UpdatedAt = [DateTimeOffset]::Now.ToString('o')
-        Save-CodexRtlState -State $state
+        Save-CodexPlusState -State $state
     }
     if (Invoke-CodexLaunchRecoveryCheck) {
         return
@@ -244,10 +244,10 @@ function Launch-CodexAgentWindow {
     }
 
     $agentKey = 'codex-agent-{0}' -f ([guid]::NewGuid().ToString('N'))
-    $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State (Read-CodexRtlState)
+    $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State (Read-CodexPlusState)
     Set-CodexPlusAgentLanguageConfig -Enabled $hebrewReplyEnabled | Out-Null
     $env:CODEX_HOME = Get-CodexPlusAgentHome
-    $port = Get-CodexRtlAvailablePort -StartPort ((Get-CodexRtlDefaultPort) + 1)
+    $port = Get-CodexPlusAvailablePort -StartPort ((Get-CodexPlusDefaultPort) + 1)
     $userDataDirectory = Get-CodexPlusAgentUserDataDirectory -AgentKey $agentKey
     $registration = Register-CodexPlusManagerInstance `
         -LauncherKey $agentKey `

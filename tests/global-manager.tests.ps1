@@ -17,7 +17,7 @@ $activeDashboardStartCommands = @($managerAst.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Start-ManagerDashboard'
 }, $true))
-$launcherSource = New-CodexRtlLauncherScriptContent -PatchScriptPath (Join-Path (Get-CodexRtlRuntimeRoot) 'patch.ps1')
+$launcherSource = New-CodexPlusLauncherScriptContent -PatchScriptPath (Join-Path (Get-CodexPlusRuntimeRoot) 'patch.ps1')
 $dashboardSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\dashboard-server.ps1')
 $launchSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\launch.ps1')
 
@@ -152,7 +152,7 @@ Assert-True ($managerSource.Contains('Stop-CodexPlusJobObject')) 'Manager should
 Assert-True (-not $launchSource.Contains('JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE')) 'Manager Job Objects must not kill live Codex windows when the manager handle closes.'
 Assert-True ($launchSource.Contains('CreateManagedJob')) 'Manager Job Objects should be explicitly terminated only when orphan cleanup confirms a kill.'
 Assert-True ($managerSource.Contains('manager-refresh-requested')) 'Manager refreshes should record the initiating client process.'
-Assert-True ($managerSource.Contains('$runtimeScriptPath = Join-Path (Get-CodexRtlRuntimeRoot) ''patch.ps1''')) 'Manager discovery should recognize the installed runtime when a launcher runs from the repository.'
+Assert-True ($managerSource.Contains('$runtimeScriptPath = Join-Path (Get-CodexPlusRuntimeRoot) ''patch.ps1''')) 'Manager discovery should recognize the installed runtime when a launcher runs from the repository.'
 Assert-True ($managerSource.Contains('$normalizedScriptPaths')) 'Manager discovery should match either the checked-in or installed runtime script path.'
 Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'instance-registration-reused'")) 'Manager should log when a shared registration reuses a healthy instance.'
 Assert-True ($managerSource.Contains('$existingProcessAlive')) 'Manager should preserve a shared instance while one of its assigned processes is alive.'
