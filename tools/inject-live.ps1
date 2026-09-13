@@ -5,6 +5,7 @@ param(
 )
 
 . (Join-Path $PSScriptRoot 'resolve-codex-plus-port.ps1')
+. (Join-Path $env:LOCALAPPDATA 'Codex Plus\runtime\patch.ps1') -SkipMain
 . 'C:\Users\Noam\AppData\Local\Codex Plus\runtime\src\codex\rtl-payload.ps1'
 . 'C:\Users\Noam\AppData\Local\Codex Plus\runtime\src\codex\context-badge.ps1'
 . 'C:\Users\Noam\AppData\Local\Codex Plus\runtime\src\codex\sidebar-paging.ps1'

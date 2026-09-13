@@ -16,6 +16,8 @@ function Get-CodexSidebarPagingPayload {
   const SOURCE_TEXT_ATTR = 'data-codex-plus-source-row-text';
   const SOURCE_PROJECT_ID_ATTR = 'data-codex-plus-source-project-id';
   const THREAD_PROJECT_TITLE_ATTR = 'data-codex-plus-thread-project-title';
+  const THREAD_PROJECT_MARKER_ATTR = 'data-codex-plus-thread-project-marker';
+  const THREAD_KIND_ATTR = 'data-codex-plus-thread-kind';
   const THREAD_BRANCH_ATTR = 'data-codex-plus-thread-branch';
   const NAVIGATION_PENDING_ATTR = 'data-codex-plus-thread-navigation-pending';
   const THREAD_SPINNER_ATTR = 'data-codex-plus-thread-spinner';
@@ -53,6 +55,9 @@ function Get-CodexSidebarPagingPayload {
   const PROJECT_THREADS_HIDDEN_ATTR = 'data-codex-plus-project-threads-hidden';
   const PROJECTS_SECTION_COLLAPSED_ATTR = 'data-codex-plus-projects-section-collapsed';
   const PROJECTS_LIST_HIDDEN_ATTR = 'data-codex-plus-projects-list-hidden';
+  const SIDEBAR_EXPANSION_STORAGE_KEY = 'codexPlusSidebarExpansionStateV1';
+  const SIDEBAR_EXPANSION_RESTORE_DELAYS_MS = [0, 100, 500, 1500, 3000, 6000, 10000];
+  const SIDEBAR_EXPANSION_PERSIST_DELAY_MS = 400;
   const MARK_ALL_READ_ACTION = 'mark-all-read';
   const BUTTON_CLASS = 'border-token-border no-drag cursor-interaction flex items-center gap-1 border whitespace-nowrap select-none focus:outline-none disabled:cursor-not-allowed disabled:opacity-40 rounded-full text-token-muted-foreground enabled:hover:bg-transparent data-[state=open]:bg-transparent hover:text-token-foreground border-transparent px-2 py-0.5 text-sm leading-[18px] text-token-description-foreground hover:text-token-foreground -ml-[9px]';
   const LEGACY_TIMESTAMP_SUFFIX_SELECTOR = 'span[aria-hidden="true"].pointer-events-none.select-none.whitespace-nowrap.text-token-description-foreground';
@@ -95,6 +100,11 @@ function Get-CodexSidebarPagingPayload {
   const projectsSectionSuppressedThreadIds = new Set();
   let projectsSectionExpansionSuppressed = false;
   let reconciliationCache = null;
+  let sidebarExpansionRestoreStarted = false;
+  let sidebarExpansionRestoreInProgress = false;
+  let sidebarExpansionRestoreTimer = 0;
+  const sidebarExpansionRestoreClicks = new Map();
+  const sidebarExpansionRestoreCancelledKeys = new Set();
 
   const SECTION_SPECS = [
     { key: 'threads', title: 'Recents', minVisibleCount: 3, synthetic: true },
@@ -104,6 +114,204 @@ function Get-CodexSidebarPagingPayload {
 
   function normalizeText(text) {
     return String(text || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function createEmptySidebarExpansionState() {
+    return { version: 1, sections: {}, projects: {} };
+  }
+
+  function readSidebarExpansionState() {
+    const fallback = createEmptySidebarExpansionState();
+    try {
+      const parsed = JSON.parse(localStorage.getItem(SIDEBAR_EXPANSION_STORAGE_KEY) || 'null');
+      if (!parsed || typeof parsed !== 'object') return fallback;
+      const sections = parsed.sections && typeof parsed.sections === 'object'
+        ? parsed.sections
+        : {};
+      const projects = parsed.projects && typeof parsed.projects === 'object'
+        ? parsed.projects
+        : {};
+      return { version: 1, sections: { ...sections }, projects: { ...projects } };
+    } catch {
+      return fallback;
+    }
+  }
+
+  function writeSidebarExpansionState(state) {
+    try {
+      localStorage.setItem(SIDEBAR_EXPANSION_STORAGE_KEY, JSON.stringify(state));
+    } catch {}
+  }
+
+  function getStoredSidebarSectionExpansion(sectionKey) {
+    const value = readSidebarExpansionState().sections[sectionKey];
+    return typeof value === 'boolean' ? value : null;
+  }
+
+  function saveSidebarSectionExpansion(sectionKey, expanded) {
+    if (!sectionKey || typeof expanded !== 'boolean') return;
+    const state = readSidebarExpansionState();
+    if (state.sections[sectionKey] === expanded) return;
+    state.sections[sectionKey] = expanded;
+    writeSidebarExpansionState(state);
+  }
+
+  function saveSidebarProjectExpansion(projectId, expanded) {
+    const normalizedProjectId = normalizeProjectId(projectId);
+    if (!normalizedProjectId || typeof expanded !== 'boolean') return;
+    const state = readSidebarExpansionState();
+    if (state.projects[normalizedProjectId] === expanded) return;
+    state.projects[normalizedProjectId] = expanded;
+    writeSidebarExpansionState(state);
+  }
+
+  function getSidebarSectionKeyForToggle(toggle) {
+    if (!toggle) return '';
+    if (toggle.closest('[' + SYNTHETIC_SECTION_ATTR + '="threads"]')) return 'threads';
+
+    const section = toggle.closest('[data-app-action-sidebar-section]');
+    const heading = normalizeText(
+      section?.getAttribute('data-app-action-sidebar-section-heading')
+      || toggle.querySelector('span')?.textContent
+      || toggle.textContent
+    ).toLowerCase();
+    if (!heading) return '';
+    if (heading === 'pinned') return 'pinned';
+    if (heading === 'projects') return 'projects';
+    if (heading === 'recents' || heading === 'tasks' || heading === 'chats') return 'tasks';
+    return heading.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  }
+
+  function getSidebarSectionToggleExpanded(toggle) {
+    if (!toggle) return null;
+    const section = toggle.closest('[data-app-action-sidebar-section]');
+    const collapsed = section?.getAttribute('data-app-action-sidebar-section-collapsed');
+    if (collapsed === 'true') return false;
+    if (collapsed === 'false') return true;
+    const ariaExpanded = toggle.getAttribute('aria-expanded');
+    return ariaExpanded === 'true' ? true : ariaExpanded === 'false' ? false : null;
+  }
+
+  function findSidebarSectionToggle(sectionKey) {
+    return Array.from(document.querySelectorAll('[data-app-action-sidebar-section-toggle]'))
+      .find((toggle) => getSidebarSectionKeyForToggle(toggle) === sectionKey) || null;
+  }
+
+  function getSidebarProjectExpanded(projectRow) {
+    if (!projectRow) return null;
+    const ariaExpanded = projectRow.getAttribute('aria-expanded');
+    if (ariaExpanded === 'true') return true;
+    if (ariaExpanded === 'false') return false;
+    const collapsed = projectRow.getAttribute('data-app-action-sidebar-project-collapsed');
+    return collapsed === 'true' ? false : collapsed === 'false' ? true : null;
+  }
+
+  function findSidebarProjectRow(projectId) {
+    const normalizedProjectId = normalizeProjectId(projectId);
+    if (!normalizedProjectId) return null;
+    return Array.from(document.querySelectorAll('[data-app-action-sidebar-project-row]'))
+      .find((row) => normalizeProjectId(getProjectIdForRow(row)) === normalizedProjectId) || null;
+  }
+
+  function persistSidebarExpansionAfterNativeClick(target) {
+    if (sidebarExpansionRestoreInProgress) return;
+    const sectionToggle = target?.closest?.('[data-app-action-sidebar-section-toggle]');
+    if (sectionToggle) {
+      const sectionKey = getSidebarSectionKeyForToggle(sectionToggle);
+      if (sectionKey) {
+        sidebarExpansionRestoreCancelledKeys.add('section:' + sectionKey);
+        window.setTimeout(() => {
+          if (sidebarExpansionRestoreInProgress) return;
+          const currentToggle = findSidebarSectionToggle(sectionKey) || sectionToggle;
+          saveSidebarSectionExpansion(sectionKey, getSidebarSectionToggleExpanded(currentToggle));
+        }, SIDEBAR_EXPANSION_PERSIST_DELAY_MS);
+      }
+      return;
+    }
+
+    const projectRow = target?.closest?.('[data-app-action-sidebar-project-row]');
+    if (!projectRow || target.closest?.('button, a, [role="menuitem"]')) return;
+    const projectId = getProjectIdForRow(projectRow);
+    const normalizedProjectId = normalizeProjectId(projectId);
+    if (!normalizedProjectId) return;
+    sidebarExpansionRestoreCancelledKeys.add('project:' + normalizedProjectId);
+    window.setTimeout(() => {
+      if (sidebarExpansionRestoreInProgress) return;
+      saveSidebarProjectExpansion(projectId, getSidebarProjectExpanded(findSidebarProjectRow(projectId) || projectRow));
+    }, SIDEBAR_EXPANSION_PERSIST_DELAY_MS);
+  }
+
+  function installSidebarExpansionPersistence() {
+    if (document.__codexPlusSidebarExpansionPersistenceInstalled) return;
+    document.__codexPlusSidebarExpansionPersistenceInstalled = true;
+    document.addEventListener('click', (event) => {
+      persistSidebarExpansionAfterNativeClick(event.target);
+    }, true);
+  }
+
+  function applyStoredSyntheticSectionExpansion(shell, sectionKey) {
+    const storedExpanded = getStoredSidebarSectionExpansion(sectionKey);
+    if (storedExpanded === null || !shell) return;
+    shell.setAttribute(COLLAPSED_ATTR, storedExpanded ? 'false' : 'true');
+  }
+
+  function restoreSidebarExpansionState() {
+    const state = readSidebarExpansionState();
+    const pendingKeys = [];
+    sidebarExpansionRestoreInProgress = true;
+    try {
+      for (const [sectionKey, desiredExpanded] of Object.entries(state.sections)) {
+        if (typeof desiredExpanded !== 'boolean' || sidebarExpansionRestoreCancelledKeys.has('section:' + sectionKey)) continue;
+        const toggle = findSidebarSectionToggle(sectionKey);
+        if (!toggle) {
+          pendingKeys.push('section:' + sectionKey);
+          continue;
+        }
+        const currentExpanded = getSidebarSectionToggleExpanded(toggle);
+        if (currentExpanded === null || currentExpanded === desiredExpanded) continue;
+        const restoreKey = 'section:' + sectionKey;
+        const previousClick = sidebarExpansionRestoreClicks.get(restoreKey);
+        if (!previousClick || previousClick.element !== toggle) {
+          sidebarExpansionRestoreClicks.set(restoreKey, { element: toggle, at: Date.now() });
+          toggle.click();
+        }
+        pendingKeys.push(restoreKey);
+      }
+
+      for (const [projectId, desiredExpanded] of Object.entries(state.projects)) {
+        if (typeof desiredExpanded !== 'boolean' || sidebarExpansionRestoreCancelledKeys.has('project:' + projectId)) continue;
+        const projectRow = findSidebarProjectRow(projectId);
+        if (!projectRow) {
+          pendingKeys.push('project:' + projectId);
+          continue;
+        }
+        const currentExpanded = getSidebarProjectExpanded(projectRow);
+        if (currentExpanded === null || currentExpanded === desiredExpanded) continue;
+        const restoreKey = 'project:' + projectId;
+        const previousClick = sidebarExpansionRestoreClicks.get(restoreKey);
+        if (!previousClick || previousClick.element !== projectRow) {
+          sidebarExpansionRestoreClicks.set(restoreKey, { element: projectRow, at: Date.now() });
+          projectRow.click();
+        }
+        pendingKeys.push(restoreKey);
+      }
+    } finally {
+      sidebarExpansionRestoreInProgress = false;
+    }
+    return pendingKeys.length === 0;
+  }
+
+  function startSidebarExpansionRestore() {
+    if (sidebarExpansionRestoreStarted) return;
+    sidebarExpansionRestoreStarted = true;
+    let attempt = 0;
+    const run = () => {
+      sidebarExpansionRestoreTimer = 0;
+      if (restoreSidebarExpansionState() || attempt >= SIDEBAR_EXPANSION_RESTORE_DELAYS_MS.length - 1) return;
+      attempt += 1;
+      sidebarExpansionRestoreTimer = window.setTimeout(run, SIDEBAR_EXPANSION_RESTORE_DELAYS_MS[attempt]);
+    };
+    sidebarExpansionRestoreTimer = window.setTimeout(run, SIDEBAR_EXPANSION_RESTORE_DELAYS_MS[0]);
   }
 
   function getReconciliationValue(key, createValue) {
@@ -3037,13 +3245,48 @@ function Get-CodexSidebarPagingPayload {
     return projectTitle;
   }
 
+  function formatProjectThreadLabel(title, projectTitle) {
+    const normalizedTitle = normalizeText(title);
+    const normalizedProjectTitle = normalizeText(projectTitle);
+    if (!normalizedTitle || !normalizedProjectTitle) return normalizedTitle;
+    const projectMarker = ' (' + normalizedProjectTitle + ')';
+    // Reconciliation can call this more than once for the same row. Remove a
+    // previously rendered marker before positioning it, so labels never become
+    // `(project) (project)` after a refresh.
+    const titleWithoutProjectMarker = normalizedTitle.split(projectMarker).join('').replace(/\s+/g, ' ').trim();
+
+    return titleWithoutProjectMarker + ' (' + normalizedProjectTitle + ')';
+  }
+
+  function hasMixedHebrewEnglishText(text) {
+    const value = normalizeText(text);
+    return /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/.test(value)
+      && /[A-Za-z]/.test(value);
+  }
+
+  function stripThreadProjectMarker(label, projectTitle) {
+    let value = normalizeText(label);
+    const normalizedProjectTitle = normalizeText(projectTitle);
+    if (normalizedProjectTitle) {
+      value = value.split(' (' + normalizedProjectTitle + ')').join('');
+    }
+    return value
+      .replace(/\s+\((?:en|he) (?:start|end) [^)]+\)/g, '')
+      .replace(/\s+\(task\)$/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   function formatThreadLabel(row, kind, projectTitle, updatedMs) {
     const title = getThreadBaseLabel(row);
     if (!title) return '';
 
     if (isNativePinnedThreadRow(row)) {
       const pinnedProjectTitle = normalizeText(projectTitle) || getProjectTitleForThreadRow(row);
-      if (pinnedProjectTitle) return title + ' (' + pinnedProjectTitle + ')';
+      if (pinnedProjectTitle && hasMixedHebrewEnglishText(title)) {
+        return formatProjectThreadLabel(title, pinnedProjectTitle);
+      }
+      if (pinnedProjectTitle) return title;
       return title + ' (task)';
     }
 
@@ -3053,12 +3296,12 @@ function Get-CodexSidebarPagingPayload {
   function formatThreadLabelFromCatalog(entry) {
     const title = normalizeText(entry?.displayTitle || entry?.title);
     if (!title) return '';
-    if (entry?.kind === 'project') {
+    const projectTitle = normalizeText(entry?.projectTitle);
+    if (projectTitle) {
       if (projectWindowContext) return title;
-      const projectTitle = normalizeText(entry?.projectTitle) || 'project';
-      return title + ' (' + projectTitle + ')';
+      return formatProjectThreadLabel(title, projectTitle);
     }
-    return title + ' (task)';
+    return entry?.kind === 'project' ? title : title + ' (task)';
   }
 
   function isPlaceholderThreadTitle(title) {
@@ -3080,17 +3323,29 @@ function Get-CodexSidebarPagingPayload {
       : (row.querySelector('[data-app-action-sidebar-project-row]') || row);
     const titleElement = getThreadTitleElement(labelRow);
     const nextBaseLabel = normalizeText(baseLabel || stripThreadTimestampSuffix(label || getThreadBaseLabel(row)));
-    const renderedBaseLabel = normalizeText(displayBaseLabel || nextBaseLabel);
+    const projectTitle = normalizeText(row.getAttribute(THREAD_PROJECT_TITLE_ATTR));
+    const requestedBaseLabel = normalizeText(displayBaseLabel || nextBaseLabel);
+    const renderedBaseLabel = stripThreadProjectMarker(requestedBaseLabel, projectTitle);
+    const isTasksList = titleElement?.closest('[role="list"]')?.getAttribute('aria-label') === 'Tasks';
+    const isTaskThread = row.getAttribute(THREAD_KIND_ATTR) === 'task';
+    const markerText = isTaskThread
+      ? '(task)'
+      : projectTitle
+      ? '(' + projectTitle + ')'
+      : (/(^|\s)\(task\)(?:\s|$)/.test(normalizeText(label))
+        || /(^|\s)\(task\)$/.test(requestedBaseLabel)
+        || isTasksList ? '(task)' : '');
     const timestampMs = Number((updatedMs ?? getThreadTimestampMsForRow(row)) || 0);
     const nextTimestampLabel = formatThreadModifiedTime(timestampMs);
-    const nextLabel = appendThreadTimestampToLabel(nextBaseLabel, timestampMs);
+    const nextLabel = appendThreadTimestampToLabel(renderedBaseLabel, timestampMs);
     const hideTimestamp = shouldHideThreadTimestamp(labelRow);
-    const renderedLabel = hideTimestamp ? nextBaseLabel : nextLabel;
+    const renderedLabel = hideTimestamp ? renderedBaseLabel : nextLabel;
     const currentLabel = normalizeText(textOf(titleElement) || textOf(labelRow));
     const legacyTimestampSpan = labelRow.querySelector(LEGACY_TIMESTAMP_SUFFIX_SELECTOR);
+    const hasProjectMarkerElement = Boolean(titleElement?.parentElement?.querySelector('[' + THREAD_PROJECT_MARKER_ATTR + ']'));
 
-    if (nextBaseLabel && row.getAttribute(THREAD_BASE_LABEL_ATTR) !== nextBaseLabel) {
-      row.setAttribute(THREAD_BASE_LABEL_ATTR, nextBaseLabel);
+    if (renderedBaseLabel && row.getAttribute(THREAD_BASE_LABEL_ATTR) !== renderedBaseLabel) {
+      row.setAttribute(THREAD_BASE_LABEL_ATTR, renderedBaseLabel);
     }
     if (row.getAttribute(THREAD_TIMESTAMP_ATTR) !== nextTimestampLabel) {
       row.setAttribute(THREAD_TIMESTAMP_ATTR, nextTimestampLabel);
@@ -3152,8 +3407,22 @@ function Get-CodexSidebarPagingPayload {
       titleElement.style.boxSizing = 'border-box';
       titleElement.style.paddingRight = nextTimestampLabel ? THREAD_TIMESTAMP_GUTTER : '';
 
-      if (titleElement.textContent !== renderedBaseLabel) {
-        titleElement.textContent = renderedBaseLabel;
+      for (const existingMarker of Array.from(titleHost?.querySelectorAll('[' + THREAD_PROJECT_MARKER_ATTR + ']') || [])) {
+        existingMarker.remove();
+      }
+      titleElement.textContent = renderedBaseLabel;
+      let markerElement = null;
+      if (markerText && titleHost) {
+        markerElement = labelRow.ownerDocument.createElement('span');
+        markerElement.setAttribute(THREAD_PROJECT_MARKER_ATTR, 'true');
+        markerElement.className = 'whitespace-nowrap';
+        titleElement.appendChild(labelRow.ownerDocument.createTextNode(' '));
+        titleElement.appendChild(markerElement);
+        markerElement.textContent = markerText;
+        markerElement.style.direction = 'ltr';
+        markerElement.style.unicodeBidi = 'isolate';
+        markerElement.style.whiteSpace = 'nowrap';
+        markerElement.style.display = 'inline';
       }
       for (const timestampSpan of Array.from(labelRow.querySelectorAll(LEGACY_TIMESTAMP_SUFFIX_SELECTOR))) {
         timestampSpan.remove();
@@ -3161,7 +3430,7 @@ function Get-CodexSidebarPagingPayload {
       return;
     }
 
-    if (currentLabel === renderedLabel && !legacyTimestampSpan) return;
+    if (currentLabel === renderedLabel && !legacyTimestampSpan && (!markerText || hasProjectMarkerElement)) return;
 
     const directTextNode = Array.from(labelRow.childNodes).find((node) => node.nodeType === Node.TEXT_NODE && normalizeText(node.nodeValue));
     if (directTextNode) {
@@ -3893,9 +4162,21 @@ function Get-CodexSidebarPagingPayload {
     const title = document.createElement('span');
     title.setAttribute('data-thread-title', 'true');
     title.className = 'min-w-0 select-none text-fade-truncate flex-1 text-token-foreground';
-    title.textContent = label;
+    const isTaskLabel = /\s\(task\)$/.test(normalizeText(label));
+    title.textContent = isTaskLabel ? normalizeText(label).replace(/\s+\(task\)$/, '') : label;
 
     inner.appendChild(title);
+    if (isTaskLabel) {
+      const taskMarker = document.createElement('span');
+      taskMarker.setAttribute(THREAD_PROJECT_MARKER_ATTR, 'true');
+      taskMarker.className = 'whitespace-nowrap';
+      taskMarker.textContent = '(task)';
+      taskMarker.style.direction = 'ltr';
+      taskMarker.style.unicodeBidi = 'isolate';
+      taskMarker.style.whiteSpace = 'nowrap';
+      title.appendChild(document.createTextNode(' '));
+      title.appendChild(taskMarker);
+    }
     outer.appendChild(inner);
     button.appendChild(outer);
     row.appendChild(button);
@@ -3994,8 +4275,10 @@ function Get-CodexSidebarPagingPayload {
       // owned by that project. Only Codex's explicit project-group membership
       // establishes project ownership; cwd is a display-name fallback after
       // ownership has already been established.
+      // Tasks can run from a project checkout without explicit project-group
+      // membership. They still need the project name in synthetic Recents.
       const projectTitle = getProjectTitleFromGroup(projectGroup)
-        || (projectGroup ? projectTitleMap.get(cwd) : '')
+        || projectTitleMap.get(cwd)
         || '';
       const kind = projectGroup ? 'project' : 'task';
       const isPinned = nativePinnedThreadIds.has(id);
@@ -4121,10 +4404,14 @@ function Get-CodexSidebarPagingPayload {
       clone.setAttribute(SYNTHETIC_ROW_ATTR, 'threads');
       clone.setAttribute(THREAD_UPDATED_ATTR, String(entry.lastModifiedMs));
       clone.setAttribute(THREAD_SOURCE_TEMPLATE_ATTR, sourceRow ? threadId : 'fallback');
+      clone.setAttribute(THREAD_KIND_ATTR, entry.kind || 'task');
       if (entry.projectTitle) clone.setAttribute(THREAD_PROJECT_TITLE_ATTR, entry.projectTitle);
       if (entry.branch) clone.setAttribute(THREAD_BRANCH_ATTR, entry.branch);
+      // Reapply the display label for existing synthetic rows too. Otherwise
+      // a row created before the project-title formatter was available keeps
+      // its old bidi ordering indefinitely.
+      setThreadLabel(clone, label, stripThreadTimestampSuffix(label), entry.lastModifiedMs);
       if (!existingRow) {
-        setThreadLabel(clone, label, stripThreadTimestampSuffix(label), entry.lastModifiedMs);
         wireSyntheticThreadRow(clone, entry.sourceListLabel || 'Tasks', entry.sourceRowText || entry.title, entry.projectId);
       }
       threadRows.push({
@@ -4145,7 +4432,7 @@ function Get-CodexSidebarPagingPayload {
     let sectionContainer = shell.querySelector('[' + THREADS_CONTAINER_ATTR + ']');
     listElement = shell.querySelector('[' + SYNTHETIC_LIST_ATTR + ']');
     const threadsHeadingLabel = projectWindowContext
-      ? 'Recents (' + projectWindowContext.name + ')'
+      ? formatProjectThreadLabel('Recents', projectWindowContext.name)
       : 'Recents';
     let headerButton = header?.querySelector('button[data-app-action-sidebar-section-toggle]') || header?.querySelector('button') || null;
 
@@ -4180,6 +4467,8 @@ function Get-CodexSidebarPagingPayload {
       shell.appendChild(sectionContainer);
     }
 
+    applyStoredSyntheticSectionExpansion(shell, 'threads');
+
     header.style.display = 'flex';
     header.style.alignItems = 'center';
     header.style.gap = '4px';
@@ -4212,12 +4501,13 @@ function Get-CodexSidebarPagingPayload {
     const collapseButton = shell.querySelector('[' + ACTION_ATTR + '="collapse-list"]');
     if (collapseButton && sectionContainer) {
       const collapsed = sectionContainer.hidden || shell.getAttribute(COLLAPSED_ATTR) === 'true';
-      syncThreadToggleButton(collapseButton, collapsed, projectWindowContext ? 'Recents (' + projectWindowContext.name + ')' : 'Recents');
+      syncThreadToggleButton(collapseButton, collapsed, projectWindowContext ? formatProjectThreadLabel('Recents', projectWindowContext.name) : 'Recents');
       bindSingleActivation(collapseButton, (event) => {
         const nextCollapsed = !sectionContainer.hidden;
         sectionContainer.hidden = nextCollapsed;
         shell.setAttribute(COLLAPSED_ATTR, nextCollapsed ? 'true' : 'false');
-        syncThreadToggleButton(collapseButton, nextCollapsed, projectWindowContext ? 'Recents (' + projectWindowContext.name + ')' : 'Recents');
+        saveSidebarSectionExpansion('threads', !nextCollapsed);
+        syncThreadToggleButton(collapseButton, nextCollapsed, projectWindowContext ? formatProjectThreadLabel('Recents', projectWindowContext.name) : 'Recents');
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
@@ -4226,6 +4516,20 @@ function Get-CodexSidebarPagingPayload {
 
     if (shell.parentElement !== projectsShell.parentElement || shell.nextSibling !== projectsShell) {
       projectsShell.parentElement.insertBefore(shell, projectsShell);
+    }
+
+    // Recents is rendered immediately before the native Projects section. Keep
+    // its heading on the same visual start edge and preserve the same section
+    // spacing used by Projects before the following sidebar section.
+    const projectHeadingStyle = getComputedStyle(projectsHeading);
+    const projectShellStyle = getComputedStyle(projectsShell);
+    const headingOffset = projectsHeading.getBoundingClientRect().left
+      - projectsShell.getBoundingClientRect().left;
+    shell.style.paddingInlineStart = Math.max(0, headingOffset) + 'px';
+    shell.style.marginBottom = projectShellStyle.marginBottom;
+    shell.style.paddingBottom = projectShellStyle.paddingBottom;
+    if (projectHeadingStyle.marginBottom !== '0px') {
+      header.style.marginBottom = projectHeadingStyle.marginBottom;
     }
 
     return listElement;
@@ -4499,6 +4803,7 @@ function Get-CodexSidebarPagingPayload {
     disconnect();
     installProjectHoverGuard();
     installProjectThreadVisibilityGuard();
+    installSidebarExpansionPersistence();
     try {
       applying = true;
       apply();
@@ -4513,6 +4818,7 @@ function Get-CodexSidebarPagingPayload {
         window.setTimeout(schedule, delayMs);
         window.setTimeout(alignAllProjectThreadLists, delayMs);
       }
+      startSidebarExpansionRestore();
     }
       if (THREAD_PRELOAD_ENABLED) {
         const beginStartupPreload = () => {
