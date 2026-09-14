@@ -66,6 +66,27 @@ CodexPlus-Setup.exe -ReplyLanguage Off
 
 ---
 
+### Installer Options (EXE & PowerShell)
+
+Both installers support the same options and run without configuration questions:
+
+| Option | Default | Effect |
+| :--- | :--- | :--- |
+| `-NoUpdate` | Automatic updates enabled | Saves automatic updates as disabled for subsequent shortcut launches. |
+| `-ReplyLanguage Hebrew` | Hebrew | Adds the Plus instruction to reply in Hebrew. |
+| `-ReplyLanguage Off` | — | Removes only the Plus language instruction; does not force English or remove your own rules. |
+
+```powershell
+.\CodexPlus-Setup.exe -NoUpdate
+.\CodexPlus-Setup.exe -ReplyLanguage Off
+.\CodexPlus-Setup.exe -NoUpdate -ReplyLanguage Off
+powershell.exe -ExecutionPolicy Bypass -File .\install.ps1 -NoUpdate -ReplyLanguage Off
+```
+
+For a local checkout, add `-LocalDev` to `install.ps1`. The packaged EXE uses its embedded files automatically.
+
+---
+
 ### Option 2: Download ZIP (No Git Required)
 
 1. Open **[github.com/limshare/codex-plus](https://github.com/limshare/codex-plus)**.

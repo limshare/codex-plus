@@ -161,8 +161,8 @@
                   {
                       "path":  "src/runtime/patching.ps1",
                       "target":  "src/runtime/patching.ps1",
-                      "size":  16010,
-                      "sha256":  "97d97511e8ee9143d4dc6bbf7a4210b95651160154f11167a2912233cbcbaa4d"
+                      "size":  16156,
+                      "sha256":  "993095d40f063e0bf7fa4f2a4b8897d61bd9993cfd3bf2f344bda409dc35673e"
                   },
                   {
                       "path":  "src/runtime/updater.ps1",

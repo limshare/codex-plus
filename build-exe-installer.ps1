@@ -5,7 +5,7 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 if ([string]::IsNullOrWhiteSpace($OutputPath)) { $OutputPath = Join-Path $root 'dist\CodexPlus-Setup.exe' }
 $stage = Join-Path $env:TEMP ("codex-plus-ps2exe-" + [guid]::NewGuid().ToString('N'))
 $wrapper = Join-Path $stage 'setup-wrapper.ps1'
-$files = @('install.ps1','patch.ps1') + @(Get-ChildItem (Join-Path $root 'src') -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length + 1) })
+$files = @('install.ps1','patch.ps1','runtime-manifest.json') + @(Get-ChildItem (Join-Path $root 'src') -Recurse -File | ForEach-Object { $_.FullName.Substring($root.Length + 1) })
 try {
   New-Item -ItemType Directory -Force $stage | Out-Null
   $payload = foreach ($relative in $files) {
@@ -15,6 +15,7 @@ try {
   }
   @"
 param(
+  [ValidateSet('Hebrew', 'Off')]
   [string]`$ReplyLanguage = 'Hebrew',
   [switch]`$NoUpdate
 )

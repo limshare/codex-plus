@@ -174,6 +174,10 @@ function Launch-Codex {
     $state = Read-CodexPlusState
     $replyLanguageEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $ReplyLanguage -State $state
     Set-CodexPlusAgentLanguageConfig -Enabled $replyLanguageEnabled | Out-Null
+    if ($state -and $ReplyLanguage) {
+        $state.ReplyLanguageEnabled = $replyLanguageEnabled
+        Save-CodexPlusState -State $state
+    }
     $env:CODEX_HOME = Get-CodexPlusAgentHome
     $statePreferredPort = if ($state -and $state.Port) { [int]$state.Port } else { 0 }
     # A desktop shortcut supplies a fresh candidate port on every invocation.
