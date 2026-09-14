@@ -1,14 +1,23 @@
-function Get-CodexPlusPayload {
-    @'
-(function () {
-  const usageStatusStyle = document.createElement('style');
-  usageStatusStyle.id = 'codex-plus-hide-usage-status-css';
-  usageStatusStyle.textContent = 'section[role="status"]:has(button[aria-label="Usage details"]){display:none!important}';
-  (document.head || document.documentElement).appendChild(usageStatusStyle);
+function Get-CodexPlusRtlPayloadVersion {
+    '2026.09.13.11'
+}
 
-  if (window.__CODEX_RTL_FIX_CODEX && window.__CODEX_RTL_FIX_CODEX.observer) {
+function Get-CodexPlusPayload {
+    $payload = @'
+(function () {
+  const RTL_PAYLOAD_VERSION = '__CODEX_PLUS_RTL_PAYLOAD_VERSION__';
+  const existingEngine = window.__CODEX_RTL_FIX_CODEX;
+  if (existingEngine?.observer && existingEngine.version === RTL_PAYLOAD_VERSION) {
     return;
   }
+  if (existingEngine?.observer) {
+    try { existingEngine.stop?.(); } catch (error) { }
+  }
+
+  const usageStatusStyle = (document.getElementById?.('codex-plus-hide-usage-status-css')) || document.createElement('style');
+  usageStatusStyle.id = 'codex-plus-hide-usage-status-css';
+  usageStatusStyle.textContent = 'section[role="status"]:has(button[aria-label="Usage details"]){display:none!important}';
+  if (!usageStatusStyle.isConnected) (document.head || document.documentElement).appendChild(usageStatusStyle);
 
   const CONVERSATION_SELECTOR = '[data-thread-find-target="conversation"]';
   const USER_BUBBLE_SELECTOR = '[data-user-message-bubble="true"]';
@@ -76,9 +85,7 @@ function Get-CodexPlusPayload {
     '[contenteditable="false"]',
     '.cm-editor',
     '.monaco-editor',
-    '[data-language]',
-    '[class*="code"]',
-    '[class*="Code"]'
+    '[data-language]'
   ].join(',');
 
   const LEFT_EDGE_SIDEBAR_GUARD_KEY = '__CODEX_PLUS_LEFT_EDGE_SIDEBAR_GUARD';
@@ -141,6 +148,8 @@ function Get-CodexPlusPayload {
   }
 
   const MIXED_LTR_TAIL_ATTRIBUTE = 'data-codex-rtl-ltr-tail';
+  const MIXED_LTR_TAIL_CONTAINER_ATTRIBUTE = 'data-codex-rtl-ltr-tail-container';
+  const mixedLtrTailContainerOriginalDir = new WeakMap();
 
   function shouldSkipElement(element) {
     return Boolean(element.closest(SKIP_SELECTOR));
@@ -281,7 +290,28 @@ function Get-CodexPlusPayload {
       if (!parent) continue;
       while (wrapper.firstChild) parent.insertBefore(wrapper.firstChild, wrapper);
       wrapper.remove();
+      if (parent.matches?.('bdi') && !parent.querySelector('[' + MIXED_LTR_TAIL_ATTRIBUTE + '="true"]')) {
+        restoreMixedLtrTailContainer(parent);
+      }
     }
+  }
+
+  function markMixedLtrTailContainer(container) {
+    if (!container?.matches?.('bdi')) return;
+    if (!container.hasAttribute(MIXED_LTR_TAIL_CONTAINER_ATTRIBUTE)) {
+      mixedLtrTailContainerOriginalDir.set(container, container.getAttribute('dir'));
+      container.setAttribute(MIXED_LTR_TAIL_CONTAINER_ATTRIBUTE, 'rtl');
+    }
+    if (container.getAttribute('dir') !== 'rtl') container.setAttribute('dir', 'rtl');
+  }
+
+  function restoreMixedLtrTailContainer(container) {
+    if (!container?.hasAttribute?.(MIXED_LTR_TAIL_CONTAINER_ATTRIBUTE)) return;
+    const originalDir = mixedLtrTailContainerOriginalDir.get(container);
+    if (originalDir === null || originalDir === undefined) container.removeAttribute('dir');
+    else container.setAttribute('dir', originalDir);
+    container.removeAttribute(MIXED_LTR_TAIL_CONTAINER_ATTRIBUTE);
+    mixedLtrTailContainerOriginalDir.delete(container);
   }
 
   function getTrailingTextNode(root) {
@@ -291,6 +321,7 @@ function Get-CodexPlusPayload {
     while (current) {
       const parent = current.parentElement;
       if (current.textContent?.trim()
+          && /[A-Za-z]/u.test(current.textContent)
           && parent
           && !parent.closest(SKIP_SELECTOR)
           && !parent.closest('[' + MIXED_LTR_TAIL_ATTRIBUTE + '="true"]')) {
@@ -309,14 +340,37 @@ function Get-CodexPlusPayload {
       if (existing) unwrapMixedLtrTails(element);
       return;
     }
-    if (existing) return;
+    if (existing) {
+      // A previous payload version wrapped the terminal punctuation inside
+      // the LTR span. Unwrap that stale shape so the new layout can split the
+      // word from its punctuation without changing the visible text.
+      if (/[.!?,;:)\]}]+$/u.test(existing.textContent || '')) {
+        unwrapMixedLtrTails(element);
+      } else {
+        markMixedLtrTailContainer(existing.parentElement?.closest('bdi'));
+        return;
+      }
+    }
 
     const textNode = getTrailingTextNode(element);
     if (!textNode) return;
-    const match = /[A-Za-z][A-Za-z0-9._/?#:@%+~=-]*[.!?,;:)\]}]*(?=\s*$)/u.exec(textNode.textContent || '');
-    if (!match || match.index <= 0) return;
+    // Codex can leave a trailing bidi formatting mark after punctuation.
+    // Keep that mark outside the LTR word wrapper while still recognizing the
+    // visible terminal punctuation as the end of the mixed sentence.
+    const match = /[A-Za-z][A-Za-z0-9._/?#:@%+~=-]*[.!?,;:)\]}]*(?=[\s\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]*$)/u.exec(textNode.textContent || '');
+    if (!match) return;
 
-    const tail = textNode.splitText(match.index);
+    const fullTail = match[0];
+    const punctuationMatch = /[.!?,;:)\]}]+$/u.exec(fullTail);
+    const punctuation = punctuationMatch?.[0] || '';
+    const wordText = punctuation ? fullTail.slice(0, -punctuation.length) : fullTail;
+    if (!wordText) return;
+
+    const tail = match.index > 0 ? textNode.splitText(match.index) : textNode;
+    if (wordText.length < (tail.textContent || '').length) {
+      tail.splitText(wordText.length);
+    }
+    markMixedLtrTailContainer(tail.parentElement?.closest('bdi'));
     const wrapper = element.ownerDocument.createElement('span');
     wrapper.setAttribute(MIXED_LTR_TAIL_ATTRIBUTE, 'true');
     wrapper.setAttribute('dir', 'ltr');
@@ -328,6 +382,83 @@ function Get-CodexPlusPayload {
   function applyProseDirection(element) {
     ensureMixedLtrTail(element);
     applyBlockDirection(element, classifyProseDirection(element));
+  }
+
+  function runRtlSelfCheck() {
+    const sample = 'נוסף מרווח תחת Recents בהתאם למרווח של Projects.';
+    const mount = document.body || document.documentElement;
+    const result = {
+      ok: false,
+      textPreserved: false,
+      listRtl: false,
+      itemRtl: false,
+      proseRtl: false,
+      tailLtr: false,
+      orderedMarker: false,
+      punctuationAfterTail: false,
+      checkedAt: new Date().toISOString()
+    };
+    if (!mount) {
+      window.__CODEX_RTL_FIX_CODEX_SELF_CHECK = result;
+      return result;
+    }
+
+    const probe = document.createElement('div');
+    probe.setAttribute('data-codex-rtl-self-check', 'true');
+    probe.style.cssText = 'position:fixed;left:-10000px;top:-10000px;width:1200px;visibility:hidden;';
+    probe.innerHTML = '<ol class="list-decimal"><li>נוסף מרווח תחת Recents בהתאם למרווח של <bdi>Projects.</bdi></li></ol>';
+    mount.appendChild(probe);
+    try {
+      const list = probe.querySelector('ol');
+      const item = probe.querySelector('li');
+      const probeBdi = probe.querySelector('bdi');
+      if (probeBdi?.firstChild?.textContent === 'Projects.') {
+        probeBdi.firstChild.splitText('Projects'.length);
+      }
+      processLists(probe);
+      const prose = item;
+      const tail = prose.querySelector('[' + MIXED_LTR_TAIL_ATTRIBUTE + '="true"]');
+      const tailText = tail?.firstChild;
+      const tailContainer = tail?.parentElement?.closest('bdi');
+      const punctuationText = tail?.nextSibling;
+      const word = 'Projects';
+      const wordStart = tailText ? (tailText.textContent || '').indexOf(word) : -1;
+      const wordRange = tailText && wordStart >= 0 ? document.createRange() : null;
+      const periodRange = punctuationText?.textContent === '.' ? document.createRange() : null;
+      if (wordRange) {
+        wordRange.setStart(tailText, wordStart);
+        wordRange.setEnd(tailText, wordStart + word.length);
+      }
+      if (periodRange) {
+        periodRange.setStart(punctuationText, 0);
+        periodRange.setEnd(punctuationText, punctuationText.textContent.length);
+      }
+      const wordRect = wordRange?.getBoundingClientRect();
+      const periodRect = periodRange?.getBoundingClientRect();
+      result.textPreserved = prose.textContent === sample;
+      result.listRtl = list?.getAttribute('dir') === 'rtl'
+        && getComputedStyle(list).direction === 'rtl';
+      result.itemRtl = item?.getAttribute('dir') === 'rtl'
+        && getComputedStyle(item).direction === 'rtl';
+      result.proseRtl = prose.getAttribute('dir') === 'rtl'
+        && getComputedStyle(prose).direction === 'rtl';
+      result.tailLtr = tail?.getAttribute('dir') === 'ltr'
+        && getComputedStyle(tail).unicodeBidi === 'isolate'
+        && tail.textContent === word
+        && tailContainer?.getAttribute('dir') === 'rtl';
+      result.orderedMarker = getComputedStyle(list).listStyleType !== 'none';
+      result.punctuationAfterTail = Boolean(wordRect && periodRect
+        && periodRect.right <= wordRect.left + 0.5);
+      result.ok = result.textPreserved && result.listRtl && result.itemRtl
+        && result.proseRtl && result.tailLtr && result.orderedMarker
+        && result.punctuationAfterTail;
+    } catch (error) {
+      result.error = String(error?.message || error);
+    } finally {
+      probe.remove();
+    }
+    window.__CODEX_RTL_FIX_CODEX_SELF_CHECK = result;
+    return result;
   }
 
   function applyDirection(element, direction) {
@@ -636,9 +767,8 @@ function Get-CodexPlusPayload {
   const observe = () => {
     if (observing || !document.documentElement) return;
     observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['dir', 'contenteditable', 'data-thread-title'],
       childList: true,
+      characterData: true,
       subtree: true
     });
     observing = true;
@@ -682,6 +812,8 @@ function Get-CodexPlusPayload {
     disconnect();
     installLeftEdgeSidebarGuard();
     apply();
+    const selfCheck = runRtlSelfCheck();
+    if (!selfCheck.ok) console.warn('[Codex Plus] RTL self-check failed', selfCheck);
     observe();
   }
 
@@ -691,11 +823,13 @@ function Get-CodexPlusPayload {
   }
 
   window.__CODEX_RTL_FIX_CODEX = {
+    version: RTL_PAYLOAD_VERSION,
     apply,
     start,
     stop,
     observer,
-    classifyDirection
+    classifyDirection,
+    selfCheck: runRtlSelfCheck
   };
 
   if (document.readyState === 'loading') {
@@ -705,6 +839,7 @@ function Get-CodexPlusPayload {
   }
 })();
 '@
+    $payload.Replace('__CODEX_PLUS_RTL_PAYLOAD_VERSION__', (Get-CodexPlusRtlPayloadVersion))
 }
 
 function Get-CodexPlusPayloadBundle {

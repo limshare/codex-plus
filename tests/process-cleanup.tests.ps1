@@ -20,20 +20,20 @@ try {
     $mockAppExe = 'C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\ChatGPT.exe'
     $script:MockCodexProcesses = @(
         [pscustomobject]@{
-            ProcessId = 101
+            ProcessId = 301
             ParentProcessId = 1
             ExecutablePath = $mockAppExe
             CommandLine = '"C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\ChatGPT.exe" --remote-debugging-port=18420 --remote-debugging-address=127.0.0.1 --user-data-dir="{0}"' -f $profile
         },
         [pscustomobject]@{
-            ProcessId = 102
-            ParentProcessId = 101
+            ProcessId = 302
+            ParentProcessId = 301
             ExecutablePath = $mockAppExe
             CommandLine = '"C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\ChatGPT.exe" --type=renderer'
         },
         [pscustomobject]@{
-            ProcessId = 103
-            ParentProcessId = 102
+            ProcessId = 303
+            ParentProcessId = 302
             ExecutablePath = $mockAppExe
             CommandLine = '"C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\ChatGPT.exe" --type=utility'
         },
@@ -48,6 +48,33 @@ try {
             ParentProcessId = 201
             ExecutablePath = $mockAppExe
             CommandLine = '"C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\ChatGPT.exe" --type=renderer'
+        },
+        [pscustomobject]@{
+            ProcessId = 203
+            ParentProcessId = 1
+            ExecutablePath = $mockAppExe
+            CommandLine = '"C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\ChatGPT.exe" --remote-debugging-port=18420 --remote-debugging-address=127.0.0.1 --user-data-dir="C:\Other\CodexSamePort"'
+        },
+        [pscustomobject]@{
+            ProcessId = 204
+            ParentProcessId = 203
+            ExecutablePath = $mockAppExe
+            CommandLine = '"C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\ChatGPT.exe" --type=renderer'
+        },
+        [pscustomobject]@{
+            # PID 101 was recorded for an older target profile, but has been
+            # reused by a different profile. A stale PID hint must not widen
+            # cleanup to this unrelated process tree.
+            ProcessId = 101
+            ParentProcessId = 1
+            ExecutablePath = $mockAppExe
+            CommandLine = '"C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\ChatGPT.exe" --remote-debugging-port=18420 --remote-debugging-address=127.0.0.1 --user-data-dir="C:\Other\CodexReusedPid"'
+        },
+        [pscustomobject]@{
+            ProcessId = 205
+            ParentProcessId = 101
+            ExecutablePath = $mockAppExe
+            CommandLine = '"C:\Program Files\WindowsApps\OpenAI.Codex_fake\app\ChatGPT.exe" --type=renderer'
         }
     )
 
@@ -60,8 +87,44 @@ try {
         $script:StoppedProcesses += $Id
     }
 
-    Stop-CodexDesktopProcesses -Port 18420 -LauncherKey $launcherKey -CurrentInstanceOnly -KnownProcessIds @(101)
-    Assert-Equal @(103, 102, 101) $script:StoppedProcesses 'Cleanup should stop the Plus process tree from descendants to root.'
+    Stop-CodexDesktopProcesses -Port 18420 -LauncherKey $launcherKey -CurrentInstanceOnly -KnownProcessIds @(301)
+    Assert-Equal @(303, 302, 301) $script:StoppedProcesses 'Cleanup should stop only the matching Plus process tree and reject a reused root PID.'
+    if ($script:StoppedProcesses -contains 203 -or $script:StoppedProcesses -contains 204) {
+        throw 'Cleanup must not stop a different Codex profile even when it uses the same debug port.'
+    }
+
+    # Agent cleanup must resolve the isolated agent profile rather than the
+    # shared user profile.  A shared browser on the same port is still an
+    # unrelated process and must remain untouched.
+    $agentKey = 'codex-agent-cleanup-test'
+    $agentProfile = Get-CodexPlusAgentUserDataDirectory -AgentKey $agentKey
+    $sharedProfile = Get-CodexPlusUserDataDirectory
+    $script:MockCodexProcesses = @(
+        [pscustomobject]@{
+            ProcessId = 401
+            ParentProcessId = 1
+            ExecutablePath = $mockAppExe
+            CommandLine = '"C:\Fake\Codex.exe" --remote-debugging-port=18422 --remote-debugging-address=127.0.0.1 --user-data-dir="{0}"' -f $agentProfile
+        },
+        [pscustomobject]@{
+            ProcessId = 402
+            ParentProcessId = 1
+            ExecutablePath = $mockAppExe
+            CommandLine = '"C:\Fake\Codex.exe" --remote-debugging-port=18422 --remote-debugging-address=127.0.0.1 --user-data-dir="{0}"' -f $sharedProfile
+        },
+        [pscustomobject]@{
+            ProcessId = 403
+            ParentProcessId = 401
+            ExecutablePath = $mockAppExe
+            CommandLine = '"C:\Fake\Codex.exe" --type=renderer'
+        }
+    )
+    $script:StoppedProcesses = @()
+    Stop-CodexDesktopProcesses -Port 18422 -LauncherKey $agentKey -CurrentInstanceOnly -KnownProcessIds @(401)
+    Assert-Equal @(403, 401) $script:StoppedProcesses 'Agent cleanup should stop only the isolated agent process tree.'
+    if ($script:StoppedProcesses -contains 402) {
+        throw 'Agent cleanup must never stop the shared browser process.'
+    }
 
     # Test Job Object creation, process assignment, and termination
     $jobHandle = New-CodexPlusJobObject

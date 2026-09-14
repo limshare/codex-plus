@@ -238,6 +238,25 @@ function Launch-CodexAgentWindow {
         [string]$HebrewReply = ''
     )
 
+    # Port probing is not atomic: two agent launchers can both observe the
+    # same free port before either Chromium process has bound it. Serialize
+    # the complete agent startup (selection through renderer injection) so a
+    # new-port launch cannot race another agent and attach two managers to one
+    # browser endpoint. The mutex is per-user and is released on every path.
+    $portMutex = $null
+    $portMutexOwned = $false
+    try {
+        $sidToken = ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value).Replace('-', '_')
+        $portMutex = [Threading.Mutex]::new($false, "Local\CodexPlusAgentLaunch_$sidToken")
+        try {
+            $portMutexOwned = $portMutex.WaitOne([TimeSpan]::FromMinutes(3))
+        } catch [Threading.AbandonedMutexException] {
+            # The previous launcher exited while holding the startup gate; the
+            # port/profile scan below is authoritative, so safely take over.
+            $portMutexOwned = $true
+        }
+        if (-not $portMutexOwned) { throw 'Timed out waiting for another Codex agent launch to finish.' }
+
     $installInfo = Get-CodexInstallInfo
     if (-not $installInfo.PackageFound -or -not $installInfo.AppExe -or -not (Test-Path -LiteralPath $installInfo.AppExe)) {
         throw 'Codex Desktop was not found.'
@@ -255,6 +274,7 @@ function Launch-CodexAgentWindow {
         -Port $port `
         -UserDataDirectory $userDataDirectory
 
+    $managerRegistered = $true
     try {
         Start-CodexWithRtlDebug `
             -AppExe $installInfo.AppExe `
@@ -262,8 +282,32 @@ function Launch-CodexAgentWindow {
             -LauncherKey $agentKey `
             -UserDataDirectory $userDataDirectory `
             -StartMinimized
+
+        # Do not return a half-started agent window.  The caller receives the
+        # identity only after the manager has observed the renderer and the
+        # Plus payload has completed, which removes startup flicker on fresh
+        # debug ports and gives close logic a fully owned instance.
+        $startupTimeoutMilliseconds = 120000
+        if (-not (Wait-CodexPlusManagerInstanceTarget `
+                -LauncherKey $agentKey `
+                -ManagerKey $agentKey `
+                -Port $port `
+                -TimeoutMilliseconds $startupTimeoutMilliseconds)) {
+            throw "Codex agent renderer did not become ready on port $port."
+        }
+        if (-not (Wait-CodexPlusManagerInstanceInjection `
+                -LauncherKey $agentKey `
+                -ManagerKey $agentKey `
+                -Port $port `
+                -TimeoutMilliseconds $startupTimeoutMilliseconds)) {
+            throw "Codex agent RTL injection did not become ready on port $port."
+        }
     } catch {
-        Unregister-CodexPlusManagerInstance -LauncherKey $agentKey -ManagerKey $agentKey | Out-Null
+        try { if ($managerRegistered) { Unregister-CodexPlusManagerInstance -LauncherKey $agentKey -ManagerKey $agentKey | Out-Null } } catch { }
+        # If the manager pipe disappeared during startup, retain the same
+        # exact profile/port identity for a last-resort cleanup.  This cannot
+        # select the shared user window.
+        try { Stop-CodexDesktopProcesses -Port $port -LauncherKey $agentKey -CurrentInstanceOnly } catch { }
         throw
     }
 
@@ -274,5 +318,11 @@ function Launch-CodexAgentWindow {
         port = $port
         user_data_dir = $userDataDirectory
         instances = @($registration.instances)
+    }
+    } finally {
+        if ($portMutex -and $portMutexOwned) {
+            try { $portMutex.ReleaseMutex() } catch { }
+        }
+        if ($portMutex) { $portMutex.Dispose() }
     }
 }

@@ -1,27 +1,50 @@
 function Get-CodexPlusManagerIdentity {
+    param([AllowEmptyString()][string]$ManagerKey)
+
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $sid = [string]$identity.User.Value
     $safeSid = $sid.Replace('-', '_')
+    $resolvedKey = if ([string]::IsNullOrWhiteSpace($ManagerKey)) { Get-CodexPlusSharedManagerKey } else { $ManagerKey }
+    $safeManagerKey = [regex]::Replace($resolvedKey, '[^A-Za-z0-9._-]', '_')
+    $isShared = $resolvedKey -eq (Get-CodexPlusSharedManagerKey)
     [pscustomobject]@{
         Sid = $sid
-        PipeName = "CodexPlusManager_$safeSid"
-        MutexName = "Local\CodexPlusManager_$safeSid"
+        ManagerKey = $resolvedKey
+        SafeManagerKey = $safeManagerKey
+        PipeName = if ($isShared) { "CodexPlusManager_$safeSid" } else { "CodexPlusManager_${safeSid}_$safeManagerKey" }
+        MutexName = if ($isShared) { "Local\CodexPlusManager_$safeSid" } else { "Local\CodexPlusManager_${safeSid}_$safeManagerKey" }
         ProtocolVersion = 1
     }
 }
 
 function Get-CodexPlusManagerLogPath {
-    Join-Path (Get-CodexPlusRuntimeRoot) 'manager.log'
+    param([AllowEmptyString()][string]$ManagerKey)
+    $identity = Get-CodexPlusManagerIdentity -ManagerKey $ManagerKey
+    $name = if ($identity.ManagerKey -eq (Get-CodexPlusSharedManagerKey)) { 'manager.log' } else { "manager.$($identity.SafeManagerKey).log" }
+    Join-Path (Get-CodexPlusRuntimeRoot) $name
 }
 
 function Get-CodexPlusManagerPreviousLogPath {
-    Join-Path (Get-CodexPlusRuntimeRoot) 'manager.log.old'
+    param([AllowEmptyString()][string]$ManagerKey)
+    $identity = Get-CodexPlusManagerIdentity -ManagerKey $ManagerKey
+    $name = if ($identity.ManagerKey -eq (Get-CodexPlusSharedManagerKey)) { 'manager.log.old' } else { "manager.$($identity.SafeManagerKey).log.old" }
+    Join-Path (Get-CodexPlusRuntimeRoot) $name
+}
+
+function Get-CodexPlusManagerHealthPath {
+    param([AllowEmptyString()][string]$ManagerKey)
+    $identity = Get-CodexPlusManagerIdentity -ManagerKey $ManagerKey
+    $name = if ($identity.ManagerKey -eq (Get-CodexPlusSharedManagerKey)) { 'manager-health.json' } else { "manager-health.$($identity.SafeManagerKey).json" }
+    Join-Path (Get-CodexPlusRuntimeRoot) $name
 }
 
 function Rotate-CodexPlusManagerLog {
-    param([Parameter(Mandatory)][string]$LogPath)
+    param(
+        [Parameter(Mandatory)][string]$LogPath,
+        [AllowEmptyString()][string]$ManagerKey
+    )
 
-    $previousLogPath = Get-CodexPlusManagerPreviousLogPath
+    $previousLogPath = Get-CodexPlusManagerPreviousLogPath -ManagerKey $ManagerKey
     $result = [ordered]@{
         status = 'created'
         previous_log_path = $previousLogPath
@@ -54,7 +77,7 @@ function Rotate-CodexPlusManagerLog {
 }
 
 function Get-CodexPlusRuntimeVersion {
-    '2026.09.13.1'
+    Get-CodexPlusRtlPayloadVersion
 }
 
 function Get-CodexPlusRuntimeFingerprint {
@@ -100,10 +123,11 @@ function Get-CodexPlusRuntimeFingerprint {
 function Send-CodexPlusManagerCommand {
     param(
         [Parameter(Mandatory)][hashtable]$Command,
-        [int]$ConnectTimeoutMilliseconds = 750
+        [int]$ConnectTimeoutMilliseconds = 750,
+        [AllowEmptyString()][string]$ManagerKey
     )
 
-    $identity = Get-CodexPlusManagerIdentity
+    $identity = Get-CodexPlusManagerIdentity -ManagerKey $ManagerKey
     $pipe = [IO.Pipes.NamedPipeClientStream]::new(
         '.',
         $identity.PipeName,
@@ -129,17 +153,19 @@ function Send-CodexPlusManagerCommand {
 function Wait-CodexPlusManagerStatus {
     param(
         [int]$TimeoutMilliseconds = 1000,
-        [int]$ConnectTimeoutMilliseconds = 200
+        [int]$ConnectTimeoutMilliseconds = 200,
+        [AllowEmptyString()][string]$ManagerKey
     )
 
-    $identity = Get-CodexPlusManagerIdentity
+    $identity = Get-CodexPlusManagerIdentity -ManagerKey $ManagerKey
     $runtimeVersion = Get-CodexPlusRuntimeVersion
     $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $TimeoutMilliseconds))
     do {
         try {
             $status = Send-CodexPlusManagerCommand `
                 -Command @{ action = 'status' } `
-                -ConnectTimeoutMilliseconds $ConnectTimeoutMilliseconds
+                -ConnectTimeoutMilliseconds $ConnectTimeoutMilliseconds `
+                -ManagerKey $identity.ManagerKey
             if ($status.ok -and
                 [int]$status.protocol_version -eq $identity.ProtocolVersion -and
                 [string]$status.runtime_version -eq $runtimeVersion) {
@@ -154,22 +180,37 @@ function Wait-CodexPlusManagerStatus {
     return $null
 }
 
+function Resolve-CodexPlusManagerKey {
+    param(
+        [AllowEmptyString()][string]$LauncherKey,
+        [AllowEmptyString()][string]$ManagerKey
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($ManagerKey)) {
+        return $ManagerKey
+    }
+    if (Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey) {
+        return $LauncherKey
+    }
+    return Get-CodexPlusSharedManagerKey
+}
+
 function Wait-CodexPlusManagerInstanceTarget {
     param(
         [AllowEmptyString()][string]$LauncherKey,
         [Parameter(Mandatory)][int]$Port,
-        [int]$TimeoutMilliseconds = 12000,
+        [int]$TimeoutMilliseconds = 30000,
         [AllowEmptyString()][string]$ManagerKey
     )
 
-    $resolvedKey = if ([string]::IsNullOrWhiteSpace($ManagerKey)) {
-        Get-CodexPlusSharedManagerKey
-    } else {
-        $ManagerKey
-    }
+    # Launcher keys identify shortcut requests, while ManagerKey identifies
+    # the process/pipeline that owns them. Regular shortcuts all use the
+    # shared manager even when each shortcut has a different launcher key;
+    # agent launches deliberately use their own codex-agent-* manager key.
+    $resolvedKey = Resolve-CodexPlusManagerKey -LauncherKey $LauncherKey -ManagerKey $ManagerKey
     $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $TimeoutMilliseconds))
     do {
-        $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 500 -ConnectTimeoutMilliseconds 200
+        $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 500 -ConnectTimeoutMilliseconds 200 -ManagerKey $resolvedKey
         if ($status) {
             $instance = @($status.instances | Where-Object {
                 [string]$_.launcher_key -eq $resolvedKey -and [int]$_.port -eq $Port
@@ -193,14 +234,10 @@ function Wait-CodexPlusManagerInstanceInjection {
         [AllowEmptyString()][string]$ManagerKey
     )
 
-    $resolvedKey = if ([string]::IsNullOrWhiteSpace($ManagerKey)) {
-        Get-CodexPlusSharedManagerKey
-    } else {
-        $ManagerKey
-    }
+    $resolvedKey = Resolve-CodexPlusManagerKey -LauncherKey $LauncherKey -ManagerKey $ManagerKey
     $deadline = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(0, $TimeoutMilliseconds))
     do {
-        $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 500 -ConnectTimeoutMilliseconds 200
+        $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 500 -ConnectTimeoutMilliseconds 200 -ManagerKey $resolvedKey
         if ($status) {
             $instance = @($status.instances | Where-Object {
                 [string]$_.launcher_key -eq $resolvedKey -and [int]$_.port -eq $Port
@@ -217,9 +254,13 @@ function Wait-CodexPlusManagerInstanceInjection {
 }
 
 function Get-CodexPlusGlobalManagerProcesses {
+    param([AllowEmptyString()][string]$ManagerKey)
+
+    $identity = Get-CodexPlusManagerIdentity -ManagerKey $ManagerKey
     $scriptPath = Get-CodexPlusPatchScriptPath
     $runtimeScriptPath = Join-Path (Get-CodexPlusRuntimeRoot) 'patch.ps1'
     $managerExecutablePath = Get-CodexPlusManagerExecutablePath
+    $managerExecutableRoot = Join-Path (Get-CodexPlusRuntimeRoot) 'src\runtime'
     $normalizedScriptPaths = @(
         $scriptPath
         $runtimeScriptPath
@@ -229,11 +270,23 @@ function Get-CodexPlusGlobalManagerProcesses {
         Select-Object -Unique
     try {
         $managerExecutableName = [IO.Path]::GetFileName($managerExecutablePath)
+        $escapedManagerKey = [regex]::Escape($identity.ManagerKey)
+        $managerKeyPattern = "(?i)(?:^|\s)-ManagerKey(?:\s+|=)(?:`"$escapedManagerKey`"|'$escapedManagerKey'|$escapedManagerKey)(?:\s|$)"
         return @(
             Get-CimInstance Win32_Process -ErrorAction Stop |
                 Where-Object {
                     $process = $_
                     if ($process.ProcessId -eq $PID -or -not $process.CommandLine) { return $false }
+                    $hasRequestedManagerKey = $process.CommandLine -match $managerKeyPattern
+                    # A manager started by an older runtime may not carry a
+                    # manager key at all.  Its ownership is ambiguous (it may
+                    # be the shared manager or an old debug manager), so never
+                    # stop that process during automatic stale-manager
+                    # recovery.  Only an explicit exact key authorizes a
+                    # replacement; this protects unrelated windows during a
+                    # runtime upgrade.
+                    $matchesManagerKey = $hasRequestedManagerKey
+                    if (-not $matchesManagerKey) { return $false }
                     if ($process.Name -ieq 'powershell.exe') {
                         return ($process.CommandLine -like '*-StartGlobalManager*' -and
                             @($normalizedScriptPaths | Where-Object {
@@ -242,7 +295,7 @@ function Get-CodexPlusGlobalManagerProcesses {
                             }).Count -gt 0)
                     }
                     return ($process.Name -ieq $managerExecutableName -and
-                        $process.CommandLine.IndexOf([string]$managerExecutablePath, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+                        $process.CommandLine.IndexOf([string]$managerExecutableRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0)
                 }
         )
     } catch {
@@ -253,7 +306,8 @@ function Get-CodexPlusGlobalManagerProcesses {
 function Write-CodexPlusManagerClientLog {
     param(
         [Parameter(Mandatory)][string]$Event,
-        [hashtable]$Fields = @{}
+        [hashtable]$Fields = @{},
+        [AllowEmptyString()][string]$ManagerKey
     )
 
     try {
@@ -267,7 +321,7 @@ function Write-CodexPlusManagerClientLog {
             client_command_line = if ($caller) { [string]$caller.CommandLine } else { $null }
         }
         foreach ($key in $Fields.Keys) { $entry[$key] = $Fields[$key] }
-        Add-Content -LiteralPath (Get-CodexPlusManagerLogPath) -Value ($entry | ConvertTo-Json -Depth 12 -Compress) -Encoding UTF8
+        Add-Content -LiteralPath (Get-CodexPlusManagerLogPath -ManagerKey $ManagerKey) -Value ($entry | ConvertTo-Json -Depth 12 -Compress) -Encoding UTF8
     } catch {
         try {
             Write-LogToFile 'WARN' ("$Event; client_pid=$PID; error=$($_.Exception.Message)")
@@ -276,7 +330,9 @@ function Write-CodexPlusManagerClientLog {
 }
 
 function Stop-CodexPlusGlobalManagerProcesses {
-    foreach ($process in @(Get-CodexPlusGlobalManagerProcesses)) {
+    param([AllowEmptyString()][string]$ManagerKey)
+
+    foreach ($process in @(Get-CodexPlusGlobalManagerProcesses -ManagerKey $ManagerKey)) {
         try {
             if (Get-Command -Name Write-LogToFile -ErrorAction SilentlyContinue) {
                 Write-LogToFile 'WARN' (
@@ -294,14 +350,17 @@ function Stop-CodexPlusGlobalManagerProcesses {
 }
 
 function Ensure-CodexPlusGlobalManager {
-    param([int]$StartupTimeoutMilliseconds = 7000)
+    param(
+        [int]$StartupTimeoutMilliseconds = 30000,
+        [AllowEmptyString()][string]$ManagerKey
+    )
 
-    $identity = Get-CodexPlusManagerIdentity
+    $identity = Get-CodexPlusManagerIdentity -ManagerKey $ManagerKey
     # A healthy single-pipe manager can be briefly busy replying to another
     # launcher. Retry the handshake before treating its process as stale; a
     # second near-simultaneous launch must not kill the manager that owns the
     # first window's renderer injection.
-    $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 1000 -ConnectTimeoutMilliseconds 200
+    $status = Wait-CodexPlusManagerStatus -TimeoutMilliseconds 1000 -ConnectTimeoutMilliseconds 200 -ManagerKey $identity.ManagerKey
     if ($status) { return $status }
 
     # A manager can remain alive after its named pipe has stopped accepting
@@ -309,21 +368,33 @@ function Ensure-CodexPlusGlobalManager {
     # starting, so recover the exact stale manager before bootstrapping a new
     # one. The process filter is restricted to this runtime's script path and
     # excludes the current launcher process.
-    $staleManagers = @(Get-CodexPlusGlobalManagerProcesses)
+    $staleManagers = @(Get-CodexPlusGlobalManagerProcesses -ManagerKey $identity.ManagerKey)
+    if ($staleManagers.Count -gt 0) {
+        # A healthy manager can be busy during native-hook or CDP startup.
+        # Give that exact process one longer bounded handshake before treating
+        # it as stale; this prevents a concurrent new-port launch from
+        # replacing the manager that owns an already visible Codex window.
+        $retryStatus = Wait-CodexPlusManagerStatus `
+            -TimeoutMilliseconds 5000 `
+            -ConnectTimeoutMilliseconds 250 `
+            -ManagerKey $identity.ManagerKey
+        if ($retryStatus) { return $retryStatus }
+    }
     Write-CodexPlusManagerClientLog -Event 'manager-refresh-requested' -Fields @{
+        manager_key = $identity.ManagerKey
         runtime_version = Get-CodexPlusRuntimeVersion
         reason = if ($staleManagers.Count -gt 0) { 'stale-manager-replacement' } else { 'manager-bootstrap' }
         stale_manager_pids = @($staleManagers | ForEach-Object { [int]$_.ProcessId })
         status_probe = 'no-compatible-manager'
-    }
+    } -ManagerKey $identity.ManagerKey
     if ($staleManagers.Count -gt 0) {
-        Stop-CodexPlusGlobalManagerProcesses
+        Stop-CodexPlusGlobalManagerProcesses -ManagerKey $identity.ManagerKey
         Start-Sleep -Milliseconds 200
     }
 
     $managerExecutablePath = Get-CodexPlusManagerExecutablePath
     if (Test-Path -LiteralPath $managerExecutablePath -PathType Leaf) {
-        Start-Process -FilePath $managerExecutablePath -WindowStyle Hidden -WorkingDirectory (Get-CodexPlusRuntimeRoot) | Out-Null
+        Start-Process -FilePath $managerExecutablePath -WindowStyle Hidden -WorkingDirectory (Get-CodexPlusRuntimeRoot) -ArgumentList @('-ManagerKey', $identity.ManagerKey) | Out-Null
     } else {
         # Keep source-tree and older installations usable until the next
         # runtime sync has staged the named executable.
@@ -334,7 +405,8 @@ function Ensure-CodexPlusGlobalManager {
             '-WindowStyle', 'Hidden',
             '-File', ('"{0}"' -f $scriptPath),
             '-SkipMain',
-            '-StartGlobalManager'
+            '-StartGlobalManager',
+            '-ManagerKey', $identity.ManagerKey
         )
         Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList $arguments | Out-Null
     }
@@ -342,10 +414,11 @@ function Ensure-CodexPlusGlobalManager {
     # This is a bounded startup handshake, not a recurring runtime poll.
     $status = Wait-CodexPlusManagerStatus `
         -TimeoutMilliseconds $StartupTimeoutMilliseconds `
-        -ConnectTimeoutMilliseconds 200
+        -ConnectTimeoutMilliseconds 200 `
+        -ManagerKey $identity.ManagerKey
     if ($status) { return $status }
 
-    throw 'The independent Codex Plus manager did not become ready.'
+    throw "The independent Codex Plus manager '$($identity.ManagerKey)' did not become ready."
 }
 
 function Register-CodexPlusManagerInstance {
@@ -356,12 +429,12 @@ function Register-CodexPlusManagerInstance {
         [AllowEmptyString()][string]$ManagerKey
     )
 
-    Ensure-CodexPlusGlobalManager | Out-Null
     $resolvedKey = if ([string]::IsNullOrWhiteSpace($ManagerKey)) {
         Get-CodexPlusSharedManagerKey
     } else {
         $ManagerKey
     }
+    Ensure-CodexPlusGlobalManager -ManagerKey $resolvedKey | Out-Null
     $response = $null
     $lastError = $null
     # Registration is idempotent for the same launcher identity. A newly
@@ -375,7 +448,7 @@ function Register-CodexPlusManagerInstance {
                 launcher_key = $resolvedKey
                 port = $Port
                 user_data_dir = $UserDataDirectory
-            }
+            } -ManagerKey $resolvedKey
         } catch {
             $lastError = $_.Exception.Message
             if ($attempt -lt 3) { Start-Sleep -Milliseconds 150 }
@@ -401,7 +474,7 @@ function Unregister-CodexPlusManagerInstance {
         } else {
             $ManagerKey
         }
-        Send-CodexPlusManagerCommand -Command @{ action = 'unregister'; launcher_key = $resolvedKey } -ConnectTimeoutMilliseconds 250
+        Send-CodexPlusManagerCommand -Command @{ action = 'unregister'; launcher_key = $resolvedKey } -ConnectTimeoutMilliseconds 250 -ManagerKey $resolvedKey
     } catch {
         $null
     }
@@ -423,7 +496,9 @@ function New-CodexPlusManagerPipeServer {
 }
 
 function Start-CodexPlusGlobalManager {
-    $identity = Get-CodexPlusManagerIdentity
+    param([AllowEmptyString()][string]$ManagerKey)
+
+    $identity = Get-CodexPlusManagerIdentity -ManagerKey $ManagerKey
     $mutex = [Threading.Mutex]::new($false, $identity.MutexName)
     $ownsMutex = $false
     try {
@@ -431,8 +506,8 @@ function Start-CodexPlusGlobalManager {
         if (-not $ownsMutex) { return }
 
         $runtimeRoot = Get-CodexPlusRuntimeRoot
-        $logPath = Get-CodexPlusManagerLogPath
-        $healthPath = Join-Path $runtimeRoot 'manager-health.json'
+        $logPath = Get-CodexPlusManagerLogPath -ManagerKey $identity.ManagerKey
+        $healthPath = Get-CodexPlusManagerHealthPath -ManagerKey $identity.ManagerKey
         $previousHealth = $null
         $previousHealthError = ''
         if (Test-Path -LiteralPath $healthPath) {
@@ -442,7 +517,7 @@ function Start-CodexPlusGlobalManager {
                 $previousHealthError = $_.Exception.Message
             }
         }
-        $logRotation = Rotate-CodexPlusManagerLog -LogPath $logPath
+        $logRotation = Rotate-CodexPlusManagerLog -LogPath $logPath -ManagerKey $identity.ManagerKey
         $runtimeVersion = Get-CodexPlusRuntimeVersion
         $runtimeFingerprint = Get-CodexPlusRuntimeFingerprint -RuntimeRoot $runtimeRoot
         $managerProcess = Get-CimInstance Win32_Process -Filter ("ProcessId = {0}" -f $PID) -ErrorAction SilentlyContinue
@@ -484,6 +559,9 @@ function Start-CodexPlusGlobalManager {
         $eventRegistrations = [Collections.ArrayList]::new()
         $eventSources = [Collections.ArrayList]::new()
         $nativeWindowWatcher = $null
+        $pageHealthIntervalMilliseconds = 60000
+        $usageDebounceMilliseconds = 1000
+        $usageFallbackIntervalMilliseconds = 60000
         $dashboard = [pscustomobject]@{ State = 'stopped'; PowerShell = $null; Async = $null; Root = $null }
         $managerState = [pscustomobject]@{
             UsageRevision = 0
@@ -495,6 +573,7 @@ function Start-CodexPlusGlobalManager {
         }
         $script:CodexPlusGlobalUsageAuthority = $true
         $eventCounters = @{}
+        $usageFileCache = @{}
 
         function Write-ManagerLog {
             param(
@@ -508,6 +587,7 @@ function Start-CodexPlusGlobalManager {
                     timestamp = $managerState.LastEventAt.ToString('o')
                     event = $Event
                     manager_pid = $PID
+                    manager_key = $identity.ManagerKey
                     manager_generation = $managerGeneration
                 }
                 foreach ($key in $Fields.Keys) {
@@ -549,6 +629,7 @@ function Start-CodexPlusGlobalManager {
                     state = $State
                     failure = $Failure
                     manager_pid = $PID
+                    manager_key = $identity.ManagerKey
                     parent_process_id = $managerParentProcessId
                     manager_generation = $managerGeneration
                     runtime_version = $runtimeVersion
@@ -891,17 +972,27 @@ function Publish($Message) {
 $client = $null
 $disconnectPublished = $false
 $disconnectReason = 'unknown'
+$targetInfoState = @{}
 function Send-CdpJson {
     param($Value)
     $json = $Value | ConvertTo-Json -Compress -Depth 20
     $bytes = [Text.Encoding]::UTF8.GetBytes($json)
     $client.SendAsync([ArraySegment[byte]]::new($bytes), [Net.WebSockets.WebSocketMessageType]::Text, $true, $Cancellation.Token).GetAwaiter().GetResult()
 }
-try {
-    $version = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/json/version" -f $Port) -TimeoutSec 2
-    if (-not $version.webSocketDebuggerUrl) { throw 'Browser WebSocket URL was not published.' }
-    $client = [Net.WebSockets.ClientWebSocket]::new()
-    $client.ConnectAsync([Uri]$version.webSocketDebuggerUrl, $Cancellation.Token).GetAwaiter().GetResult()
+    try {
+        $version = Invoke-RestMethod -Uri ("http://127.0.0.1:{0}/json/version" -f $Port) -TimeoutSec 2
+        if (-not $version.webSocketDebuggerUrl) { throw 'Browser WebSocket URL was not published.' }
+        $client = [Net.WebSockets.ClientWebSocket]::new()
+    # Chromium can publish the debug port before its browser WebSocket is
+    # ready. Bound the initial handshake so a slow/new port does not hold the
+    # manager's retry loop for the platform's much longer socket timeout.
+    $connectCancellation = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($Cancellation.Token)
+    try {
+        $connectCancellation.CancelAfter(3000)
+        $client.ConnectAsync([Uri]$version.webSocketDebuggerUrl, $connectCancellation.Token).GetAwaiter().GetResult()
+    } finally {
+        $connectCancellation.Dispose()
+    }
     # Target discovery reports page creation without attaching a debugger to
     # every renderer. Keep the browser session observational: Codex's browser
     # annotation flow owns the debugger for the selected page, and a competing
@@ -924,6 +1015,12 @@ try {
         try { $message = [Text.Encoding]::UTF8.GetString($bytes.ToArray()) | ConvertFrom-Json } catch { continue }
         if ([string]$message.method -eq 'Target.attachedToTarget') {
             $attachedTargetInfo = $message.params.targetInfo
+            if ($attachedTargetInfo -and $attachedTargetInfo.targetId) {
+                $targetInfoState[[string]$attachedTargetInfo.targetId] = [pscustomobject]@{
+                    type = [string]$attachedTargetInfo.type
+                    url = [string]$attachedTargetInfo.url
+                }
+            }
             Publish ([pscustomobject]@{
                 kind='cdp-target'
                 launcher_key=$LauncherKey
@@ -935,6 +1032,28 @@ try {
             })
         } elseif ([string]$message.method -eq 'Target.targetInfoChanged') {
             $changedTargetInfo = $message.params.targetInfo
+            if (-not $changedTargetInfo) { continue }
+            $changedTargetId = [string]$changedTargetInfo.targetId
+            $changedTargetType = [string]$changedTargetInfo.type
+            $changedTargetUrl = [string]$changedTargetInfo.url
+            $previousTargetInfo = if ($changedTargetId) { $targetInfoState[$changedTargetId] } else { $null }
+            # Chromium also emits targetInfoChanged for title, favicon, and
+            # other metadata changes. Plus only needs the target identity and
+            # URL to decide whether a renderer needs injection/reconciliation;
+            # suppress metadata-only notifications before they enter the
+            # manager queue. This keeps the persistent CDP observer without
+            # turning every page title update into PowerShell work and disk IO.
+            if ($previousTargetInfo -and
+                [string]$previousTargetInfo.type -eq $changedTargetType -and
+                [string]$previousTargetInfo.url -eq $changedTargetUrl) {
+                continue
+            }
+            if ($changedTargetId) {
+                $targetInfoState[$changedTargetId] = [pscustomobject]@{
+                    type = $changedTargetType
+                    url = $changedTargetUrl
+                }
+            }
             Publish ([pscustomobject]@{
                 kind='cdp-target'
                 launcher_key=$LauncherKey
@@ -946,6 +1065,7 @@ try {
             })
         } elseif ([string]$message.method -eq 'Target.targetDestroyed') {
             $destroyedTargetId = [string]$message.params.targetId
+            if ($destroyedTargetId) { $targetInfoState.Remove($destroyedTargetId) }
             Publish ([pscustomobject]@{
                 kind='cdp-target'
                 launcher_key=$LauncherKey
@@ -957,6 +1077,12 @@ try {
             })
         } elseif ([string]$message.method -like 'Target.*') {
             $targetInfo = $message.params.targetInfo
+            if ($targetInfo -and $targetInfo.targetId) {
+                $targetInfoState[[string]$targetInfo.targetId] = [pscustomobject]@{
+                    type = [string]$targetInfo.type
+                    url = [string]$targetInfo.url
+                }
+            }
             Publish ([pscustomobject]@{
                 kind='cdp-target'
                 launcher_key=$LauncherKey
@@ -1018,7 +1144,7 @@ try {
             $Instance.InjectingTargetIds[$TargetId] = $true
             $worker = [PowerShell]::Create()
             $workerScript = @'
-param($Shared, [string]$LauncherKey, [int]$Port, [string]$TargetId, [string]$TargetUrl, [string]$PatchScript)
+param($Shared, [string]$LauncherKey, [int]$Port, [string]$TargetId, [string]$TargetUrl, [string]$PatchScript, $InjectedTargetIds, $InjectingTargetIds)
 $errorMessage = $null
 try {
     . $PatchScript -SkipMain
@@ -1031,9 +1157,11 @@ try {
         webSocketDebuggerUrl = "ws://127.0.0.1:$Port/devtools/page/$TargetId"
     }
     Invoke-CodexPlusInjectionForTarget -Target $target -Payload $Payload
+    $InjectedTargetIds[$TargetId] = $true
 } catch {
     $errorMessage = $_.Exception.Message
 } finally {
+    $InjectingTargetIds.Remove($TargetId)
     [void]$Shared.Queue.Enqueue([pscustomobject]@{
         kind = 'cdp-injection-complete'
         launcher_key = $LauncherKey
@@ -1044,7 +1172,7 @@ try {
 }
 '@
             $patchScript = Join-Path $runtimeRoot 'patch.ps1'
-            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($TargetId).AddArgument($TargetUrl).AddArgument($patchScript)
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($TargetId).AddArgument($TargetUrl).AddArgument($patchScript).AddArgument($Instance.InjectedTargetIds).AddArgument($Instance.InjectingTargetIds)
             $async = $worker.BeginInvoke()
             $Instance.InjectionWorkers[$TargetId] = [pscustomobject]@{ Worker = $worker; Async = $async }
         }
@@ -1257,7 +1385,7 @@ try {
             $Instance.PageHealthScanAsync = $worker.BeginInvoke()
             Add-EventCount 'page_health_scan_started'
             Write-ManagerLog -Event 'page-health-scan-started' -Fields @{ launcher_key=$Instance.Key; port=$Instance.Port }
-            Set-ManagerTask -Key ("page-health:$($Instance.Key)") -DelayMilliseconds 10000 -Kind 'page-health-scan' -Data $Instance.Key
+            Set-ManagerTask -Key ("page-health:$($Instance.Key)") -DelayMilliseconds $pageHealthIntervalMilliseconds -Kind 'page-health-scan' -Data $Instance.Key
         }
 
         function Refresh-ManagerInstance {
@@ -1355,7 +1483,11 @@ try {
         }
 
         function Remove-ManagerInstance {
-            param([string]$Key, [switch]$StopProcesses)
+            param(
+                [string]$Key,
+                [switch]$StopProcesses,
+                [switch]$StopManagerWhenEmpty
+            )
             if (-not $instances.ContainsKey($Key)) { return }
             $instance = $instances[$Key]
             if ($shared.Watcher) {
@@ -1391,82 +1523,13 @@ try {
             Write-ManagerLog -Event 'instance-removed' -Fields @{ launcher_key=$Key; stop_processes=[bool]$StopProcesses }
             if ($instances.Count -eq 0) {
                 Set-ManagerTask -Key 'manager-idle' -DelayMilliseconds 500 -Kind 'manager-idle' -Data $null
-            }
-        }
-
-        function Invoke-ManagerOrphanProcessPrompt {
-            param(
-                [Parameter(Mandatory)]$Instance,
-                [object[]]$ProcessDiagnostics = @(),
-                [Parameter(Mandatory)]$CdpSnapshot,
-                [Parameter(Mandatory)][string]$Reason
-            )
-
-            $promptId = [Guid]::NewGuid().ToString()
-            $processLines = @(
-                foreach ($process in @($ProcessDiagnostics)) {
-                    $pidText = [string]$process.process_id
-                    $roleText = [string]$process.process_role
-                    $aliveText = if ($process.process_alive) { 'alive' } else { 'not responding' }
-                    $windowText = '{0} visible / {1} top-level' -f [int]$process.visible_window_count, [int]$process.top_level_window_count
-                    "PID $pidText ($roleText, $aliveText, $windowText)"
+                # Most removals keep the coordinator alive for a short idle
+                # grace period.  Explicit unregister/startup-timeout callers
+                # can request an immediate stop so a busy event queue cannot
+                # leave a stale manager behind for the next launch.
+                if ($StopManagerWhenEmpty) {
+                    $managerState.Stopping = $true
                 }
-            )
-            if ($processLines.Count -eq 0) { $processLines = @('No matching process details were available.') }
-            $message = @"
-All Codex Plus windows appear to be closed, but an orphaned ChatGPT process is still running.
-
-$($processLines -join "`r`n")
-
-CDP endpoint: $(if ($CdpSnapshot.endpoint_reachable) { 'reachable' } else { 'unreachable' })
-Reason: $Reason
-
-Do you want to terminate the orphaned process(es)?
-"@
-
-            Write-ManagerLog -Event 'orphan-process-prompt-shown' -Fields @{
-                prompt_id=$promptId
-                launcher_key=$Instance.Key
-                port=$Instance.Port
-                reason=$Reason
-                all_windows_closed=$true
-                process_ids=@($ProcessDiagnostics | ForEach-Object { [int]$_.process_id })
-                process_diagnostics=@($ProcessDiagnostics)
-                process_tree=@(Get-ManagerProcessTreeDiagnostics -Instance $Instance)
-                cdp_snapshot=$CdpSnapshot
-            }
-
-            $promptError = ''
-            $decision = 'keep'
-            try {
-                Add-Type -AssemblyName System.Windows.Forms
-                $answer = [System.Windows.Forms.MessageBox]::Show(
-                    $message,
-                    'Codex Plus orphaned process detected',
-                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning,
-                    [System.Windows.Forms.MessageBoxDefaultButton]::Button2
-                )
-                if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { $decision = 'kill' }
-            } catch {
-                $promptError = $_.Exception.ToString()
-                # If the safety prompt cannot be shown, preserve the process.
-                $decision = 'keep'
-            }
-
-            Write-ManagerLog -Event 'orphan-process-prompt-result' -Fields @{
-                prompt_id=$promptId
-                launcher_key=$Instance.Key
-                port=$Instance.Port
-                reason=$Reason
-                decision=$decision
-                prompt_error=$promptError
-                process_ids=@($ProcessDiagnostics | ForEach-Object { [int]$_.process_id })
-            }
-            [pscustomobject]@{
-                prompt_id=$promptId
-                decision=$decision
-                prompt_error=$promptError
             }
         }
 
@@ -1478,43 +1541,154 @@ Do you want to terminate the orphaned process(es)?
                 [Parameter(Mandatory)][string]$Reason
             )
 
-            if (Test-ManagerInstanceHasOpenWindow -Instance $Instance) { return }
-            $prompt = Invoke-ManagerOrphanProcessPrompt -Instance $Instance -ProcessDiagnostics $ProcessDiagnostics -CdpSnapshot $CdpSnapshot -Reason $Reason
+            if (Test-ManagerInstanceHasOpenWindow -Instance $Instance) {
+                Write-ManagerLog -Event 'orphan-cleanup-skipped' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    reason='window-present-before-cleanup'
+                    requested_reason=$Reason
+                }
+                return
+            }
             $currentMatching = @(Get-ManagerMatchingProcesses -Instance $Instance)
             $currentVisibleWindowCount = 0
             foreach ($process in @($currentMatching)) {
                 try { $currentVisibleWindowCount += @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId)).Count } catch { }
             }
             if ($currentVisibleWindowCount -gt 0 -or (Test-ManagerInstanceHasOpenWindow -Instance $Instance)) {
-                Write-ManagerLog -Event 'orphan-process-prompt-stale' -Fields @{
-                    prompt_id=$prompt.prompt_id
+                Write-ManagerLog -Event 'orphan-cleanup-skipped' -Fields @{
                     launcher_key=$Instance.Key
                     port=$Instance.Port
-                    decision='keep-visible-window-reappeared'
+                    reason='window-reappeared-before-cleanup'
+                    requested_reason=$Reason
                     visible_window_count=$currentVisibleWindowCount
                     process_ids=@($currentMatching | ForEach-Object { [int]$_.ProcessId })
                 }
                 $Instance.HasSeenWindow = $true
                 return
             }
-            if ($prompt.decision -eq 'kill') {
-                Write-ManagerLog -Event 'orphan-processes-kill-started' -Fields @{
-                    prompt_id=$prompt.prompt_id
-                    launcher_key=$Instance.Key
-                    port=$Instance.Port
-                    process_ids=@($currentMatching | ForEach-Object { [int]$_.ProcessId })
-                }
+
+            $cleanupId = [Guid]::NewGuid().ToString()
+            $processIdsBefore = @($currentMatching | ForEach-Object { [int]$_.ProcessId })
+            $processTreeBefore = @(Get-ManagerProcessTreeDiagnostics -Instance $Instance)
+            $diagnosticsBefore = @($ProcessDiagnostics)
+            if ($diagnosticsBefore.Count -eq 0) {
+                try { $diagnosticsBefore = @(Get-ManagerProcessDiagnostics -Instance $Instance) } catch { }
+            }
+            $windowHandlesBefore = @(
+                $diagnosticsBefore |
+                    ForEach-Object { @($_.windows) } |
+                    ForEach-Object { [int64]$_.handle } |
+                    Where-Object { $_ -gt 0 }
+            )
+            $visibleWindowHandlesBefore = @(
+                $diagnosticsBefore |
+                    ForEach-Object { @($_.windows) } |
+                    Where-Object { $_.visible } |
+                    ForEach-Object { [int64]$_.handle } |
+                    Where-Object { $_ -gt 0 }
+            )
+            Write-ManagerLog -Event 'orphan-cleanup-started' -Fields @{
+                cleanup_id=$cleanupId
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                reason=$Reason
+                process_ids=$processIdsBefore
+                process_diagnostics=$diagnosticsBefore
+                process_tree=$processTreeBefore
+                associated_window_handles=$windowHandlesBefore
+                associated_window_count=$windowHandlesBefore.Count
+                associated_visible_window_count=$visibleWindowHandlesBefore.Count
+                cdp_snapshot=$CdpSnapshot
+                all_windows_closed=$true
+                automatic=$true
+            }
+
+            $cleanupError = ''
+            try {
+                # Remove-ManagerInstance scopes termination to this instance's
+                # profile/port and its recorded process tree. It also closes
+                # the instance Job Object, which catches children that have
+                # disappeared from the current process snapshot.
                 Remove-ManagerInstance -Key $Instance.Key -StopProcesses
-            } else {
-                Write-ManagerLog -Event 'orphan-processes-kept' -Fields @{
-                    prompt_id=$prompt.prompt_id
-                    launcher_key=$Instance.Key
-                    port=$Instance.Port
-                    process_ids=@($currentMatching | ForEach-Object { [int]$_.ProcessId })
-                    reason=if ($prompt.prompt_error) { 'prompt-error-or-no' } else { 'user-selected-no' }
-                }
-                # Stop managing the orphan, but leave the user's process alone.
-                Remove-ManagerInstance -Key $Instance.Key
+            } catch {
+                $cleanupError = $_.Exception.ToString()
+            }
+
+            # Process termination is asynchronous from the manager's point of
+            # view.  Give the exact instance a short, bounded grace period so
+            # the completion record reflects the settled native state instead
+            # of a transient PID that is already on its way out.
+            $terminationWaitStarted = [DateTime]::UtcNow
+            $terminationDeadline = $terminationWaitStarted.AddMilliseconds(3000)
+            $remainingMatching = @()
+            $remainingTree = @()
+            $remainingDiagnostics = @()
+            do {
+                $matchingSnapshot = @()
+                try { $matchingSnapshot = @(Get-ManagerMatchingProcesses -Instance $Instance) } catch { $matchingSnapshot = @() }
+                $remainingMatching = @(
+                    foreach ($candidate in $matchingSnapshot) {
+                        $probeFailed = $false
+                        $live = $null
+                        try { $live = Get-Process -Id ([int]$candidate.ProcessId) -ErrorAction SilentlyContinue } catch { $probeFailed = $true }
+                        # WMI can retain an exited browser row for a short
+                        # interval.  Only a live process counts as a failed
+                        # cleanup; a probe error stays conservative.
+                        if ($probeFailed -or ($live -and -not $live.HasExited)) { $candidate }
+                    }
+                )
+                try {
+                    $remainingTree = @(
+                        Get-ManagerProcessTreeDiagnostics -Instance $Instance |
+                            Where-Object { $_.process_alive -ne $false }
+                    )
+                } catch { $remainingTree = @() }
+                try { $remainingDiagnostics = @(Get-ManagerProcessDiagnostics -Instance $Instance) } catch { $remainingDiagnostics = @() }
+                if ($remainingMatching.Count -eq 0 -or [DateTime]::UtcNow -ge $terminationDeadline) { break }
+                Start-Sleep -Milliseconds 100
+            } while ($true)
+            $terminationWaitMilliseconds = [int][Math]::Max(0, ([DateTime]::UtcNow - $terminationWaitStarted).TotalMilliseconds)
+            $remainingWindowHandles = @(
+                $remainingDiagnostics |
+                    ForEach-Object { @($_.windows) } |
+                    ForEach-Object { [int64]$_.handle } |
+                    Where-Object { $_ -gt 0 }
+            )
+            $remainingVisibleWindowHandles = @(
+                $remainingDiagnostics |
+                    ForEach-Object { @($_.windows) } |
+                    Where-Object { $_.visible } |
+                    ForEach-Object { [int64]$_.handle } |
+                    Where-Object { $_ -gt 0 }
+            )
+            $remainingOpenWindow = $false
+            try { $remainingOpenWindow = [bool](Test-ManagerInstanceHasOpenWindow -Instance $Instance) } catch { $remainingOpenWindow = $true }
+            Write-ManagerLog -Event 'orphan-cleanup-complete' -Fields @{
+                cleanup_id=$cleanupId
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                reason=$Reason
+                process_ids_before=$processIdsBefore
+                process_ids_after=@($remainingMatching | ForEach-Object { [int]$_.ProcessId })
+                process_tree_after=$remainingTree
+                process_diagnostics_after=$remainingDiagnostics
+                associated_window_handles_after=$remainingWindowHandles
+                associated_window_count_after=$remainingWindowHandles.Count
+                associated_visible_window_count_after=$remainingVisibleWindowHandles.Count
+                all_associated_windows_closed=(-not $remainingOpenWindow)
+                remaining_process_count=$remainingMatching.Count
+                remaining_process_tree_count=$remainingTree.Count
+                termination_wait_milliseconds=$terminationWaitMilliseconds
+                success=[string]::IsNullOrWhiteSpace($cleanupError) -and $remainingMatching.Count -eq 0 -and $remainingWindowHandles.Count -eq 0 -and -not $remainingOpenWindow
+                error=$cleanupError
+                automatic=$true
+            }
+            # Finish and persist the cleanup record before stopping an idle
+            # manager.  This ordering guarantees that automatic cleanup is
+            # auditable even when the manager has no remaining instances.
+            if ($managerState -and $instances -and $instances.Count -eq 0) {
+                $managerState.Stopping = $true
             }
         }
 
@@ -1664,8 +1838,8 @@ Do you want to terminate the orphaned process(es)?
                     devtools_target_count=0
                     process_snapshot=$windowSnapshot
                     has_seen_target=[bool]$Instance.HasSeenTarget
-                    action='prompt-orphan-processes'
-                    prompt_reason='empty-devtools-target-list'
+                    action='auto-clean-orphan-processes'
+                    cleanup_reason='empty-devtools-target-list'
                     process_diagnostics=$allProcessDiagnostics
                     process_tree=$processTreeDiagnostics
                     cdp_snapshot=$cdpSnapshot
@@ -1701,8 +1875,8 @@ Do you want to terminate the orphaned process(es)?
                     visible_window_count=$visibleWindowCount
                     process_snapshot=$windowSnapshot
                     has_seen_window=[bool]$Instance.HasSeenWindow
-                    action='prompt-orphan-processes'
-                    prompt_reason='all-windows-closed'
+                    action='auto-clean-orphan-processes'
+                    cleanup_reason='all-windows-closed'
                     process_diagnostics=$allProcessDiagnostics
                     process_tree=$processTreeDiagnostics
                     cdp_snapshot=$cdpSnapshot
@@ -1722,7 +1896,7 @@ Do you want to terminate the orphaned process(es)?
                     process_tree=$processTreeDiagnostics
                     cdp_snapshot=$cdpSnapshot
                 }
-                Remove-ManagerInstance -Key $Instance.Key
+                Remove-ManagerInstance -Key $Instance.Key -StopManagerWhenEmpty
             } else {
                 Write-ManagerLog -Event 'close-check' -Fields @{
                     launcher_key=$Instance.Key
@@ -1743,41 +1917,60 @@ Do you want to terminate the orphaned process(es)?
         function Get-UsageCandidate {
             param([string[]]$Paths)
             $sessionsRoot = Join-Path $env:USERPROFILE '.codex\sessions'
-            $changedFiles = if (@($Paths).Count -gt 0) {
-                @($Paths | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | ForEach-Object {
-                    Get-Item -LiteralPath $_ -ErrorAction SilentlyContinue
-                } | Where-Object { $_ -and $_.Extension -eq '.jsonl' } | Sort-Object LastWriteTime -Descending)
+            $pathList = @($Paths | Where-Object { $_ } | Select-Object -Unique)
+            $isFallbackScan = $pathList.Count -eq 0
+            $files = @()
+            if ($isFallbackScan) {
+                # The fallback is intentionally infrequent. Normal session
+                # writes only re-read the changed file and reuse this cache,
+                # avoiding a recursive directory walk and 100 JSON parses per
+                # FileSystemWatcher debounce window.
+                $recentFiles = @(Get-ChildItem -LiteralPath $sessionsRoot -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 100)
+                $recentPaths = @($recentFiles | ForEach-Object { [string]$_.FullName })
+                foreach ($cacheKey in @($usageFileCache.Keys)) {
+                    if ($cacheKey -notin $recentPaths) { $usageFileCache.Remove($cacheKey) }
+                }
+                $files = @($recentFiles)
             } else {
-                @()
+                $files = @(
+                    foreach ($path in $pathList) {
+                        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                            $usageFileCache.Remove([string]$path)
+                            continue
+                        }
+                        $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+                        if ($file -and $file.Extension -ieq '.jsonl') { $file }
+                    }
+                )
             }
-            # FileSystemWatcher can report the write before the token_count
-            # record is flushed. Always keep a bounded newest-session fallback
-            # so a missed/early event cannot leave the shared usage cache stale.
-            $recentFiles = @(Get-ChildItem -LiteralPath $sessionsRoot -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending | Select-Object -First 100)
-            # Do not use binary '+' here: PowerShell unwraps a one-item
-            # @(...)-assignment to FileInfo, so FileInfo + FileInfo can throw
-            # "does not contain a method named op_Addition". Emit both
-            # collections through a pipeline instead.
-            $files = @(
-                @($changedFiles)
-                @($recentFiles)
-            ) | Where-Object { $_ } |
-                Sort-Object FullName -Unique | Sort-Object LastWriteTime -Descending
-            $bestCandidate = $null
+
             foreach ($file in $files) {
-                $rateLimits = $null
-                $rateLimitTimestamp = $null
+                $cacheKey = [string]$file.FullName
+                $lastWriteTime = $file.LastWriteTimeUtc
+                $fileLength = [int64]$file.Length
+                $cachedEntry = $usageFileCache[$cacheKey]
+                if ($cachedEntry -and
+                    [int64]$cachedEntry.length -eq $fileLength -and
+                    [int64]$cachedEntry.last_write_ticks -eq [int64]$lastWriteTime.Ticks) {
+                    continue
+                }
+
                 $tailLines = if ($file.Length -gt 65536) {
                     Get-CodexFastTailLines -Path $file.FullName -MaxLines 10
                 } else {
                     Get-Content -LiteralPath $file.FullName -Tail 10 -ErrorAction SilentlyContinue
                 }
-                foreach ($line in $tailLines) {
+                # Most session records do not contain usage data. Avoid
+                # ConvertFrom-Json allocations for those lines altogether.
+                $rateLimitLines = @($tailLines | Where-Object { $_ -match '"rate_limits"\s*:' })
+                $rateLimits = $null
+                $rateLimitTimestamp = $null
+                foreach ($line in $rateLimitLines) {
                     try { $object = $line | ConvertFrom-Json } catch { continue }
                     $payload = if ($object.payload -is [pscustomobject]) { $object.payload } elseif ($object.event_msg -is [pscustomobject]) { $object.event_msg } else { $null }
                     if ($payload -and $payload.rate_limits -and $payload.rate_limits.primary) {
-                        $recordTimestamp = [DateTimeOffset]$file.LastWriteTimeUtc
+                        $recordTimestamp = [DateTimeOffset]$lastWriteTime
                         if ($object.timestamp) {
                             try {
                                 $recordTimestamp = [DateTimeOffset]::Parse(
@@ -1793,21 +1986,56 @@ Do you want to terminate the orphaned process(es)?
                         }
                     }
                 }
-                if ($rateLimits -and $rateLimits.primary -and $null -ne $rateLimits.primary.used_percent -and $null -ne $rateLimits.primary.resets_at) {
-                    $candidate = [pscustomobject]@{
-                        RateLimits = $rateLimits
-                        Path = $file.FullName
-                        LastWriteTime = $file.LastWriteTimeUtc
-                        RecordTimestamp = $rateLimitTimestamp
-                    }
-                    if (-not $bestCandidate -or
-                        $candidate.RecordTimestamp -gt $bestCandidate.RecordTimestamp -or
-                        ($candidate.RecordTimestamp -eq $bestCandidate.RecordTimestamp -and $candidate.LastWriteTime -gt $bestCandidate.LastWriteTime)) {
-                        $bestCandidate = $candidate
-                    }
+
+                # FileSystemWatcher can report the write before the token_count
+                # record is flushed. Preserve the last valid usage record when
+                # that happens; the next periodic fallback can replace it once
+                # the record is visible.
+                $storedRateLimits = if ($rateLimits) { $rateLimits } elseif ($cachedEntry) { $cachedEntry.rate_limits } else { $null }
+                $storedTimestamp = if ($rateLimitTimestamp) { $rateLimitTimestamp } elseif ($cachedEntry) { $cachedEntry.record_timestamp } else { $null }
+                $usageFileCache[$cacheKey] = [pscustomobject]@{
+                    path = $cacheKey
+                    length = $fileLength
+                    last_write_ticks = [int64]$lastWriteTime.Ticks
+                    last_write_time = $lastWriteTime
+                    rate_limits = $storedRateLimits
+                    record_timestamp = $storedTimestamp
+                }
+            }
+
+            $bestCandidate = $null
+            foreach ($entry in @($usageFileCache.Values)) {
+                if (-not $entry.rate_limits -or
+                    -not $entry.rate_limits.primary -or
+                    $null -eq $entry.rate_limits.primary.used_percent -or
+                    $null -eq $entry.rate_limits.primary.resets_at) { continue }
+                $recordTimestamp = if ($entry.record_timestamp) {
+                    [DateTimeOffset]$entry.record_timestamp
+                } else {
+                    [DateTimeOffset]$entry.last_write_time
+                }
+                $candidate = [pscustomobject]@{
+                    RateLimits = $entry.rate_limits
+                    Path = $entry.path
+                    LastWriteTime = [DateTime]$entry.last_write_time
+                    RecordTimestamp = $recordTimestamp
+                }
+                if (-not $bestCandidate -or
+                    $candidate.RecordTimestamp -gt $bestCandidate.RecordTimestamp -or
+                    ($candidate.RecordTimestamp -eq $bestCandidate.RecordTimestamp -and $candidate.LastWriteTime -gt $bestCandidate.LastWriteTime)) {
+                    $bestCandidate = $candidate
                 }
             }
             return $bestCandidate
+        }
+
+        function Get-UsageLimitFingerprint {
+            param($RateLimits)
+            if (-not $RateLimits) { return '' }
+            return ([ordered]@{
+                primary = $RateLimits.primary
+                secondary = $RateLimits.secondary
+            } | ConvertTo-Json -Depth 8 -Compress)
         }
 
         function Schedule-UsageBoundary {
@@ -1856,16 +2084,27 @@ Do you want to terminate the orphaned process(es)?
             param([string[]]$Paths)
             $candidate = Get-UsageCandidate -Paths $Paths
             if ($candidate) {
+                $fingerprint = Get-UsageLimitFingerprint -RateLimits $candidate.RateLimits
+                $previousFingerprint = if ($script:CodexPlusRateLimitTitleCache -and $script:CodexPlusRateLimitTitleCache.fingerprint) {
+                    [string]$script:CodexPlusRateLimitTitleCache.fingerprint
+                } elseif ($script:CodexPlusRateLimitTitleCache) {
+                    Get-UsageLimitFingerprint -RateLimits $script:CodexPlusRateLimitTitleCache
+                } else { '' }
+                $usageChanged = $fingerprint -ne $previousFingerprint
                 $script:CodexPlusRateLimitTitleCache = [pscustomobject]@{
                     fetched_at = [DateTimeOffset]::UtcNow
                     primary = $candidate.RateLimits.primary
                     secondary = $candidate.RateLimits.secondary
+                    fingerprint = $fingerprint
+                    source_path = $candidate.Path
                 }
-                $managerState.UsageRevision += 1
                 $managerState.UsageSource = $candidate.Path
-                Add-EventCount 'usage_revision'
-                foreach ($instance in @($instances.Values)) { Refresh-ManagerInstance -Instance $instance -PublishUsage }
                 Schedule-UsageBoundary
+                if ($usageChanged) {
+                    $managerState.UsageRevision += 1
+                    Add-EventCount 'usage_revision'
+                    foreach ($instance in @($instances.Values)) { Refresh-ManagerInstance -Instance $instance -PublishUsage }
+                }
             } elseif (@($Paths).Count -gt 0) {
                 # The write notification may have preceded the flush. Retry
                 # after the producer has had time to finish the JSONL record.
@@ -2108,6 +2347,10 @@ Do you want to terminate the orphaned process(es)?
                 protocol_version = $identity.ProtocolVersion
                 runtime_version = $runtimeVersion
                 manager_pid = $PID
+                manager_key = $identity.ManagerKey
+                pipe_name = $identity.PipeName
+                health_path = $healthPath
+                log_path = $logPath
                 started_at = $startedAt.ToString('o')
                 instance_count = $instances.Count
                 instances = @($instanceStatus)
@@ -2129,6 +2372,9 @@ Do you want to terminate the orphaned process(es)?
                 'register' {
                     $key = [string]$Request.launcher_key
                     if ([string]::IsNullOrWhiteSpace($key)) { $key = 'shared' }
+                    if ($key -ne $identity.ManagerKey) {
+                        return [ordered]@{ ok=$false; error="manager '$($identity.ManagerKey)' cannot register launcher '$key'" }
+                    }
                     if ([int]$Request.port -le 0) {
                         return [ordered]@{ ok=$false; error='launcher_key and port are required' }
                     }
@@ -2207,6 +2453,7 @@ Do you want to terminate the orphaned process(es)?
                         WindowProjectNames = [hashtable]::Synchronized(@{})
                         WindowTitleOrdinals = [hashtable]::Synchronized(@{})
                         WindowOrdinalCandidates = [hashtable]::Synchronized(@{})
+                        TitleSettleCandidates = [hashtable]::Synchronized(@{})
                         KnownTargetUrls = [hashtable]::Synchronized(@{})
                         ProjectWindowOrder = @()
                         PageHealthScanPowerShell = $null
@@ -2238,7 +2485,41 @@ Do you want to terminate the orphaned process(es)?
                     return Get-ManagerStatus
                 }
                 'unregister' {
-                    Remove-ManagerInstance -Key ([string]$Request.launcher_key)
+                    $key = [string]$Request.launcher_key
+                    if ([string]::IsNullOrWhiteSpace($key)) { $key = Get-CodexPlusSharedManagerKey }
+                    if ($instances.ContainsKey($key)) {
+                        $instance = $instances[$key]
+                        $matching = @()
+                        try { $matching = @(Get-ManagerMatchingProcesses -Instance $instance) } catch { $matching = @() }
+                        $seenLiveProcessIds = @(
+                            foreach ($pidText in @($instance.SeenProcessIds.Keys)) {
+                                try {
+                                    $liveProcess = Get-Process -Id ([int]$pidText) -ErrorAction Stop
+                                    if ($liveProcess -and -not $liveProcess.HasExited) { [int]$pidText }
+                                } catch { }
+                            }
+                        )
+                        $hasOpenWindow = $false
+                        try { $hasOpenWindow = [bool](Test-ManagerInstanceHasOpenWindow -Instance $instance) } catch { $hasOpenWindow = $true }
+                        if ($matching.Count -gt 0 -or $seenLiveProcessIds.Count -gt 0 -or $hasOpenWindow) {
+                            # An unregister can come from a failed/concurrent
+                            # launcher while the already-owned window is still
+                            # alive.  Keep the exact instance and let the
+                            # normal close-check remove it after the window
+                            # really disappears; closing the record here would
+                            # detach its lifecycle protection prematurely.
+                            Write-ManagerLog -Event 'instance-unregister-kept-live-window' -Fields @{
+                                launcher_key=$key
+                                port=$instance.Port
+                                matching_process_count=$matching.Count
+                                seen_live_process_ids=$seenLiveProcessIds
+                                live_window_preserved=$hasOpenWindow
+                            }
+                            Set-ManagerTask -Key ("close:$key") -DelayMilliseconds 250 -Kind 'close-check' -Data $key
+                            return Get-ManagerStatus
+                        }
+                    }
+                    Remove-ManagerInstance -Key $key -StopManagerWhenEmpty
                     return Get-ManagerStatus
                 }
                 default { return [ordered]@{ ok=$false; error='unknown action' } }
@@ -2323,7 +2604,7 @@ Do you want to terminate the orphaned process(es)?
                 'session-file' {
                     if (-not $script:ManagerChangedPaths) { $script:ManagerChangedPaths = @{} }
                     if ($Message.path) { $script:ManagerChangedPaths[[string]$Message.path] = $true }
-                    Set-ManagerTask -Key 'usage-debounce' -DelayMilliseconds 150 -Kind 'usage-refresh' -Data $null
+                    Set-ManagerTask -Key 'usage-debounce' -DelayMilliseconds $usageDebounceMilliseconds -Kind 'usage-refresh' -Data $null
                     <# Usage Dashboard disabled: do not retry starting the local server.
                     if ($dashboard.State -eq 'external-transition') {
                         Set-ManagerTask -Key 'dashboard-retry' -DelayMilliseconds 250 -Kind 'dashboard-start' -Data $null
@@ -2511,12 +2792,26 @@ Do you want to terminate the orphaned process(es)?
                     if (-not $instances.ContainsKey($key)) { return }
                     $instance = $instances[$key]
                     $method = [string]$Message.method
+                    $targetInfo = $Message.params.targetInfo
+                    $targetId = if ($targetInfo) { [string]$targetInfo.targetId } else { [string]$Message.target_id }
+                    $targetUrl = if ($targetInfo) { [string]$targetInfo.url } else { [string]$Message.target_url }
+                    # Keep the coordinator defensive if a CDP provider emits
+                    # duplicate metadata notifications despite the worker's
+                    # semantic filter. Do this before logging or scheduling so
+                    # a noisy browser cannot create PowerShell/file-system
+                    # work in the manager process.
+                    if ($method -eq 'Target.targetInfoChanged' -and
+                        $targetId -and
+                        $instance.KnownTargetUrls.ContainsKey($targetId) -and
+                        [string]$instance.KnownTargetUrls[$targetId] -eq $targetUrl) {
+                        return
+                    }
                     Write-ManagerLog -Event 'cdp-target' -Fields @{
                         launcher_key=$key
                         method=$method
-                        target_id=[string]$Message.target_id
+                        target_id=$targetId
                         target_type=[string]$Message.target_type
-                        target_url=[string]$Message.target_url
+                        target_url=$targetUrl
                     }
                     if ($method -eq 'Target.targetDestroyed') {
                         $targetId = [string]$Message.params.targetId
@@ -2528,23 +2823,19 @@ Do you want to terminate the orphaned process(es)?
                         }
                         return
                     }
-                    $targetInfo = $Message.params.targetInfo
                     if (-not $targetInfo -or [string]$targetInfo.type -ne 'page' -or [string]$targetInfo.url -notlike 'app://*') { return }
                     $instance.HasSeenTarget = $true
-                    $targetId = [string]$targetInfo.targetId
-                    $targetUrl = [string]$targetInfo.url
                     Start-CdpTargetInjection -Instance $instance -TargetId $targetId -TargetUrl $targetUrl
-                    if ($method -eq 'Target.targetInfoChanged' -and $targetId -and $instance.KnownTargetUrls.ContainsKey($targetId) -and [string]$instance.KnownTargetUrls[$targetId] -eq $targetUrl) {
-                        return
-                    }
                     if ($targetId) { $instance.KnownTargetUrls[$targetId] = $targetUrl }
                     foreach ($delay in @(100,500,1000,2000)) {
                         Set-ManagerTask -Key ("target-reconcile:${key}:$delay") -DelayMilliseconds $delay -Kind 'target-reconcile' -Data $key
                     }
                     Set-ManagerTask -Key ("refresh:$key") -DelayMilliseconds 0 -Kind 'refresh' -Data $key
-                    foreach ($delay in @(100,250,500,1000)) {
-                        Set-ManagerTask -Key ("settle:${key}:$delay") -DelayMilliseconds $delay -Kind 'refresh' -Data $key
-                    }
+                    # Several independent settle tasks serialize into several
+                    # full process/CDP refresh workers. One coalesced settle
+                    # pass is enough after the immediate refresh and keeps a
+                    # target announcement burst from multiplying CPU work.
+                    Set-ManagerTask -Key ("settle:$key") -DelayMilliseconds 1000 -Kind 'refresh' -Data $key
                 }
                 'cdp-injection-complete' {
                     $key = [string]$Message.launcher_key
@@ -2639,7 +2930,7 @@ Do you want to terminate the orphaned process(es)?
                         if ($pending) {
                             Set-ManagerTask -Key ("page-health:$key") -DelayMilliseconds 0 -Kind 'page-health-scan' -Data $key
                         } else {
-                            Set-ManagerTask -Key ("page-health:$key") -DelayMilliseconds 2500 -Kind 'page-health-scan' -Data $key
+                            Set-ManagerTask -Key ("page-health:$key") -DelayMilliseconds $pageHealthIntervalMilliseconds -Kind 'page-health-scan' -Data $key
                         }
                     }
                 }
@@ -2656,8 +2947,34 @@ Do you want to terminate the orphaned process(es)?
                         }
                         Write-ManagerHealth -State 'running'
                         if ($pending) { Set-ManagerTask -Key ("refresh:$key") -DelayMilliseconds 0 -Kind 'refresh' -Data $key }
-                        elseif ($instance.WindowOrdinalCandidates.Count -gt 0) {
-                            Set-ManagerTask -Key ("title-settle:$key") -DelayMilliseconds 750 -Kind 'refresh' -Data $key
+                        else {
+                            # A refresh can leave a newly-created native window
+                            # in the short-lived ordinal-candidate state while
+                            # its renderer adopts the project title. Give each
+                            # candidate one follow-up pass only. Re-queueing the
+                            # same candidate after every refresh creates a hot
+                            # title-settle loop when a window remains minimized
+                            # or its native handle is temporarily unstable.
+                            if (-not $instance.TitleSettleCandidates) {
+                                $instance.TitleSettleCandidates = [hashtable]::Synchronized(@{})
+                            }
+                            foreach ($settledKey in @($instance.TitleSettleCandidates.Keys)) {
+                                if (-not $instance.WindowOrdinalCandidates.ContainsKey([string]$settledKey)) {
+                                    $instance.TitleSettleCandidates.Remove([string]$settledKey)
+                                }
+                            }
+                            $newCandidateKeys = @(
+                                foreach ($candidateKey in @($instance.WindowOrdinalCandidates.Keys)) {
+                                    $candidateText = [string]$candidateKey
+                                    if (-not $instance.TitleSettleCandidates.ContainsKey($candidateText)) {
+                                        $instance.TitleSettleCandidates[$candidateText] = $true
+                                        $candidateText
+                                    }
+                                }
+                            )
+                            if ($newCandidateKeys.Count -gt 0) {
+                                Set-ManagerTask -Key ("title-settle:$key") -DelayMilliseconds 750 -Kind 'refresh' -Data $key
+                            }
                         }
                     }
                 }
@@ -2671,6 +2988,10 @@ Do you want to terminate the orphaned process(es)?
                     $paths = if ($script:ManagerChangedPaths) { @($script:ManagerChangedPaths.Keys) } else { @() }
                     $script:ManagerChangedPaths = @{}
                     Refresh-GlobalUsage -Paths $paths
+                }
+                'usage-fallback' {
+                    Refresh-GlobalUsage -Paths @()
+                    Set-ManagerTask -Key 'usage-fallback' -DelayMilliseconds $usageFallbackIntervalMilliseconds -Kind 'usage-fallback' -Data $null
                 }
                 'usage-boundary' {
                     foreach ($instance in @($instances.Values)) { Refresh-ManagerInstance -Instance $instance -PublishUsage }
@@ -2754,6 +3075,8 @@ Do you want to terminate the orphaned process(es)?
         }
 
                 Write-ManagerLog -Event 'manager-start' -Fields @{
+                    manager_key=$identity.ManagerKey
+                    pipe_name=$identity.PipeName
                     process_id=$PID
                     parent_process_id=$managerParentProcessId
                     manager_generation=$managerGeneration
@@ -2773,7 +3096,6 @@ Do you want to terminate the orphaned process(es)?
                     log_rotation_error=$logRotation.error
                 }
                 Write-ManagerHealth -State 'running'
-                try { Stop-CodexAlertProcesses } catch { }
                 Register-ManagerEvents
                 $managerStage = 'events-registered'
         try {
@@ -2786,6 +3108,7 @@ Do you want to terminate the orphaned process(es)?
         }
         # Usage Dashboard disabled: Start-ManagerDashboard
         Set-ManagerTask -Key 'usage-startup' -DelayMilliseconds 500 -Kind 'usage-refresh' -Data $null
+        Set-ManagerTask -Key 'usage-fallback' -DelayMilliseconds $usageFallbackIntervalMilliseconds -Kind 'usage-fallback' -Data $null
         Set-ManagerTask -Key 'windows-diagnostics-startup' -DelayMilliseconds 1000 -Kind 'windows-diagnostics' -Data 30
         # Session diagnostics are intentionally deferred until after startup.
         # The scan reads recent JSONL history and can be expensive enough to
@@ -2863,6 +3186,7 @@ Do you want to terminate the orphaned process(es)?
                 timestamp = [DateTimeOffset]::UtcNow.ToString('o')
                 event = 'manager-fatal'
                 manager_pid = $PID
+                manager_key = $identity.ManagerKey
                 manager_generation = $managerGeneration
                 manager_stage = $managerStage
                 startup_reason = $startupReason
@@ -2874,7 +3198,7 @@ Do you want to terminate the orphaned process(es)?
                 scheduled_task_count = if ($scheduled) { $scheduled.Count } else { 0 }
                 event_counters = $eventCounters
             }
-            Add-Content -LiteralPath (Get-CodexPlusManagerLogPath) -Encoding UTF8 -Value ($fatalEntry | ConvertTo-Json -Depth 12 -Compress)
+            Add-Content -LiteralPath $logPath -Encoding UTF8 -Value ($fatalEntry | ConvertTo-Json -Depth 12 -Compress)
         } catch { }
         throw
     } finally {
@@ -2923,7 +3247,6 @@ Do you want to terminate the orphaned process(es)?
         try { if ($shared -and $shared.Signal) { $shared.Signal.Dispose() } } catch { }
         try { if ($ownsMutex) { $mutex.ReleaseMutex() } } catch { }
         try { $mutex.Dispose() } catch { }
-        try { Stop-CodexAlertProcesses } catch { }
         try {
             if ($managerStopReason -eq 'unknown') { $managerStopReason = if ($managerState -and $managerState.Stopping) { 'loop-exit' } else { 'finally' } }
             Write-ManagerLog -Event 'manager-stop' -Fields @{

@@ -65,6 +65,7 @@ try {
     foreach ($requiredRuntimeFile in $requiredRuntimeFiles) {
         Assert-True (Test-Path -LiteralPath (Join-Path $runtimeRoot $requiredRuntimeFile)) "Runtime copy should include '$requiredRuntimeFile'."
     }
+    Assert-True (Test-Path -LiteralPath (Get-CodexPlusManagerExecutablePath)) 'Runtime copy should include the versioned named manager executable.'
 
     $runtimeInstallerBody = (Get-Command -Name Install-CodexPlusRuntimeFiles -CommandType Function).ScriptBlock.ToString()
     Assert-True ($runtimeInstallerBody.Contains('stageRoot')) 'Runtime installation should stage files before replacing the active runtime.'
@@ -172,7 +173,14 @@ $agentLaunchBody = (Get-Command -Name Launch-CodexAgentWindow -CommandType Funct
 Assert-True ($agentLaunchBody.Contains('Get-CodexPlusAvailablePort')) 'Codex agent launch should allocate a fresh debug port.'
 Assert-True ($agentLaunchBody.Contains('Get-CodexPlusAgentUserDataDirectory')) 'Codex agent launch should allocate an isolated profile.'
 Assert-True ($agentLaunchBody.Contains('-ManagerKey $agentKey')) 'Codex agent launch should register its manager instance under a unique key.'
+Assert-True ($agentLaunchBody.Contains('Wait-CodexPlusManagerInstanceTarget')) 'Codex agent launch should wait for the renderer before returning.'
+Assert-True ($agentLaunchBody.Contains('Wait-CodexPlusManagerInstanceInjection')) 'Codex agent launch should wait for RTL injection before returning.'
+$sharedManagerIdentity = Get-CodexPlusManagerIdentity
+$agentManagerIdentity = Get-CodexPlusManagerIdentity -ManagerKey 'codex-agent-identity-test'
+Assert-True ($sharedManagerIdentity.PipeName -ne $agentManagerIdentity.PipeName) 'Each debug manager should resolve a manager-key-specific named pipe.'
+Assert-True ($sharedManagerIdentity.MutexName -ne $agentManagerIdentity.MutexName) 'Each debug manager should resolve a manager-key-specific mutex.'
 Assert-True ($agentLaunchBody.Contains('-StartMinimized')) 'Codex agent launch should start minimized.'
+Assert-True ($agentLaunchBody.Contains('CodexPlusAgentLaunch_') -and $agentLaunchBody.Contains('WaitOne([TimeSpan]::FromMinutes(3))')) 'Codex agent launch should serialize port selection through startup readiness.'
 Assert-True (-not [bool](Get-Command -Name Watch-CodexCloseToQuit -CommandType Function -ErrorAction SilentlyContinue)) 'The retired per-window polling watchdog should not be loaded.'
 $devToolsBody = (Get-Command -Name Get-CodexDevToolsTargets -CommandType Function).ScriptBlock.ToString()
 Assert-True ($devToolsBody.Contains('ForEach-Object { $_ }')) 'Codex DevTools target enumeration should flatten multiple page targets.'
@@ -934,7 +942,8 @@ Assert-True (-not $textSelectorsOnly.Contains("'td'")) 'Payload text block targe
 Assert-True (-not $textSelectorsOnly.Contains("'th'")) 'Payload text block targeting should not include table headers.'
 Assert-True ($payload.Contains('MutationObserver')) 'Payload should reapply after React DOM changes.'
 Assert-True ($payload.Contains('records.every(mutationIsInsideComposer)')) 'Composer mutations should not rescan the full conversation on every keystroke.'
-Assert-True ($payload.Contains("attributeFilter: ['dir', 'contenteditable', 'data-thread-title']")) 'RTL observation should ignore unrelated React attribute churn.'
+Assert-True ($payload.Contains('characterData: true')) 'RTL observation should react to message text changes.'
+Assert-True (-not ($payload.Contains("attributeFilter: ['dir', 'contenteditable', 'data-thread-title']"))) 'RTL observation should ignore unrelated React attribute churn.'
 
 $splitSelectorPayload = Get-CodexSplitModelEffortSelectorPayload
 Assert-True ($splitSelectorPayload.Contains('data-codex-plus-model-button')) 'Split selector should expose a dedicated model button.'
@@ -1163,9 +1172,14 @@ Assert-True ($sidebarPagingPayload.Contains('getThreadHydrationManager(scope, tr
 Assert-True ($sidebarPagingPayload.Contains('requireCompleteTurnApis = false')) 'Synthetic navigation should default to the lightweight manager contract.'
 Assert-True ($sidebarPagingPayload.Contains('const cachedBindings = scope?.node?.cachedBindings')) 'Synthetic navigation should support legacy cached manager bindings.'
 Assert-True ($sidebarPagingPayload.Contains("scope.get(binding, 'local')")) 'Synthetic navigation should resolve legacy manager bindings on the local host.'
-Assert-True ($sidebarPagingPayload.Contains('existingConversation && Array.isArray(existingConversation.turns)')) 'Synthetic navigation should accept a registered conversation placeholder before its turns are populated.'
-Assert-True (-not $sidebarPagingPayload.Contains('existingConversation.turns.length > 0')) 'Synthetic navigation should not block on non-empty conversation history.'
-Assert-True ($sidebarPagingPayload.Contains('manager.maybeResumeConversation({')) 'Synthetic navigation should resume threads that are marked needs_resume.'
+Assert-True ($sidebarPagingPayload.Contains('function getConversationHistoryMetrics(conversation)')) 'Synthetic navigation should inspect both legacy and canonical conversation history.'
+Assert-True ($sidebarPagingPayload.Contains('function hasUsableConversationHistory(conversation)')) 'Synthetic navigation should distinguish loaded history from an empty conversation placeholder.'
+Assert-True ($sidebarPagingPayload.Contains('existingConversation && hasUsableConversationHistory(existingConversation)')) 'Synthetic navigation should bypass hydration only when the registered conversation has usable history.'
+Assert-True ($sidebarPagingPayload.Contains('manager.loadBackgroundThreadHistoryPage(threadId)')) 'Synthetic navigation should apply Codex''s background history page before routing an empty placeholder.'
+Assert-True ($sidebarPagingPayload.Contains("'thread navigation background history'")) 'Synthetic navigation background history should use a bounded phase label.'
+Assert-True (-not $sidebarPagingPayload.Contains('if (existingConversation && Array.isArray(existingConversation.turns))')) 'Synthetic navigation should not treat an empty turns array as loaded history.'
+Assert-True ($sidebarPagingPayload.Contains('manager.resumeConversationForUnavailableOwner.bind(manager)')) 'Synthetic navigation should resume threads before loading history.'
+Assert-True ($sidebarPagingPayload.Contains('typeof manager?.maybeResumeConversation === ''function''')) 'Synthetic navigation should retain compatibility with older resume APIs.'
 Assert-True ($sidebarPagingPayload.Contains("'thread navigation resume'")) 'Synthetic navigation resume should use a bounded phase label.'
 Assert-True ($sidebarPagingPayload.Contains('completeTurnsError')) 'Synthetic navigation should tolerate a concurrent resume when hydrated turns are already available.'
 Assert-True ($sidebarPagingPayload.Contains('manager.getCompleteConversationTurns(threadId)')) 'Synthetic navigation should materialize normalized turn history before routing.'
@@ -1206,6 +1220,9 @@ Assert-True ($sidebarPagingPayload.Contains('if (svg) svg.replaceWith(check)')) 
 Assert-True (-not $sidebarPagingPayload.Contains('if (svg) svg.replaceChildren()')) 'The preload check should not retain an empty spinner SVG that shifts it toward the title.'
 Assert-True ($sidebarPagingPayload.Contains('startupThreadPreloadCompletedIds.add(threadId)')) 'Each thread should transition to the completed indicator after preload.'
 Assert-True ($sidebarPagingPayload.Contains("hydrationManager.hydrateBackgroundThreads([threadId], { includeTurns: true })")) 'Startup preloading should hydrate complete turns through Codex''s canonical background path.'
+Assert-True ($sidebarPagingPayload.Contains('hydrationManager.loadBackgroundThreadHistoryPage(threadId)')) 'Startup preloading should apply background history when canonical hydration returns a metadata-only placeholder.'
+Assert-True ($sidebarPagingPayload.Contains('hydrationManager.getCompleteConversationTurns(threadId)')) 'Startup preloading should finish canonical history before marking a thread complete.'
+Assert-True ($sidebarPagingPayload.Contains("'complete background history'")) 'Startup complete-history loading should use a bounded phase label.'
 Assert-True (-not $sidebarPagingPayload.Contains('installThreadPreloadReadCache')) 'Startup preloading should not monkey-patch readThread and risk a self-referential hydration wait.'
 Assert-True (-not $sidebarPagingPayload.Contains('startupThreadOriginalReadThread')) 'Startup preloading should leave Codex''s readThread method intact.'
 Assert-True ($sidebarPagingPayload.Contains('startupThreadPreloadCompletedIds.has(threadId)')) 'Only fully hydrated synthetic preloads should bypass the redundant thread-loading overlay.'
@@ -1213,8 +1230,9 @@ Assert-True (-not $sidebarPagingPayload.Contains('getThreadResumeFunction')) 'St
 Assert-True ($sidebarPagingPayload.Contains('getThreadHydrationManager')) 'Startup preloading should resolve the full app-server manager required for conversation hydration.'
 Assert-True ($sidebarPagingPayload.Contains("typeof candidate.hydrateBackgroundThreads === 'function'")) 'The preload manager should expose Codex''s canonical background hydration path.'
 Assert-True ($sidebarPagingPayload.Contains('typeof candidate.getThreadWorkspaceState')) 'The preload manager should be distinguished from the lightweight sidebar conversation manager.'
-Assert-True ($sidebarPagingPayload.Contains('const hydratedTurns = hydratedConversation?.turns')) 'Preload completion should validate the conversation store consumed by the thread view.'
-Assert-True ($sidebarPagingPayload.Contains('hydratedItemCount === 0')) 'Preload completion should reject empty placeholder turns.'
+Assert-True ($sidebarPagingPayload.Contains('let historyMetrics = getConversationHistoryMetrics(hydratedConversation)')) 'Preload completion should validate the conversation store consumed by the thread view.'
+Assert-True ($sidebarPagingPayload.Contains('historyMetrics.itemCount === 0')) 'Preload completion should reject empty placeholder turns.'
+Assert-True ($sidebarPagingPayload.Contains('getConversationHistoryMetrics(hydratedConversation)')) 'Preload completion should validate canonical history when the compatibility turns array is empty.'
 Assert-True ($sidebarPagingPayload.Contains('threadTurnCounts')) 'Live preload diagnostics should report hydrated turn counts.'
 Assert-True ($sidebarPagingPayload.Contains('threadItemCounts')) 'Live preload diagnostics should report hydrated item counts.'
 Assert-True (-not $sidebarPagingPayload.Contains('THREAD_PRELOAD_MIN_DISPLAY_MS')) 'Preload completion should not wait on renderer timers that may be throttled in background windows.'
@@ -1540,6 +1558,8 @@ Assert-True ($activeDashboardStartCommands.Count -eq 0) 'Global manager should n
 $dashboardSource = Get-Content -Raw (Join-Path $repoRoot 'src\runtime\dashboard-server.ps1')
 Assert-True ($launchSource.Contains('Get-Content -LiteralPath $indexPath -Encoding UTF8')) 'Session display names should be read as UTF-8 so Hebrew names remain intact.'
 Assert-True ($launchSource.Contains('name = Get-CodexSessionDisplayName -SessionId $sessionId')) 'Premature-session alerts should resolve the session display name from the session index.'
+Assert-True ($launchSource.Contains('function Get-CodexSessionPromptPreview')) 'Premature-session alerts should have a useful fallback when Codex has not indexed a session name yet.'
+Assert-True ($launchSource.Contains('Get-CodexSessionDisplayName -SessionId ([string]$diagnostic.session) -Path $path')) 'Premature-session alerts should refresh the display name immediately before showing the alert.'
 Assert-True ($launchSource.Contains('function Get-CodexSessionIdFromPath')) 'Session monitoring should distinguish the conversation id from an appended task id in rollout filenames.'
 Assert-True ($launchSource.Contains('function Get-CodexSessionDiagnostic')) 'Premature-session alerts should reconstruct diagnostic context from the full JSONL session.'
 Assert-True ($launchSource.Contains('record_line')) 'Premature-session alerts should include the physical JSONL line number.'
@@ -1609,6 +1629,16 @@ try {
         Set-Content -LiteralPath $sessionIndexPathForNameTest -Encoding UTF8
     $env:USERPROFILE = $tmpSessionIndexRoot
     Assert-Equal $sessionNameForEncodingTest (Get-CodexSessionDisplayName -SessionId $sessionIdForNameTest) 'Session display name lookup should preserve Hebrew UTF-8 text.'
+    $fallbackSessionId = '019fc832-9d8b-7cf2-a813-9960cb9b1b95'
+    $fallbackSessionPath = Join-Path $tmpSessionIndexRoot "rollout-2026-09-05T12-31-54-${fallbackSessionId}.jsonl"
+    @(
+        (@{ type='session_meta'; payload=@{ id=$fallbackSessionId; cwd='C:\Users\Noam\Documents\code\codex-plus' } } | ConvertTo-Json -Compress)
+        (@{ type='response_item'; payload=@{ type='message'; role='user'; content=@(@{ type='input_text'; text='Fix the missing session title in the watchdog alert' }) } } | ConvertTo-Json -Depth 8 -Compress)
+    ) | Set-Content -LiteralPath $fallbackSessionPath -Encoding UTF8
+    Assert-Equal 'Fix the missing session title in the watchdog alert' (Get-CodexSessionDisplayName -SessionId $fallbackSessionId -Path $fallbackSessionPath) 'Unindexed sessions should use the first real user request as a display-name fallback.'
+    @{ id=$fallbackSessionId; thread_name='Indexed session title' } | ConvertTo-Json -Compress |
+        Add-Content -LiteralPath $sessionIndexPathForNameTest -Encoding UTF8
+    Assert-Equal 'Indexed session title' (Get-CodexSessionDisplayName -SessionId $fallbackSessionId -Path $fallbackSessionPath) 'A later session-index title should replace the prompt fallback.'
     $taskIdForNameTest = '019fc831-7bc2-75ba-9b18-729b91f81b03'
     $pairedRolloutPath = Join-Path $tmpSessionIndexRoot "rollout-2026-09-05T12-31-53-${sessionIdForNameTest}_${taskIdForNameTest}.jsonl"
     Assert-Equal $sessionIdForNameTest (Get-CodexSessionIdFromPath -Path $pairedRolloutPath) 'Rollout filenames with an appended task id should resolve the conversation id used by the session index.'
@@ -1653,9 +1683,14 @@ try {
     $prematurePending = $script:CodexPlusPrematurePending[$prematureSessionPath]
     Assert-True ($null -ne $prematurePending) 'Stale sessions should be retained as pending watchdog candidates.'
     Assert-True ($prematurePending.PSObject.Properties.Name -contains 'payload_name') 'Pending watchdog state should define payload_name before diagnostic enrichment.'
+    Assert-Equal $prematureSessionId $prematurePending.name 'An unindexed pending session should initially fall back to its id when no user prompt is available.'
+    $prematureSessionIndexPath = Join-Path $tmpPrematureSessionRoot '.codex\session_index.jsonl'
+    @{ id=$prematureSessionId; thread_name='Late indexed watchdog title' } | ConvertTo-Json -Compress |
+        Set-Content -LiteralPath $prematureSessionIndexPath -Encoding UTF8
     $prematureAlerts = @(Get-CodexPrematureSessionAlerts)
     Assert-Equal 1 $prematureAlerts.Count 'A stale non-terminal session should produce one watchdog alert.'
     Assert-Equal 'token_count' $prematureAlerts[0].last_type 'Watchdog alerts should retain the latest session event type.'
+    Assert-Equal 'Late indexed watchdog title' $prematureAlerts[0].name 'The watchdog should refresh a session title that was indexed after pending state was created.'
 
 $interruptedSessionId = '019fe0b7-f7ad-78e3-81aa-f6e581da20be'
 $interruptedSessionPath = Join-Path $tmpPrematureSessionRoot ".codex\sessions\2026\08\08\rollout-2026-08-08T12-37-00-$interruptedSessionId.jsonl"
@@ -1785,7 +1820,7 @@ Assert-True ($nativeNewWindowBody.Contains('AddSeconds(3)')) 'Programmatic Codex
 Assert-True ($nativeNewWindowBody.Contains('$responseText = @($response | Where-Object { $_ -is [string]')) 'Native window bridge parsing should ignore PowerShell task-result noise before the JSON response.'
 Assert-True ($launchSource.Contains('A newly opened project target exposes its project context')) 'Native titles should be synchronized after each newly injected target.'
 Assert-True ($launchSource.Contains('Retry briefly so') -and $launchSource.Contains('native taskbar title observes the project name')) 'Native titles should be retried after a new project target adopts its context.'
-Assert-True ($managerSource.Contains('@(100,250,500,1000)')) 'Native title settling should use bounded event-triggered retries.'
+Assert-True ($managerSource.Contains('@(100,500,1000,2000)')) 'Native title settling should use bounded event-triggered retries.'
 Assert-True ($launchSource.Contains('Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey')) 'Native title retries should stay scoped to the launched Codex Plus instance.'
 Assert-True ($launchSource.Contains('__CODEX_PLUS_USAGE_WINDOW_TITLE')) 'Native title synchronization should publish the same usage title to the app header.'
 Assert-True ($launchSource.Contains('Get-CodexPrematureSessionAlerts')) 'Runtime should monitor stale sessions for missing terminal events.'
@@ -1793,7 +1828,7 @@ Assert-True ($launchSource.Contains('Update-CodexPrematureSessionState')) 'Task 
 Assert-True ($managerSource.Contains('Refresh-PrematureSessionWatchdog')) 'Runtime should retain the watchdog implementation for direct diagnostics.'
 Assert-True (-not $managerSource.Contains("Set-ManagerTask -Key 'session-scan'")) 'Global manager should not schedule recurring session scans.'
 Assert-True ($launchSource.Contains('CodexPlusPrematurePending')) 'Task monitor should retain changed files until they finish or become inactive.'
-Assert-True ($launchSource.Contains('[DateTime]::Parse([string]$last[0].timestamp).ToUniversalTime()')) 'Premature-session activity should prefer the latest JSONL record timestamp over file mtime.'
+Assert-True ($launchSource.Contains('ConvertTo-CodexUtcDateTime -Value $last[0].timestamp')) 'Premature-session activity should prefer the latest JSONL record timestamp over file mtime.'
 Assert-True ($launchSource.Contains('$diagnostic.record_timestamp')) 'Premature-session alerts should re-read the latest JSONL timestamp before alerting.'
 Assert-True ($launchSource.Contains('$script:CodexPlusChangedSessionPaths')) 'Session monitor should track changed session paths from the file watcher.'
 Assert-True ($launchSource.Contains('-Tail 12')) 'Task monitor should read enough recent records to recognize goal continuation sequences.'
@@ -1803,10 +1838,13 @@ Assert-True ($launchSource.Contains('Get-CodexLatestRateLimitSummary -Paths')) '
 Assert-True ($launchSource.Contains('Get-Content -LiteralPath $latest.FullName -Tail 10')) 'Usage monitor should inspect only the last ten records of the newest changed session.'
 Assert-True ($managerSource.Contains('codex-plus-session-alert')) 'Runtime manager should publish premature-session alerts to Codex pages.'
 Assert-True ($managerSource.Contains('$payload = Get-CodexPlusPayloadBundle')) 'Runtime manager should build a fresh payload for every event-triggered target injection.'
-Assert-True ($managerSource.Contains('param($Shared, [string]$LauncherKey, [int]$Port, [string]$TargetId, [string]$TargetUrl, [string]$PatchScript)')) 'Target injection workers should receive the patch path and load the payload themselves.'
+Assert-True ($managerSource.Contains('param($Shared, [string]$LauncherKey, [int]$Port, [string]$TargetId, [string]$TargetUrl, [string]$PatchScript')) 'Target injection workers should receive the patch path and load the payload themselves.'
 Assert-True (-not $managerSource.Contains('CodexPlusTargetInjectionPayload')) 'Runtime manager should not retain the injection payload in process memory.'
 Assert-True ($managerSource.Contains('single event-triggered reconciliation')) 'Top-level target fallback should remain event-triggered, not periodic.'
-Assert-True ($managerSource.Contains('@($changedFiles)') -and $managerSource.Contains('@($recentFiles)')) 'Usage refresh should merge FileInfo collections through a pipeline-safe array construction.'
+Assert-True ($managerSource.Contains('$usageFileCache = @{}')) 'Usage refresh should retain a bounded per-file cache between notifications.'
+Assert-True ($managerSource.Contains('writes only re-read the changed file')) 'Usage refresh should avoid scanning every recent session on each file notification.'
+Assert-True ($managerSource.Contains('$rateLimitLines = @($tailLines | Where-Object')) 'Usage refresh should parse JSON only for tail records that can contain rate-limit data.'
+Assert-True ($managerSource.Contains("'usage-fallback'")) 'Usage refresh should retain an infrequent full-scan fallback for missed notifications.'
 Assert-True ($launchSource.Contains('System.Windows.Forms')) 'Premature-session alerts should use a native Windows form.'
 Assert-True ($launchSource.Contains("$button.Text = 'Dismiss'")) 'Windows session alert should provide a dismiss button.'
 Assert-True ($launchSource.Contains('ShowDialog')) 'Windows session alert should remain open until dismissed.'
@@ -1851,7 +1889,19 @@ Assert-True (-not $rtlPayload.Contains('data-codex-rtl-math-island')) 'RTL paylo
 Assert-True ($rtlPayload.Contains('unicode-bidi: plaintext !important;')) 'RTL prose should use plaintext bidi through a resilient important CSS rule.'
 Assert-True ($rtlPayload.Contains('ensureMixedLtrTail')) 'RTL prose should isolate a terminal Latin run without changing message text.'
 Assert-True ($rtlPayload.Contains('data-codex-rtl-ltr-tail')) 'Mixed RTL/LTR message blocks should mark their isolated terminal Latin run.'
+Assert-True ($rtlPayload.Contains('const punctuationMatch = /[.!?,;:)\]}]+$/u.exec(fullTail);')) 'Mixed RTL/LTR message blocks should keep terminal punctuation outside the LTR word span.'
+Assert-True ($rtlPayload.Contains('\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069')) 'Mixed RTL/LTR message blocks should tolerate trailing bidi formatting marks after punctuation.'
+Assert-True ($rtlPayload.Contains('data-codex-rtl-ltr-tail-container')) 'Markdown bdi tails should carry an RTL punctuation container.'
 Assert-True ($rtlPayload.Contains('createTreeWalker')) 'RTL prose should locate terminal text without flattening the message DOM.'
+Assert-True ($rtlPayload.Contains('/[A-Za-z]/u.test(current.textContent)')) 'RTL prose should locate a Latin tail when Markdown splits terminal punctuation into a separate text node.'
+Assert-True ($rtlPayload.Contains("if (wordText.length < (tail.textContent || '').length)")) 'RTL prose should not create an empty text node when Markdown already split the word from punctuation.'
+Assert-True ($rtlPayload.Contains('runRtlSelfCheck')) 'RTL payload should run an automatic startup self-check.'
+Assert-True ($rtlPayload.Contains('__CODEX_RTL_FIX_CODEX_SELF_CHECK')) 'RTL payload should publish the startup self-check result.'
+Assert-True ($rtlPayload.Contains('punctuationAfterTail')) 'RTL self-check should verify terminal punctuation placement.'
+Assert-True ($rtlPayload.Contains('periodRect.right <= wordRect.left + 0.5')) 'RTL self-check should require punctuation at the visual left/end of the Latin tail.'
+Assert-True ($rtlPayload -match '<ol class="list-decimal"><li>[^<]*Recents[^<]*<bdi>Projects\.?</bdi></li></ol>') 'RTL startup self-check should exercise the real ordered-list message structure and marker.'
+Assert-True ($rtlPayload.Contains('version: RTL_PAYLOAD_VERSION')) 'RTL payload should publish its version so stale engines can be replaced.'
+Assert-True ($rtlPayload.Contains('existingEngine.stop?.()')) 'RTL payload should stop a stale engine before installing its replacement.'
 Assert-True (-not $rtlPayload.Contains('replaceChild(fragment')) 'RTL payload should preserve original text nodes.'
 Assert-True ($rtlPayload.Contains('data-codex-rtl-table-direction')) 'RTL payload should flip RTL table column order.'
 Assert-True (-not $rtlPayload.Contains('codex-plus-rtl-settings-v1')) 'RTL payload should not persist removed widget settings.'

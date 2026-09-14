@@ -2172,19 +2172,107 @@ function Get-CodexSidebarPagingPayload {
     });
   }
 
+  function getConversationHistoryMetrics(conversation) {
+    if (!conversation) {
+      return { turnCount: 0, itemCount: 0 };
+    }
+
+    const legacyTurns = Array.isArray(conversation.turns) ? conversation.turns : [];
+    if (legacyTurns.length > 0) {
+      return {
+        turnCount: legacyTurns.length,
+        itemCount: legacyTurns.reduce((count, turn) => (
+          count + (Array.isArray(turn?.items) ? turn.items.length : 0)
+        ), 0)
+      };
+    }
+
+    // Newer Codex builds keep loaded turns in canonical history while the
+    // compatibility `conversation.turns` array remains empty. Count the
+    // canonical entities as well so a real history load is not mistaken for
+    // the empty conversation placeholder used by sidebar hydration.
+    const history = conversation.turnHistory?.kind === 'canonical'
+      ? conversation.turnHistory.history
+      : null;
+    const entitiesByKey = history?.entitiesByKey;
+    const canonicalTurns = Array.isArray(history?.islands)
+      ? history.islands.flatMap((island) => (
+        Array.isArray(island?.entries)
+          ? island.entries
+            .map((entry) => entitiesByKey?.[entry?.value])
+            .filter((turn) => turn && Array.isArray(turn.items))
+          : []
+      ))
+      : [];
+    return {
+      turnCount: canonicalTurns.length,
+      itemCount: canonicalTurns.reduce((count, turn) => count + turn.items.length, 0)
+    };
+  }
+
+  function hasUsableConversationHistory(conversation) {
+    const metrics = getConversationHistoryMetrics(conversation);
+    return metrics.turnCount > 0 && metrics.itemCount > 0;
+  }
+
+  async function ensureThreadResumedForHistory(manager, threadId, fallbackConversation = null) {
+    let conversation = typeof manager?.getConversation === 'function'
+      ? manager.getConversation(threadId)
+      : fallbackConversation;
+    const needsResume = typeof manager?.needsResume === 'function'
+      ? manager.needsResume(threadId)
+      : conversation?.resumeState === 'needs_resume';
+    const resumeConversation = typeof manager?.resumeConversationForUnavailableOwner === 'function'
+      ? manager.resumeConversationForUnavailableOwner.bind(manager)
+      : typeof manager?.maybeResumeConversation === 'function'
+        ? manager.maybeResumeConversation.bind(manager)
+        : null;
+    if (
+      !resumeConversation
+      || (!needsResume && conversation?.resumeState === 'resumed')
+    ) {
+      return conversation;
+    }
+
+    try {
+      const conversationCwd = typeof manager.getConversationCwd === 'function'
+        ? manager.getConversationCwd(threadId)
+        : conversation?.cwd;
+      await withThreadPreloadTimeout(
+        resumeConversation({
+          conversationId: threadId,
+          model: null,
+          serviceTier: null,
+          reasoningEffort: null,
+          workspaceRoots: [
+            conversationCwd || '/'
+          ],
+          collaborationMode: conversation?.latestCollaborationMode ?? null
+        }),
+        'thread navigation resume'
+      );
+      conversation = typeof manager.getConversation === 'function'
+        ? manager.getConversation(threadId)
+        : conversation;
+    } catch {
+      // A thread can already be resumed by another Codex window. Continue
+      // and let the history APIs report whether the store is usable.
+    }
+    return conversation;
+  }
+
   async function hydrateThreadForNavigation(manager, threadId) {
-    const existingConversation = typeof manager?.getConversation === 'function'
+    let existingConversation = typeof manager?.getConversation === 'function'
       ? manager.getConversation(threadId)
       : null;
     // A collapsed project may not have mounted its native thread row yet.
     // Hydrate through Codex's mounted manager before changing the route so the
     // synthetic row can open the conversation without activating the native
     // summary (which would expand the source project).
-    // A registered conversation with an empty turns array is still a valid
-    // navigation target. The native conversation view can hydrate/resume it
-    // after the route changes, so do not make clicking the synthetic row wait
-    // for background history to be populated.
-    if (existingConversation && Array.isArray(existingConversation.turns)) {
+    // A registered conversation with an empty turns array is only a metadata
+    // placeholder. Do not route to it yet: the native view treats that state
+    // as loaded and renders a blank transcript instead of fetching history.
+    if (existingConversation && hasUsableConversationHistory(existingConversation)) {
       return existingConversation;
     }
     if (typeof manager?.hydrateBackgroundThreads !== 'function') {
@@ -2196,29 +2284,32 @@ function Get-CodexSidebarPagingPayload {
       'thread navigation hydration'
     );
 
-    const needsResume = typeof manager.needsResume === 'function'
-      ? manager.needsResume(threadId)
-      : existingConversation?.resumeState === 'needs_resume';
-    if (needsResume && typeof manager.maybeResumeConversation === 'function') {
-      const conversation = typeof manager.getConversation === 'function'
-        ? manager.getConversation(threadId)
-        : existingConversation;
+    existingConversation = typeof manager.getConversation === 'function'
+      ? manager.getConversation(threadId)
+      : existingConversation;
+
+    existingConversation = await ensureThreadResumedForHistory(
+      manager,
+      threadId,
+      existingConversation
+    );
+
+    // `hydrateBackgroundThreads` intentionally preserves a resumed local
+    // conversation as a metadata-only placeholder on recent builds. This
+    // follow-up uses the manager's normal background-history path, which
+    // applies canonical turns to the mounted store before the route changes.
+    if (
+      !hasUsableConversationHistory(existingConversation)
+      && typeof manager.loadBackgroundThreadHistoryPage === 'function'
+    ) {
       try {
         await withThreadPreloadTimeout(
-          manager.maybeResumeConversation({
-            conversationId: threadId,
-            model: null,
-            serviceTier: null,
-            reasoningEffort: null,
-            workspaceRoots: conversation?.cwd ? [conversation.cwd] : ['/'],
-            collaborationMode: conversation?.latestCollaborationMode ?? null
-          }),
-          'thread navigation resume'
+          manager.loadBackgroundThreadHistoryPage(threadId),
+          'thread navigation background history'
         );
       } catch {
-        // A thread can already be resumed by another Codex window. Continue
-        // when background hydration produced usable turns; the route itself
-        // is still safe to open and avoids the old false "unavailable" state.
+        // Complete-history loading below may still succeed when another
+        // window is already hydrating the same thread.
       }
     }
 
@@ -2241,8 +2332,7 @@ function Get-CodexSidebarPagingPayload {
     const hydratedConversation = typeof manager.getConversation === 'function'
       ? manager.getConversation(threadId)
       : null;
-    const hasHydratedTurns = Array.isArray(hydratedConversation?.turns)
-      && hydratedConversation.turns.length > 0;
+    const hasHydratedTurns = hasUsableConversationHistory(hydratedConversation);
     if (
       !hasHydratedTurns
       && (!Array.isArray(completeTurns) || completeTurns.length === 0)
@@ -2384,19 +2474,50 @@ function Get-CodexSidebarPagingPayload {
           'background hydration'
         );
       }).then(() => {
-        const hydratedConversation = hydrationManager.getConversation(threadId);
-        const hydratedTurns = hydratedConversation?.turns;
-        if (!Array.isArray(hydratedTurns)) {
-          throw new Error('Background hydration did not populate the conversation store');
+        const currentConversation = hydrationManager.getConversation(threadId);
+        return ensureThreadResumedForHistory(
+          hydrationManager,
+          threadId,
+          currentConversation
+        );
+      }).then(() => {
+        const currentConversation = hydrationManager.getConversation(threadId);
+        if (
+          !hasUsableConversationHistory(currentConversation)
+          && typeof hydrationManager.loadBackgroundThreadHistoryPage === 'function'
+        ) {
+          updateStartupThreadPhase(threadId, 'loading-background-history');
+          return withThreadPreloadTimeout(
+            hydrationManager.loadBackgroundThreadHistoryPage(threadId),
+            'background history'
+          );
         }
-        const hydratedItemCount = hydratedTurns.reduce((count, turn) => (
-          count + (Array.isArray(turn?.items) ? turn.items.length : 0)
-        ), 0);
-        if (hydratedTurns.length > 0 && hydratedItemCount === 0) {
+        return null;
+      }).then(async () => {
+        let hydratedConversation = hydrationManager.getConversation(threadId);
+        let historyMetrics = getConversationHistoryMetrics(hydratedConversation);
+
+        // The background page intentionally starts with a bounded canonical
+        // slice. Finish the load before marking the row complete so a later
+        // click cannot inherit a blank or partial placeholder.
+        if (
+          historyMetrics.turnCount > 0
+          && typeof hydrationManager.getCompleteConversationTurns === 'function'
+        ) {
+          updateStartupThreadPhase(threadId, 'loading-complete-history');
+          await withThreadPreloadTimeout(
+            hydrationManager.getCompleteConversationTurns(threadId),
+            'complete background history'
+          );
+          hydratedConversation = hydrationManager.getConversation(threadId);
+          historyMetrics = getConversationHistoryMetrics(hydratedConversation);
+        }
+
+        if (historyMetrics.turnCount === 0 || historyMetrics.itemCount === 0) {
           throw new Error('Background hydration left only empty thread placeholders');
         }
-        startupThreadPreloadState.threadTurnCounts[threadId] = hydratedTurns.length;
-        startupThreadPreloadState.threadItemCounts[threadId] = hydratedItemCount;
+        startupThreadPreloadState.threadTurnCounts[threadId] = historyMetrics.turnCount;
+        startupThreadPreloadState.threadItemCounts[threadId] = historyMetrics.itemCount;
         startupThreadPreloadCompletedIds.add(threadId);
         updateStartupThreadPhase(threadId, 'complete');
         return hydratedConversation;

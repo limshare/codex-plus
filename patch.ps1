@@ -8,6 +8,7 @@ param(
     [switch]$Launch,
     [switch]$ShowLaunchSplash,
     [switch]$StartGlobalManager,
+    [AllowEmptyString()][string]$ManagerKey,
     [int]$PreferredPort,
     [AllowEmptyString()][string]$LauncherKey,
     [switch]$InstallCodexPlus,
@@ -59,7 +60,7 @@ foreach ($module in @(
 $script:CodexPlusPatchScriptPath = $PSCommandPath
 
 if ($StartGlobalManager) {
-    Start-CodexPlusGlobalManager
+    Start-CodexPlusGlobalManager -ManagerKey $ManagerKey
     return
 }
 

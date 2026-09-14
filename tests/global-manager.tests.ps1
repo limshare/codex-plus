@@ -36,6 +36,8 @@ Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'cdp-target'")) 'M
 Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'close-check'")) 'Manager should log close-check snapshots and decisions.'
 Assert-True ($managerSource.Contains("New-Item -ItemType File -Force -Path $LogPath")) 'Manager should create a fresh current log after rotation.'
 Assert-True ($managerSource.Contains('manager.log.old')) 'Manager should retain the previous diagnostic session log.'
+Assert-True ($managerSource.Contains('SafeManagerKey')) 'Debug managers should isolate their named pipe, mutex, health, and log files by manager key.'
+Assert-True ($managerSource.Contains('manager_key = $identity.ManagerKey')) 'Manager status should expose the exact manager identity.'
 Assert-True ($managerSource.Contains('Rotate-CodexPlusManagerLog')) 'Manager should rotate logs instead of deleting the previous session.'
 Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'manager-heartbeat'")) 'Manager should emit periodic lifecycle heartbeats.'
 Assert-True ($managerSource.Contains('function Get-ManagerProcessDiagnostics')) 'Manager should snapshot matching desktop processes for lifecycle diagnostics.'
@@ -60,18 +62,16 @@ Assert-True ($managerSource.Contains('[object[]]$ProcessDiagnostics = @()')) 'Or
 Assert-True ($managerSource.Contains('VisibleWindowObservationCount')) 'Window visibility must be confirmed across consecutive observations.'
 Assert-True ($managerSource.Contains('if ($Instance.VisibleWindowObservationCount -ge 2)')) 'Minimized agent startup must not be mistaken for a user-visible window.'
 Assert-True ($managerSource.Contains('LastVisibleWindowObservationAt')) 'Visible-window observations must not be double-counted within one startup event.'
-Assert-True ($managerSource.Contains('function Invoke-ManagerOrphanProcessPrompt')) 'Orphaned processes should require an explicit native modal confirmation.'
-Assert-True ($managerSource.Contains('function Resolve-ManagerOrphanProcesses')) 'Orphan cleanup should re-check windows before applying the modal decision.'
-Assert-True (-not $managerSource.Contains("orphan-processes-auto-kill-agent")) 'Agent orphan processes must not bypass the modal confirmation.'
-Assert-True ($managerSource.Contains("Add-Type -AssemblyName System.Windows.Forms")) 'Orphan cleanup should use a native modal confirmation.'
-Assert-True ($managerSource.Contains('if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) { $decision = ''kill'' }')) 'Orphan cleanup should kill only after an explicit Yes response.'
-Assert-True ($managerSource.Contains('# If the safety prompt cannot be shown, preserve the process.')) 'A failed safety prompt must preserve the orphaned process.'
-Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'orphan-process-prompt-shown'")) 'Manager should log orphan-process prompts.'
-Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'orphan-process-prompt-result'")) 'Manager should log the orphan-process modal decision.'
-Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'orphan-processes-kept'")) 'Manager should log when orphaned processes are kept.'
-Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'orphan-processes-kill-started'")) 'Manager should log before killing confirmed orphaned processes.'
+Assert-True ($managerSource.Contains('function Resolve-ManagerOrphanProcesses')) 'Orphan cleanup should re-check windows before terminating processes.'
+Assert-True (-not $managerSource.Contains('Invoke-ManagerOrphanProcessPrompt')) 'Orphan cleanup must not require a user approval dialog.'
+Assert-True (-not $managerSource.Contains('System.Windows.Forms.MessageBox')) 'Orphan cleanup must not open a native approval dialog.'
+Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'orphan-cleanup-started'")) 'Manager should log before cleaning orphaned processes.'
+Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'orphan-cleanup-complete'")) 'Manager should log the result of orphan cleanup.'
+Assert-True ($managerSource.Contains('automatic=$true')) 'Orphan cleanup should be explicitly automatic.'
+Assert-True ($managerSource.Contains('Remove-ManagerInstance -Key $Instance.Key -StopProcesses')) 'Orphan cleanup should terminate only the instance-owned process tree.'
+Assert-True ($managerSource.Contains('window-reappeared-before-cleanup')) 'A window that reappears during orphan cleanup must prevent process termination.'
 Assert-True ($managerSource.Contains('keep-visible-no-devtools-targets')) 'A visible window should be preserved even when CDP has no targets.'
-Assert-True ($managerSource.Contains('keep-visible-window-reappeared')) 'A window that reappears during the prompt should prevent process termination.'
+Assert-True ($managerSource.Contains('window-reappeared-before-cleanup')) 'A window that reappears during orphan cleanup should prevent process termination.'
 Assert-True ($managerSource.Contains('browser_process_count')) 'Heartbeats should summarize the live browser process and native window state.'
 Assert-True ($managerSource.Contains('manager-health.json')) 'Manager should persist a durable health heartbeat for post-crash startup diagnosis.'
 Assert-True ($managerSource.Contains('manager_generation')) 'Manager logs should correlate events to one manager generation.'
@@ -103,7 +103,9 @@ Assert-True ($managerSource.Contains('@(100,500,1000,2000)')) 'Target reconcilia
 Assert-True ($managerSource.Contains('eventType -eq 32770 -or $eventType -eq 32771')) 'Native window show/hide events should trigger target reconciliation for late-created content pages.'
 Assert-True ($managerSource.Contains('$payload = Get-CodexPlusPayloadBundle')) 'Target injection payload should be rebuilt for each target from the current runtime files.'
 Assert-True (-not $managerSource.Contains('CodexPlusTargetInjectionPayload')) 'Target injection payload should not be cached in the manager process.'
-Assert-True ($managerSource.Contains('[string]$TargetUrl, [string]$PatchScript)')) 'Target injection workers should load the current payload from the patch file.'
+Assert-True ($managerSource.Contains('[string]$TargetUrl, [string]$PatchScript')) 'Target injection workers should load the current payload from the patch file.'
+Assert-True ($managerSource.Contains('$InjectedTargetIds[$TargetId] = $true')) 'Injection workers should publish readiness directly after a successful renderer injection.'
+Assert-True ($managerSource.Contains('$InjectingTargetIds.Remove($TargetId)')) 'Injection workers should always clear their in-flight target marker.'
 Assert-True ($managerSource.Contains('Async.IsCompleted')) 'Injection completion handling should not synchronously block on a still-finishing worker.'
 Assert-True ($managerSource.Contains('webSocketDebuggerUrl = "ws://127.0.0.1:$Port/devtools/page/$TargetId"')) 'Event-driven target injection should address the exact target without enumerating targets.'
 Assert-True (-not $managerSource.Contains('Target.setAutoAttach')) 'Manager must not attach a debugger to browser pages because Codex annotations own that debugger session.'
@@ -120,6 +122,12 @@ Assert-True ($managerSource.Contains("fallback='persistent-cdp-lifecycle'")) 'Pe
 Assert-True ($managerSource.Contains('''-File'', (''"{0}"'' -f $scriptPath)')) 'Manager bootstrap should quote the installed runtime path, which contains a space.'
 Assert-True ($managerSource.Contains('function Wait-CodexPlusManagerStatus')) 'Manager bootstrap should retry a briefly busy health handshake.'
 Assert-True ($managerSource.Contains('Wait-CodexPlusManagerStatus -TimeoutMilliseconds 1000')) 'A concurrent launcher should not kill a healthy manager after one short pipe timeout.'
+Assert-True ($managerSource.Contains('-TimeoutMilliseconds 5000') -and $managerSource.Contains('-ConnectTimeoutMilliseconds 250')) 'A manager found during bootstrap should receive a longer bounded retry before replacement.'
+Assert-True ($managerSource.Contains('StartupTimeoutMilliseconds = 30000')) 'Manager bootstrap should allow a fresh runtime enough time to become ready.'
+Assert-True ($managerSource.Contains('TimeoutMilliseconds = 30000')) 'Renderer target startup should tolerate a fresh-port launch settling.'
+Assert-True ($managerSource.Contains('function Resolve-CodexPlusManagerKey')) 'Launch waits should map shortcut launcher keys to the owning shared or agent manager.'
+Assert-True ((Resolve-CodexPlusManagerKey -LauncherKey 'shortcut-specific-key') -eq 'shared') 'Regular shortcut launcher keys should wait on the shared manager.'
+Assert-True ((Resolve-CodexPlusManagerKey -LauncherKey 'codex-agent-test') -eq 'codex-agent-test') 'Agent launcher keys should wait on their isolated manager.'
 Assert-True ($managerSource.Contains('function Wait-CodexPlusManagerInstanceTarget')) 'Launch recovery should wait for the manager to observe the exact renderer target.'
 Assert-True ($managerSource.Contains('function Wait-CodexPlusManagerInstanceInjection')) 'Launch recovery should wait for renderer injection readiness.'
 Assert-True ($managerSource.Contains('injection_ready')) 'Manager status and health should expose injection readiness.'
@@ -127,6 +135,7 @@ Assert-True ($managerSource.Contains('injection_target_count')) 'Manager health 
 Assert-True ($managerSource.Contains('last_error')) 'Manager health should expose the latest instance error.'
 Assert-True (-not $managerSource.Contains('PollMilliseconds')) 'Manager should not expose a recurring poll interval.'
 Assert-True ($managerSource.Contains('$script:CodexPlusGlobalUsageAuthority = $true')) 'Only the manager should be authoritative for the shared usage cache.'
+Assert-True ($managerSource.Contains('CancelAfter(3000)')) 'CDP startup handshakes should be bounded on fresh ports.'
 Assert-True ($managerSource.Contains('FileSystemWatcher can report the write before the token_count')) 'Usage refresh should tolerate an early file notification.'
 Assert-True ($managerSource.Contains("Set-ManagerTask -Key 'usage-retry' -DelayMilliseconds 500")) 'Usage refresh should retry after an early file notification.'
 Assert-True ($managerSource.Contains('primary = $candidate.RateLimits.primary')) 'Usage refresh should cache the primary rate-limit window.'
@@ -142,6 +151,11 @@ Assert-True ($managerSource.Contains('UsagePublishPending')) 'A usage publicatio
 Assert-True ($managerSource.Contains('Update-CodexWindowTitles -Port $Instance.Port -LauncherKey $Instance.Key')) 'The usage refresh worker should publish the cached title to live Codex pages.'
 Assert-True ($managerSource.Contains('$instance.CdpStarting -and $instance.CdpAsync')) 'Manager should not duplicate an in-flight persistent CDP connection.'
 Assert-True ($managerSource.Contains("`$method -eq 'Target.targetInfoChanged'")) 'CDP target-info events should be deduplicated instead of creating a title-refresh feedback loop.'
+Assert-True ($managerSource.Contains('$targetInfoState = @{}')) 'The persistent CDP worker should keep a lightweight target identity cache.'
+Assert-True ($managerSource.Contains('metadata-only notifications before they enter the')) 'Metadata-only CDP target changes should be filtered before reaching the manager queue.'
+Assert-True ($managerSource.Contains('Do this before logging or scheduling')) 'Duplicate CDP target changes should be discarded before manager file IO and task scheduling.'
+Assert-True ($managerSource.Contains('TitleSettleCandidates = [hashtable]::Synchronized(@{})')) 'Native title settling should retain per-window follow-up state.'
+Assert-True ($managerSource.Contains('same candidate after every refresh creates a hot')) 'Native title settling should not requeue one candidate forever.'
 Assert-True (-not $managerSource.Contains("Set-ManagerTask -Key 'session-scan' -DelayMilliseconds 30000")) 'Session diagnostics should not run as a blocking manager timer.'
 Assert-True (-not $launcherSource.Contains('-StartCloseWatchdog')) 'Launcher should not create one watchdog per window.'
 Assert-True (-not $launcherSource.Contains('dashboard-server.ps1')) 'Launcher should not create one dashboard server per window.'
@@ -160,19 +174,24 @@ Assert-True ($managerSource.Contains('$normalizedScriptPaths')) 'Manager discove
 Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'instance-registration-reused'")) 'Manager should log when a shared registration reuses a healthy instance.'
 Assert-True ($managerSource.Contains('$existingProcessAlive')) 'Manager should preserve a shared instance while one of its assigned processes is alive.'
 Assert-True ($managerSource.Contains('$withinStartupWindow')) 'Manager should preserve a concurrent shared registration while its first process is still starting.'
-Assert-True ($managerSource.Contains('Stop-CodexAlertProcesses')) 'Manager should clean alert dialog processes.'
+Assert-True ($managerSource.Contains('ownership is ambiguous')) 'Legacy managers without an explicit key must be left untouched because their window ownership is ambiguous.'
+Assert-True ($managerSource.Contains('$matchesManagerKey = $hasRequestedManagerKey')) 'Stale-manager recovery must require an exact explicit manager key.'
+Assert-True (-not $managerSource.Contains('$hasRequestedManagerKey -or -not $hasAnyManagerKey')) 'Shared stale-manager recovery must not classify an unkeyed legacy process as shared.'
+Assert-True ($managerSource.Contains("instance-unregister-kept-live-window")) 'Unregister must preserve a live associated process/window until the normal close check observes it closed.'
+Assert-True ($managerSource.Contains('$seenLiveProcessIds')) 'Unregister protection should revalidate previously observed process IDs.'
+Assert-True (-not $managerSource.Contains('Stop-CodexAlertProcesses')) 'Manager instance cleanup must not terminate alert dialogs belonging to another manager or window.'
 
 $managerProcess = $null
 $contractKey = 'codex-plus-manager-contract-test'
 try {
     $managerProcess = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
-        '-NoProfile','-ExecutionPolicy','Bypass','-File',$patchScript,'-SkipMain','-StartGlobalManager'
+        '-NoProfile','-ExecutionPolicy','Bypass','-File',$patchScript,'-SkipMain','-StartGlobalManager','-ManagerKey',$contractKey
     )
     $ready = $false
-    $deadline = [DateTime]::UtcNow.AddSeconds(7)
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
     do {
         try {
-            $status = Send-CodexPlusManagerCommand -Command @{ action='status' } -ConnectTimeoutMilliseconds 150
+            $status = Send-CodexPlusManagerCommand -Command @{ action='status' } -ConnectTimeoutMilliseconds 150 -ManagerKey $contractKey
             $ready = [bool]$status.ok
         } catch { }
         if (-not $ready) { Start-Sleep -Milliseconds 75 }
@@ -180,7 +199,7 @@ try {
     Assert-True $ready 'Manager pipe should become ready.'
     $initialStatus = $status
 
-    $registration = Send-CodexPlusManagerCommand -Command @{
+    $registration = Send-CodexPlusManagerCommand -ManagerKey $contractKey -Command @{
         action='register'
         launcher_key=$contractKey
         port=29991
@@ -191,7 +210,7 @@ try {
     Assert-True ($registration.instance_count -ge ([int]$initialStatus.instance_count + 1)) 'Manager status should include the new instance without discarding existing instances.'
     Assert-True ($matchingRegistration[0].launcher_key -eq $contractKey) 'Manager status should return the registered launcher key.'
 
-    $unregistered = Send-CodexPlusManagerCommand -Command @{ action='unregister'; launcher_key=$contractKey }
+    $unregistered = Send-CodexPlusManagerCommand -Command @{ action='unregister'; launcher_key=$contractKey } -ManagerKey $contractKey
     $matchingAfterUnregister = @($unregistered.instances | Where-Object { $_.launcher_key -eq $contractKey })
     Assert-True ($unregistered.ok -and $matchingAfterUnregister.Count -eq 0) 'Manager should unregister the exact requested identity.'
 
@@ -200,7 +219,7 @@ try {
         Assert-True (-not [bool](Get-Process -Id $managerProcess.Id -ErrorAction SilentlyContinue)) 'Manager should exit five seconds after its final managed instance is removed.'
     }
 } finally {
-    try { Send-CodexPlusManagerCommand -Command @{ action='unregister'; launcher_key=$contractKey } -ConnectTimeoutMilliseconds 100 | Out-Null } catch { }
+    try { Send-CodexPlusManagerCommand -Command @{ action='unregister'; launcher_key=$contractKey } -ConnectTimeoutMilliseconds 100 -ManagerKey $contractKey | Out-Null } catch { }
     if ($managerProcess -and (Get-Process -Id $managerProcess.Id -ErrorAction SilentlyContinue)) {
         Stop-Process -Id $managerProcess.Id -Force -ErrorAction SilentlyContinue
     }

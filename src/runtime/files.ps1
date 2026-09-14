@@ -7,7 +7,28 @@ function Get-CodexUsageDashboardServerScriptPath {
 }
 
 function Get-CodexPlusManagerExecutablePath {
-    Join-Path (Get-CodexPlusRuntimeRoot) 'src\runtime\ChatGPT Codex Plus Manager.exe'
+    Join-Path (Get-CodexPlusRuntimeRoot) ("src\runtime\manager-host\{0}\ChatGPT Codex Plus Manager.exe" -f (Get-CodexPlusRuntimeVersion))
+}
+
+function Get-CodexPlusFileSha256 {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $hashCommand = Get-Command -Name Get-FileHash -ErrorAction SilentlyContinue
+    if ($hashCommand) {
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    }
+
+    # The bundled/restricted PowerShell host does not always load the Utility
+    # module. Keep runtime staging deterministic without depending on the
+    # optional Get-FileHash cmdlet.
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString(
+            $algorithm.ComputeHash([System.IO.File]::ReadAllBytes($Path))
+        )).Replace('-', '')
+    } finally {
+        $algorithm.Dispose()
+    }
 }
 
 function Install-CodexPlusRuntimeFiles {
@@ -86,14 +107,18 @@ function Install-CodexPlusRuntimeFiles {
         $commitStarted = $true
         foreach ($item in $items) {
             $staged = Join-Path $stageRoot $item
-            $destination = Join-Path $runtimeRoot $item
+            $destination = if ($item -eq 'src/runtime/ChatGPT Codex Plus Manager.exe') {
+                Get-CodexPlusManagerExecutablePath
+            } else {
+                Join-Path $runtimeRoot $item
+            }
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
             if (Test-Path -LiteralPath $destination -PathType Leaf) {
                 $existing = Get-Item -LiteralPath $destination -ErrorAction Stop
                 $incoming = Get-Item -LiteralPath $staged -ErrorAction Stop
                 if ($existing.Length -eq $incoming.Length -and
-                    (Get-FileHash -LiteralPath $existing.FullName -Algorithm SHA256).Hash -eq
-                    (Get-FileHash -LiteralPath $incoming.FullName -Algorithm SHA256).Hash) {
+                    (Get-CodexPlusFileSha256 -Path $existing.FullName) -eq
+                    (Get-CodexPlusFileSha256 -Path $incoming.FullName)) {
                     continue
                 }
             }

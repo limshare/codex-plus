@@ -3,6 +3,7 @@ param(
     [AllowEmptyString()][string]$LauncherKey,
     [int]$Port,
     [AllowEmptyString()][string]$UserDataDirectory,
+    [AllowEmptyString()][string]$ManagerKey,
     [switch]$Raw
 )
 
@@ -11,12 +12,13 @@ $requestedAction = $Action
 $requestedLauncherKey = $LauncherKey
 $requestedPort = $Port
 $requestedUserDataDirectory = $UserDataDirectory
+$requestedManagerKey = $ManagerKey
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repoRoot 'patch.ps1') -SkipMain
 
 switch ($requestedAction) {
     'Status' {
-        $result = Send-CodexPlusManagerCommand -Command @{ action = 'status' }
+        $result = Send-CodexPlusManagerCommand -Command @{ action = 'status' } -ManagerKey $requestedManagerKey
     }
     'Register' {
         if ([string]::IsNullOrWhiteSpace($requestedLauncherKey) -or $requestedPort -le 0) {
@@ -25,11 +27,11 @@ switch ($requestedAction) {
         if ([string]::IsNullOrWhiteSpace($requestedUserDataDirectory)) {
             $requestedUserDataDirectory = Get-CodexPlusUserDataDirectory -LauncherKey $requestedLauncherKey
         }
-        $result = Register-CodexPlusManagerInstance -LauncherKey $requestedLauncherKey -Port $requestedPort -UserDataDirectory $requestedUserDataDirectory
+        $result = Register-CodexPlusManagerInstance -LauncherKey $requestedLauncherKey -ManagerKey $requestedManagerKey -Port $requestedPort -UserDataDirectory $requestedUserDataDirectory
     }
     'Unregister' {
         if ([string]::IsNullOrWhiteSpace($requestedLauncherKey)) { throw 'Unregister requires -LauncherKey.' }
-        $result = Unregister-CodexPlusManagerInstance -LauncherKey $requestedLauncherKey
+        $result = Unregister-CodexPlusManagerInstance -LauncherKey $requestedLauncherKey -ManagerKey $requestedManagerKey
     }
 }
 

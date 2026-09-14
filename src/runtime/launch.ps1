@@ -540,15 +540,109 @@ $script:CodexPlusAutoContinuationAttempted = @{}
 $script:CodexPlusPrematurePending = [hashtable]::Synchronized(@{})
 $script:CodexPlusChangedSessionPaths = [hashtable]::Synchronized(@{})
 
+function Get-CodexSessionPromptPreview {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    try {
+        foreach ($line in @(Get-Content -LiteralPath $Path -Encoding UTF8 -TotalCount 200 -ErrorAction Stop)) {
+            try { $record = $line | ConvertFrom-Json -ErrorAction Stop } catch { continue }
+            if ($record.type -ne 'response_item' -or
+                $record.payload.type -ne 'message' -or
+                $record.payload.role -ne 'user') { continue }
+
+            $text = @($record.payload.content | ForEach-Object {
+                if ($_.text) { [string]$_.text }
+            }) -join "`n"
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+
+            # Codex writes the recommended-plugin and runtime instruction
+            # blocks as synthetic user messages before the user's request.
+            # They are context, not a useful session name.
+            if ($text -match '(?is)^\s*<recommended_plugins>') { continue }
+            if ($text -match '(?is)^\s*<permissions instructions>') { continue }
+            if ($text -match '(?is)^\s*<collaboration_mode>') { continue }
+            if ($text -match '(?is)^\s*<apps_instructions>') { continue }
+            if ($text -match '(?is)^\s*<plugins_instructions>') { continue }
+
+            $preview = ($text -replace '\s+', ' ').Trim()
+            if (-not $preview) { continue }
+            if ($preview.Length -gt 160) {
+                return $preview.Substring(0, 159).TrimEnd() + '…'
+            }
+            return $preview
+        }
+    } catch { }
+    return ''
+}
+
 function Get-CodexSessionDisplayName {
-    param([Parameter(Mandatory)][string]$SessionId)
-    $indexPath = Join-Path $env:USERPROFILE '.codex\session_index.jsonl'
-    if (-not (Test-Path -LiteralPath $indexPath)) { return $SessionId }
-    foreach ($line in @(Get-Content -LiteralPath $indexPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
-        try { $entry = $line | ConvertFrom-Json } catch { continue }
-        if ([string]$entry.id -eq $SessionId -and $entry.thread_name) { return [string]$entry.thread_name }
+    param(
+        [Parameter(Mandatory)][string]$SessionId,
+        [string]$Path = ''
+    )
+
+    if (-not $script:CodexPlusSessionDisplayNameCache) {
+        $script:CodexPlusSessionDisplayNameCache = @{}
     }
-    return $SessionId
+    $indexPath = Join-Path $env:USERPROFILE '.codex\session_index.jsonl'
+    $indexStamp = if (Test-Path -LiteralPath $indexPath -PathType Leaf) {
+        try { (Get-Item -LiteralPath $indexPath -ErrorAction Stop).LastWriteTimeUtc.Ticks } catch { 0L }
+    } else { 0L }
+    $pathStamp = if ($Path -and (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        try { (Get-Item -LiteralPath $Path -ErrorAction Stop).LastWriteTimeUtc.Ticks } catch { 0L }
+    } else { 0L }
+    $cacheKey = '{0}|{1}' -f $SessionId, $Path
+    $cached = $script:CodexPlusSessionDisplayNameCache[$cacheKey]
+    if ($cached -and
+        [int64]$cached.index_stamp -eq [int64]$indexStamp -and
+        ([string]$cached.source -eq 'index' -or
+            [int64]$cached.path_stamp -eq [int64]$pathStamp)) {
+        return [string]$cached.name
+    }
+
+    $candidateIds = [Collections.Generic.List[string]]::new()
+    if ($SessionId) { $candidateIds.Add($SessionId) }
+    if ($Path) {
+        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+        $uuidPattern = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+        foreach ($match in [regex]::Matches($baseName, $uuidPattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            if ($match.Value -and -not $candidateIds.Contains($match.Value)) {
+                $candidateIds.Add($match.Value)
+            }
+        }
+    }
+
+    if (Test-Path -LiteralPath $indexPath -PathType Leaf) {
+        $indexedName = ''
+        foreach ($line in @(Get-Content -LiteralPath $indexPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+            try { $entry = $line | ConvertFrom-Json } catch { continue }
+            if ($candidateIds -contains ([string]$entry.id) -and $entry.thread_name) {
+                # Keep the last entry for a session in case Codex updates its
+                # generated title after the watchdog first sees the file.
+                $indexedName = [string]$entry.thread_name
+            }
+        }
+        if ($indexedName) {
+            $script:CodexPlusSessionDisplayNameCache[$cacheKey] = [pscustomobject]@{
+                name = $indexedName
+                index_stamp = $indexStamp
+                path_stamp = $pathStamp
+                source = 'index'
+            }
+            return $indexedName
+        }
+    }
+
+    $promptPreview = if ($Path) { Get-CodexSessionPromptPreview -Path $Path } else { '' }
+    $resolvedName = if ($promptPreview) { $promptPreview } else { $SessionId }
+    $script:CodexPlusSessionDisplayNameCache[$cacheKey] = [pscustomobject]@{
+        name = $resolvedName
+        index_stamp = $indexStamp
+        path_stamp = $pathStamp
+        source = 'path'
+    }
+    return $resolvedName
 }
 
 function Get-CodexSessionIdFromPath {
@@ -561,6 +655,39 @@ function Get-CodexSessionIdFromPath {
     $singleMatch = [regex]::Match($baseName, "(?<session>$uuidPattern)$", [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     if ($singleMatch.Success) { return [string]$singleMatch.Groups['session'].Value }
     return $baseName
+}
+
+function ConvertTo-CodexUtcDateTime {
+    param($Value)
+
+    if ($null -eq $Value) { return $null }
+    try {
+        # PowerShell 7's ConvertFrom-Json promotes ISO timestamps to DateTime
+        # values. Preserve the UTC kind instead of converting that value to a
+        # culture-formatted string and parsing it back in the user's locale.
+        if ($Value -is [DateTimeOffset]) { return ([DateTimeOffset]$Value).UtcDateTime }
+        if ($Value -is [DateTime]) {
+            $date = [DateTime]$Value
+            if ($date.Kind -eq [DateTimeKind]::Unspecified) {
+                return [DateTime]::SpecifyKind($date, [DateTimeKind]::Utc)
+            }
+            return $date.ToUniversalTime()
+        }
+
+        $text = [string]$Value
+        if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+        $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+        $parsedOffset = [DateTimeOffset]::MinValue
+        if ([DateTimeOffset]::TryParse($text, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsedOffset)) {
+            return $parsedOffset.UtcDateTime
+        }
+        $parsedDate = [DateTime]::MinValue
+        if ([DateTime]::TryParse($text, [Globalization.CultureInfo]::CurrentCulture, $styles, [ref]$parsedDate)) {
+            return $parsedDate.ToUniversalTime()
+        }
+    } catch {
+    }
+    return $null
 }
 
 function Test-CodexTerminalPayload {
@@ -609,9 +736,10 @@ function Get-CodexSessionDiagnostic {
                 }
             }
             if ($recordType -in @('session_meta') -or $payloadType -eq 'thread_settings_applied') { continue }
+            $recordTimestamp = ConvertTo-CodexUtcDateTime -Value $record.timestamp
             $last = [pscustomobject]@{
                 line = $lineNumber
-                timestamp = if ($record.timestamp) { [string]$record.timestamp } else { '' }
+                timestamp = if ($recordTimestamp) { $recordTimestamp.ToString('o') } elseif ($record.timestamp) { [string]$record.timestamp } else { '' }
                 record_type = $recordType
                 payload_type = $payloadType
                 payload_name = if ($payload -and $payload.name) { [string]$payload.name } else { '' }
@@ -835,13 +963,33 @@ function Update-CodexPrematureSessionState {
         if ($last.Count -eq 0) { continue }
         $payload = $last[0].payload
         if (-not $payload) { continue }
-        $diagnostic = Get-CodexSessionDiagnostic -Path $file.FullName
-        if ($diagnostic -and $diagnostic.active_turn_terminal) {
-            # A delayed item_completed record can be appended after the terminal
-            # event. Do not let that late record revive a completed turn.
+        $tailHasTerminal = $false
+        $tailTaskStartedTurnId = ''
+        foreach ($record in $sessionRecords) {
+            $recordPayload = if ($record -and $record.payload) { $record.payload } elseif ($record -and $record.event_msg) { $record.event_msg } else { $null }
+            if (-not $recordPayload) { continue }
+            if ($record.type -eq 'event_msg' -and $recordPayload.type -eq 'task_started') {
+                $tailTaskStartedTurnId = if ($recordPayload.turn_id) { [string]$recordPayload.turn_id } else { '' }
+            } elseif (Test-CodexTerminalPayload -Payload $recordPayload) {
+                $terminalTurnId = if ($recordPayload.turn_id) { [string]$recordPayload.turn_id } else { '' }
+                if (-not $tailTaskStartedTurnId -or -not $terminalTurnId -or $terminalTurnId -eq $tailTaskStartedTurnId) {
+                    $tailHasTerminal = $true
+                }
+            }
+        }
+        if ($tailHasTerminal) {
+            # A late item_completed record may follow task_complete in the
+            # bounded tail. Treat the visible terminal event as authoritative;
+            # the full diagnostic reader remains the final guard before any
+            # alert is shown.
             $script:CodexPlusPrematurePending.Remove($path)
             continue
         }
+        # This path runs for every FileSystemWatcher notification. The full
+        # diagnostic reader is intentionally reserved for the bounded alert
+        # decision below; reading an entire growing session file here would
+        # turn normal token streaming into a CPU-bound manager loop. The alert
+        # path still revalidates active_turn_terminal before showing anything.
         if (Test-CodexGoalContinuationSequence -Records $sessionRecords) {
             # Goal continuations can spend several minutes reconnecting before
             # the first assistant event is appended. That is expected waiting,
@@ -851,10 +999,8 @@ function Update-CodexPrematureSessionState {
         }
         $project = if ($payload.cwd) { Split-Path -Leaf ([string]$payload.cwd) } else { 'unknown' }
         $sessionId = Get-CodexSessionIdFromPath -Path $file.FullName
-        $recordActivity = $null
-        if ($last[0].timestamp) {
-            try { $recordActivity = [DateTime]::Parse([string]$last[0].timestamp).ToUniversalTime() } catch { $recordActivity = $null }
-        }
+        $recordActivity = ConvertTo-CodexUtcDateTime -Value $last[0].timestamp
+        $recordTimestamp = if ($recordActivity) { $recordActivity.ToString('o') } elseif ($last[0].timestamp) { [string]$last[0].timestamp } else { '' }
         $lastActivity = if ($recordActivity) { $recordActivity } else { $file.LastWriteTimeUtc }
         if (Test-CodexReasoningRecord -Record $last[0] -Payload $payload) {
             $script:CodexPlusPrematurePending.Remove($path)
@@ -862,7 +1008,7 @@ function Update-CodexPrematureSessionState {
         }
         if (Test-CodexShellError -Payload $payload) {
             $script:CodexPlusPrematurePending[$path] = [pscustomobject]@{
-                name = Get-CodexSessionDisplayName -SessionId $sessionId
+                name = Get-CodexSessionDisplayName -SessionId $sessionId -Path $file.FullName
                 session = $sessionId
                 turn = if ($payload.turn_id) { [string]$payload.turn_id } else { '' }
                 project = $project
@@ -870,7 +1016,7 @@ function Update-CodexPrematureSessionState {
                 path = $file.FullName
                 last_type = [string]$payload.type
                 record_line = 0
-                record_timestamp = if ($last[0].timestamp) { [string]$last[0].timestamp } else { '' }
+                record_timestamp = $recordTimestamp
                 record_id = if ($payload.id) { [string]$payload.id } else { '' }
                 record_type = 'event_msg'
                 payload_name = if ($payload.name) { [string]$payload.name } else { '' }
@@ -887,7 +1033,7 @@ function Update-CodexPrematureSessionState {
         }
         $hasStartedTurn = @($sessionRecords | Where-Object { $_.type -eq 'event_msg' -and $_.payload.type -eq 'task_started' }).Count -gt 0
         $script:CodexPlusPrematurePending[$path] = [pscustomobject]@{
-            name = Get-CodexSessionDisplayName -SessionId $sessionId
+            name = Get-CodexSessionDisplayName -SessionId $sessionId -Path $file.FullName
             session = $sessionId
             turn = if ($payload.turn_id) { [string]$payload.turn_id } else { '' }
             project = $project
@@ -895,7 +1041,7 @@ function Update-CodexPrematureSessionState {
             path = $file.FullName
             last_type = [string]$payload.type
             record_line = 0
-            record_timestamp = if ($last[0].timestamp) { [string]$last[0].timestamp } else { '' }
+            record_timestamp = $recordTimestamp
             record_id = if ($payload.id) { [string]$payload.id } else { '' }
             record_type = 'event_msg'
             payload_name = if ($payload.name) { [string]$payload.name } else { '' }
@@ -924,9 +1070,10 @@ function Get-CodexPrematureSessionAlerts {
             $script:CodexPlusPrematurePending.Remove($path)
             continue
         }
-        $recordActivity = $null
-        if ($diagnostic.record_timestamp) {
-            try { $recordActivity = [DateTime]::Parse($diagnostic.record_timestamp).ToUniversalTime() } catch { $recordActivity = $null }
+        $recordActivity = ConvertTo-CodexUtcDateTime -Value $diagnostic.record_timestamp
+        $displayName = Get-CodexSessionDisplayName -SessionId ([string]$diagnostic.session) -Path $path
+        if ($displayName) {
+            $pending | Add-Member -NotePropertyName name -NotePropertyValue $displayName -Force
         }
         if ($recordActivity -and $recordActivity -gt $pending.last_activity) {
             Update-CodexPrematureSessionState -Paths @($path)
@@ -2331,9 +2478,25 @@ function Test-CodexProcessMatchesCodexPlusInstance {
         return $false
     }
 
-    $expectedUserDataDir = Normalize-CodexPlusMatchPath -Path (Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey)
+    # Agent windows intentionally use an isolated profile.  Do not resolve
+    # every launcher key through the shared profile: doing so makes an agent
+    # cleanup match the user's shared browser and can close unrelated windows.
+    $isAgentLauncher = Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey
+    $expectedUserDataDir = if ($isAgentLauncher) {
+        Normalize-CodexPlusMatchPath -Path (Get-CodexPlusAgentUserDataDirectory -AgentKey $LauncherKey)
+    } else {
+        Normalize-CodexPlusMatchPath -Path (Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey)
+    }
     if ($expectedUserDataDir) {
-        return (Get-CodexProcessUserDataDirectory -Process $Process) -eq $expectedUserDataDir
+        $processUserDataDir = Get-CodexProcessUserDataDirectory -Process $Process
+        if ($processUserDataDir -ne $expectedUserDataDir) {
+            return $false
+        }
+        # A profile is the primary identity for shared shortcut launches. For
+        # isolated agents, also require the requested port so a stale/reused
+        # agent profile on another debug port cannot be selected.
+        $processPort = Get-CodexProcessRtlDebugPort -Process $Process
+        return -not $isAgentLauncher -or $Port -le 0 -or $processPort -le 0 -or $processPort -eq $Port
     }
 
     return Test-CodexProcessHasRtlDebugPort -Process $Process -Port $Port
@@ -2615,7 +2778,17 @@ function Get-CodexPlusLaunchPort {
     $port = if ($PreferredPort -gt 0) { $PreferredPort } else { Get-CodexPlusDefaultPort }
     $matchingProcesses = @(
         Get-CodexDesktopProcesses | Where-Object {
-            Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $port -LauncherKey $LauncherKey
+            if (Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey) {
+                Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $port -LauncherKey $LauncherKey
+            } else {
+                # Regular shortcuts intentionally share one profile. Resolve
+                # that live browser before honoring a shortcut's preferred
+                # port; the manager will continue using the browser's actual
+                # debug port. Agent profiles remain port-scoped above.
+                (Test-CodexProcessIsBrowserProcess -Process $_) -and
+                    (Get-CodexProcessUserDataDirectory -Process $_) -eq
+                    (Normalize-CodexPlusMatchPath -Path (Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey))
+            }
         }
     )
     if ($matchingProcesses.Count -gt 0) {
@@ -2650,10 +2823,14 @@ function Stop-CodexDesktopProcesses {
             # Its renderer/utility ChatGPT.exe children do not carry the
             # browser-only command-line markers, so collect them below by
             # walking ParentProcessId instead of filtering them out here.
-            $isKnownProcess = $knownIds -contains $processId
             $isMatchingBrowser = (Test-CodexProcessIsBrowserProcess -Process $process) -and
                 (Test-CodexProcessMatchesCodexPlusInstance -Process $process -Port $Port -LauncherKey $LauncherKey)
-            if (-not $isKnownProcess -and -not $isMatchingBrowser) {
+            # A recorded PID is only a hint. Windows can reuse a PID after a
+            # Codex process exits, so never let the hint bypass the profile /
+            # port identity check. The known-id set is still useful for
+            # diagnostics and for descendants of an identity-matched root.
+            $isKnownMatchingProcess = $knownIds -contains $processId -and $isMatchingBrowser
+            if (-not $isKnownMatchingProcess -and -not $isMatchingBrowser) {
                 continue
             }
         } else {
@@ -2740,9 +2917,6 @@ function Stop-CodexDesktopProcesses {
         }
     }
 
-    if (-not $script:MockCodexProcesses) {
-        try { Stop-CodexAlertProcesses } catch { }
-    }
 }
 
 function Start-CodexWithRtlDebug {
