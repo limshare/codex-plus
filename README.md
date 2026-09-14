@@ -1,56 +1,58 @@
-<div align="center">
+# Codex Plus
 
-# ⚡ Codex Plus
+**A local enhancement and bidirectional (RTL) layout layer for Codex Desktop on Windows.**
 
-**A local enhancement layer for Codex Desktop on Windows.**
+Codex Plus brings automatic Hebrew, Arabic, Persian, and mixed-direction text rendering to Codex Desktop, with managed shortcuts, configurable Hebrew replies, and a standalone Windows installer.
 
-[Features](#-features) · [Quick Start](#-quick-start) · [Usage](#-usage) · [Configuration](#-configuration) · [Verification](#-verification)
-
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#-requirements)
-[![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE.svg)](#-requirements)
-
-</div>
-
-> Codex Plus adds a local, conversation-aware RTL layer to Codex Desktop while leaving the Microsoft Store installation untouched.
+It installs a small local runtime that launches Codex through `Codex Plus` shortcuts, opens a loopback-only DevTools port, and injects an idempotent runtime patch into the renderer. The Microsoft Store package under `WindowsApps` remains untouched.
 
 Codex Plus is based on the upstream [`codex-rtl-fix`](https://github.com/Ben-Boaron0/codex-rtl-fix) repository and extends that foundation for our own Codex-enhancement workflow.
 
-It installs a small local runtime that launches Codex through `Codex Plus` shortcuts, opens a loopback-only DevTools port, and injects an idempotent runtime patch into the renderer. It does not modify the Microsoft Store package under `WindowsApps`.
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6.svg)](#requirements)
+[![PowerShell](https://img.shields.io/badge/PowerShell-5.1%20%7C%207-5391FE.svg)](#requirements)
 
-## ✨ Features
+---
 
-- **Conversation-aware RTL** — automatically detects Hebrew, Arabic, Persian, and mixed RTL/LTR text.
-- **Technical text protection** — keeps LaTeX and bare arithmetic expressions LTR, flips RTL tables correctly, and preserves code blocks and the Codex chrome.
-- **One-click launchers** — creates `Codex Plus` shortcuts that launch Codex with local enhancement injection.
-- **Hebrew reply mode** — enabled by default and controlled with `ReplyLanguage Hebrew` or `ReplyLanguage Off`.
-- **Local and reversible** — uses `%LOCALAPPDATA%\Codex Plus` and keeps the Microsoft Store installation untouched.
-- **Safe operations** — includes automatic runtime updates, rollback-safe activation, graphics-driver checks, process checks, and version compatibility verification.
-- **No-question installation** — both the EXE and PowerShell installation paths install directly without a maintenance menu or configuration prompts.
+## Features
 
-## 📦 Requirements
+- **Full Bidirectional (RTL) Support:**
+  - Conversation-scoped automatic language detection for Hebrew, Arabic, Persian, and mixed RTL/LTR text.
+  - Correct RTL table layout and text direction.
+  - Preserves strict LTR for LaTeX, bare arithmetic expressions, and code blocks, while preserving the Codex chrome.
+- **Managed Codex Plus Shortcuts:**
+  - Launch Codex with local enhancement injection from dedicated shortcuts.
+  - Reuse the shared Codex profile and open another native window on subsequent launches.
+- **Configurable Reply Language:**
+  - Hebrew replies enabled by default.
+  - Use `-ReplyLanguage Hebrew` or `-ReplyLanguage Off`.
+- **Non-Invasive Architecture:**
+  - The Microsoft Store installation under `WindowsApps` remains untouched.
+  - Runs through loopback-only DevTools injection and a local runtime in `%LOCALAPPDATA%\Codex Plus`.
+- **Automatic Runtime Updates:**
+  - Commit-pinned downloads, SHA-256 verification, and activation with a rollback copy.
+  - Graphics-driver checks, process checks, and version compatibility verification.
+- **Single-EXE Standalone Installer:**
+  - One-click `CodexPlus-Setup.exe` deployment.
+  - Both EXE and PowerShell installation paths install directly without a maintenance menu or configuration questions.
 
-| Requirement | Notes |
-| :--- | :--- |
-| **Windows 10 / 11** | Codex Desktop installed |
-| **Windows PowerShell** | Windows PowerShell 5.1 (`powershell.exe`) or PowerShell 7 (`pwsh`) |
-| **Administrator** | Not required for the normal install flow |
+---
 
-## 🚀 Quick Start
+## Requirements
 
-| Choose this | When | Prompts during installation |
-| :--- | :--- | :---: |
-| `CodexPlus-Setup.exe` | Installing for normal day-to-day use | None |
-| `install.ps1` | Installing from PowerShell or a local checkout | None |
-| `patch.ps1` without an action | Manual patch, update, or restore | Maintenance menu |
+- **Windows 10 / 11** with **Codex Desktop** installed.
+- **Windows PowerShell 5.1** (`powershell.exe`) or **PowerShell 7** (`pwsh`).
+- **Administrator privileges: Not required** for the normal per-user installation.
 
-### Option 1 — Install From The EXE
+---
 
-For an end-user installation, run `CodexPlus-Setup.exe`:
+## Installation
 
-```text
-CodexPlus-Setup.exe
-```
+### Option 1: 1-Click Standalone Installer (Recommended)
+
+1. Download **[CodexPlus-Setup.exe](https://github.com/limshare/codex-plus/raw/main/dist/CodexPlus-Setup.exe)**.
+2. Double-click **`CodexPlus-Setup.exe`** to run it.
+3. ✨ **Done!** A **Codex Plus** shortcut is created on your **Desktop** and **Start Menu**, and Codex Plus launches.
 
 The EXE contains the installer and the required Codex Plus runtime files, so no PowerShell scripts or repository checkout are required on the target machine. It performs the installation directly, without the interactive Codex Plus menu or configuration questions, and launches Codex Plus through the newly created shortcut when installation completes.
 
@@ -62,7 +64,19 @@ To disable the Hebrew instruction during installation, pass `-ReplyLanguage Off`
 CodexPlus-Setup.exe -ReplyLanguage Off
 ```
 
-### Option 2 — Quick Install With PowerShell
+---
+
+### Option 2: Download ZIP (No Git Required)
+
+1. Open **[github.com/limshare/codex-plus](https://github.com/limshare/codex-plus)**.
+2. Click the green **Code** button → **Download ZIP**.
+3. Extract the downloaded folder.
+4. Open the folder and double-click **`Codex Plus Install Local.bat`**.
+5. ✨ **Done!** Launch from the **Codex Plus** shortcut.
+
+---
+
+### Option 3: Quick Install With PowerShell
 
 Open **Windows PowerShell** and run:
 
@@ -83,10 +97,12 @@ powershell.exe -ExecutionPolicy Bypass -File .\install.ps1 -ReplyLanguage Off
 
 `Off` removes the Codex Plus instruction; it does not force English, so Codex uses its normal language behavior.
 
-### Option 3 — Run From A Local Checkout
+---
+
+### Option 4: For Developers (Git & PowerShell)
 
 ```powershell
-git clone https://github.com/limudim972/codex-plus.git
+git clone https://github.com/limshare/codex-plus.git
 cd codex-plus
 powershell.exe -ExecutionPolicy Bypass -File .\install.ps1 -LocalDev
 ```
@@ -108,7 +124,9 @@ $requestedPort
 
 The installer prints `CODEX_PLUS_LAUNCH_PORT=<port>` after launching the fresh window. An explicit `-Port <port>` remains supported when a caller needs a predetermined port; the installer stops if that loopback port is already in use.
 
-## ⚙️ Usage
+---
+
+## Usage
 
 - Launch Codex through a `Codex Plus` shortcut when you want the enhanced runtime.
 - Reply language defaults to Hebrew while preserving code, commands, paths, URLs, and product names. Pass `-ReplyLanguage Off` to remove the Codex Plus instruction for that installation or launch, or `-ReplyLanguage Hebrew` to restore it.
@@ -121,7 +139,9 @@ powershell.exe -ExecutionPolicy Bypass -File .\patch.ps1 -Launch -ReplyLanguage 
 - Launch Codex through the normal Codex shortcut when you want the unpatched app.
 - If Codex is already open during patch or restore, the tool may restart it so the runtime state is consistent.
 
-## 🛠️ Configuration
+---
+
+## Configuration
 
 ### Reply Language
 
@@ -139,15 +159,17 @@ powershell.exe -ExecutionPolicy Bypass -File .\install.ps1 -ReplyLanguage Hebrew
 powershell.exe -ExecutionPolicy Bypass -File .\patch.ps1 -Launch -ReplyLanguage Off
 ```
 
-### Runtime Updates
+### Automatic & Manual Updates
 
 Codex Plus can update its runtime automatically from GitHub when a `Codex Plus` shortcut is launched. Updates are pinned to one Git commit, downloaded into a staging directory, checked against the published SHA-256 manifest, and activated with a rollback copy. To disable this behavior for an installation or launch, use `-NoUpdate` or set `CODEX_PLUS_NO_UPDATE=1`. The maintenance menu also includes a manual update action, and `patch.ps1 -Update` forces an immediate check.
 
-## 🔧 How It Works
+---
+
+## How It Works
 
 At patch time Codex Plus:
 
-1. Copies the signed runtime files into the local runtime folder.
+1. Copies the runtime files into the local runtime folder.
 2. Creates or refreshes `Codex Plus` shortcuts in writable user-facing locations.
 3. Launches Codex with:
    - `--remote-debugging-port=<port>`
@@ -160,7 +182,9 @@ Regular shortcut launches share one `ChatGPT Codex Plus Manager.exe`. Agent/debu
 
 The payload is idempotent and reapplies itself when Codex recreates relevant DOM surfaces.
 
-## 🧰 Maintenance
+---
+
+## Maintenance
 
 ### Menu
 
@@ -170,8 +194,9 @@ When you run `patch.ps1` without an action parameter, the maintenance menu offer
 Codex Desktop: Found
 
   1. Patch Codex Plus
-  2. Restore Codex Plus
-  3. Exit
+  2. Check for Updates / Update from GitHub
+  3. Restore Codex Plus
+  4. Exit
 ```
 
 - `Patch Codex Plus` installs the local runtime, creates or refreshes `Codex Plus` shortcuts, and relaunches Codex with enhancements if needed.
@@ -181,9 +206,11 @@ The normal EXE and PowerShell installation paths do not open this menu or ask co
 
 ### Updates
 
-See [Runtime Updates](#runtime-updates) for automatic update behavior, `-NoUpdate`, `CODEX_PLUS_NO_UPDATE=1`, and `patch.ps1 -Update`.
+See [Automatic & Manual Updates](#automatic--manual-updates) for automatic update behavior, `-NoUpdate`, `CODEX_PLUS_NO_UPDATE=1`, and `patch.ps1 -Update`.
 
-## 🧪 Build A Single-EXE Installer
+---
+
+## Build Standalone EXE
 
 On Windows, run:
 
@@ -191,13 +218,13 @@ On Windows, run:
 powershell.exe -ExecutionPolicy Bypass -File .\build-exe-installer.ps1
 ```
 
-This creates `dist\CodexPlus-Setup.exe`, a self-extracting installer containing the checked-in PowerShell runtime and modules. Codex Desktop must already be installed, but the end user only needs to run the one EXE. The default IExpress build requires only Windows; the alternative .NET builder requires the .NET 8 SDK.
+This creates `dist\CodexPlus-Setup.exe`, a self-extracting installer containing the checked-in PowerShell runtime and modules. Codex Desktop must already be installed, but the end user only needs to run the one EXE. The checked-in builder uses the PowerShell `ps2exe` module, which must be available on the build machine.
 
 ### Installer Files
 
 | File | Needed to build the EXE? | Needed by the end user? | Purpose |
 |---|---:|---:|---|
-| `build-exe-installer.ps1` | Yes | No | Builds the Windows IExpress EXE. |
+| `build-exe-installer.ps1` | Yes | No | Builds the Windows EXE with PS2EXE. |
 | `install.ps1` | Yes | No | Embedded installer entry point. |
 | `patch.ps1` | Yes | No | Embedded runtime setup and menu logic. |
 | `src/**/*.ps1` | Yes | No | Embedded runtime modules and Codex Plus features. |
@@ -205,7 +232,9 @@ This creates `dist\CodexPlus-Setup.exe`, a self-extracting installer containing 
 
 The EXE temporarily extracts the embedded scripts during installation and removes them afterward. The original `src/`, `install.ps1`, and `patch.ps1` files are not copied beside the EXE.
 
-## 🩺 Troubleshooting
+---
+
+## Troubleshooting
 
 **Codex Desktop was not found**
 
@@ -223,13 +252,17 @@ Codex Plus stores its runtime under `%LOCALAPPDATA%\Codex Plus` and launches Cod
 
 This is a cosmetic warning from the Appx module when running under PowerShell 7. It does not affect the tool. You can safely ignore it, or switch to Windows PowerShell (`powershell.exe`) to suppress it.
 
-## 🖥️ Graphics And Process Safety Checks
+---
+
+## Graphics And Process Safety Checks
 
 Codex Plus checks the current Windows graphics-adapter status before launching from the desktop shortcut. If the adapter is missing or unhealthy, Plus asks whether to open the official driver-update page for the detected manufacturer. The same driver/version warning is suppressed for seven days after it is shown, and the check never installs a driver automatically.
 
 Plus also checks for an existing Codex process whose threads remain suspended for at least five seconds while it has no visible window. In that case it stops the new launch and recommends uninstalling Codex, rebooting Windows, and reinstalling it from the Microsoft Store.
 
-## ✅ Verification
+---
+
+## Developer & Inspection Tools
 
 ### Version Compatibility Gate
 
@@ -245,13 +278,15 @@ A complete pass is recorded at `%LOCALAPPDATA%\Codex Plus\compatibility.json` wi
 
 ### Security And Verification
 
-`install.ps1` downloads `patch.ps1` and the module files it needs, then stages them locally before running the patch. `patch.ps1` still pins SHA-256 hashes for every dot-sourced module it loads.
+`install.ps1` downloads `patch.ps1` and the module files it needs, then stages them locally before running the patch. Automatic runtime updates verify the downloaded files against the published SHA-256 manifest.
 
 The installer and launcher use `%USERPROFILE%\.codex` as `CODEX_HOME`. When enabled, Codex Plus adds a marked `developer_instructions` entry to the shared `config.toml`; when disabled, it removes only that marked entry. The Electron window profile remains separate. Older data in `%LOCALAPPDATA%\Codex Plus\codex-home` is preserved without being merged or deleted.
 
 For local development, run the installer from a checkout you trust and review the files in `src/` before patching a machine you care about.
 
-## ⚠️ Support Status
+---
+
+## Support Status
 
 > [!CAUTION]
 > This tool changes desktop app behavior in unsupported ways. Use it at your own risk.
@@ -263,7 +298,9 @@ By using it, you accept that:
 3. Enhancements depend on launching Codex through Codex Plus-created shortcuts.
 4. This is a stopgap until Codex provides native RTL support.
 
-## 📚 Attribution And Related Projects
+---
+
+## Attribution And Related Projects
 
 ### Attribution
 
@@ -278,6 +315,8 @@ Examples of other projects exploring RTL support for Codex Desktop:
 - [`Quegenx/codex-hebrew`](https://github.com/Quegenx/codex-hebrew) — full Hebrew UI localization and translation (22MB+ catalog with ICU format support) and standalone installers for macOS and Windows.
 
 More related projects can be added here as the ecosystem grows.
+
+---
 
 ## License
 
