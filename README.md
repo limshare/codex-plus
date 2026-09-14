@@ -88,6 +88,8 @@ At patch time it:
    - `Page.addScriptToEvaluateOnNewDocument` for future documents
    - `Runtime.evaluate` for the currently open document
 
+Regular shortcut launches share one `ChatGPT Codex Plus Manager.exe`. Agent/debug launches use a dedicated manager process per `codex-agent-*` port, with an isolated named pipe, mutex, health file, and log so each debug window and its manager can be inspected independently.
+
 The payload is idempotent and reapplies itself when Codex recreates relevant DOM surfaces.
 
 ## Menu
