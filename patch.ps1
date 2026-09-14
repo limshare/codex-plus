@@ -15,6 +15,7 @@ param(
     [switch]$LaunchByAgent,
     [switch]$Update,
     [switch]$NoUpdate,
+    [switch]$DeveloperDiagnostics,
     [AllowEmptyString()]
     [string]$ReplyLanguage = '',
     [switch]$SkipMain
@@ -82,7 +83,7 @@ if ($Update) {
 }
 
 if ($InstallCodexPlus) {
-    Install-CodexPlusPatch -ReplyLanguage $ReplyLanguage -NoUpdate:$NoUpdate
+    Install-CodexPlusPatch -ReplyLanguage $ReplyLanguage -NoUpdate:$NoUpdate -DeveloperDiagnostics:$DeveloperDiagnostics
     return
 }
 

@@ -5,7 +5,8 @@ param(
     [ValidateRange(1024, 65535)]
     [int]$Port = 0,
     [string]$ReplyLanguage = 'Hebrew',
-    [switch]$NoUpdate
+    [switch]$NoUpdate,
+    [switch]$DeveloperDiagnostics
 )
 
 function Test-InstallerPortAvailable {
@@ -183,7 +184,7 @@ if ($LocalDev) {
 
 if ($LocalDev) {
     Write-Host "Launching local Codex Plus installer..." -ForegroundColor Green
-    & (Join-Path $SourceRoot 'patch.ps1') -InstallCodexPlus -ReplyLanguage $ReplyLanguage -NoUpdate:$NoUpdate
+    & (Join-Path $SourceRoot 'patch.ps1') -InstallCodexPlus -ReplyLanguage $ReplyLanguage -NoUpdate:$NoUpdate -DeveloperDiagnostics:$DeveloperDiagnostics
     Write-Host "Codex Plus installer finished." -ForegroundColor Green
     Start-CodexPlusAfterInstall -Port $requestedPort
 } else {

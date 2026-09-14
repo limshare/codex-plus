@@ -96,6 +96,9 @@ function Read-CodexPlusState {
             ReplyLanguageEnabled = if ($state.PSObject.Properties.Name -contains 'ReplyLanguageEnabled') {
                 [bool]$state.ReplyLanguageEnabled
             } else { $true }
+            DeveloperDiagnostics = if ($state.PSObject.Properties.Name -contains 'DeveloperDiagnostics') {
+                [bool]$state.DeveloperDiagnostics
+            } else { $false }
             NoUpdate = if ($state.PSObject.Properties.Name -contains 'NoUpdate') { [bool]$state.NoUpdate } else { $false }
             RuntimeCommitSha = if ($state.PSObject.Properties.Name -contains 'RuntimeCommitSha') { [string]$state.RuntimeCommitSha } else { '' }
             LastUpdateCheck = $state.LastUpdateCheck
@@ -125,6 +128,7 @@ function New-CodexPlusState {
         [Parameter(Mandatory)]$InstallInfo,
         [int]$Port = (Get-CodexPlusDefaultPort),
         [bool]$ReplyLanguageEnabled = $true,
+        [switch]$DeveloperDiagnostics,
         [object[]]$ShortcutBackups = @(),
         [string[]]$OwnedArtifacts = @(),
         [switch]$NoUpdate
@@ -144,6 +148,7 @@ function New-CodexPlusState {
         RuntimeRoot = Get-CodexPlusRuntimeRoot
         LauncherScriptPath = Get-CodexPlusLauncherScriptPath
         ReplyLanguageEnabled = $ReplyLanguageEnabled
+        DeveloperDiagnostics = [bool]$DeveloperDiagnostics
         NoUpdate = [bool]$NoUpdate
         RuntimeCommitSha = ''
         LastUpdateCheck = $null

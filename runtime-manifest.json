@@ -5,8 +5,8 @@
                   {
                       "path":  "patch.ps1",
                       "target":  "patch.ps1",
-                      "size":  2526,
-                      "sha256":  "c3bff26b44c2545a8e279259e879821bbcaeba62685555f61ad59bb6c92cc090"
+                      "size":  2605,
+                      "sha256":  "4fa3c5fb92adabee244142ba20f958d80610166c816549a5d8829bd388b65601"
                   },
                   {
                       "path":  "src/runtime/ChatGPT Codex Plus Manager.exe",
@@ -137,8 +137,8 @@
                   {
                       "path":  "src/runtime/state.ps1",
                       "target":  "src/runtime/state.ps1",
-                      "size":  5907,
-                      "sha256":  "64766159e440e8f8269ad41c23a9ad79f12c3dd880ca8a09783500d0d38525ee"
+                      "size":  6192,
+                      "sha256":  "13a4345be0c64dbd1473d373368554fe9febdf55184780017aec7ac5426e1a33"
                   },
                   {
                       "path":  "src/runtime/agent-language.ps1",
@@ -161,8 +161,8 @@
                   {
                       "path":  "src/runtime/patching.ps1",
                       "target":  "src/runtime/patching.ps1",
-                      "size":  16156,
-                      "sha256":  "993095d40f063e0bf7fa4f2a4b8897d61bd9993cfd3bf2f344bda409dc35673e"
+                      "size":  16884,
+                      "sha256":  "73e6b9c70db24695b2f38f40312ad732f704c13067e22ffb44b5f90356f21a78"
                   },
                   {
                       "path":  "src/runtime/updater.ps1",
