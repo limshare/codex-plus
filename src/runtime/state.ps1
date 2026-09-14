@@ -100,6 +100,10 @@ function Read-CodexPlusState {
             } else {
                 $true
             }
+            NoUpdate = if ($state.PSObject.Properties.Name -contains 'NoUpdate') { [bool]$state.NoUpdate } else { $false }
+            RuntimeCommitSha = if ($state.PSObject.Properties.Name -contains 'RuntimeCommitSha') { [string]$state.RuntimeCommitSha } else { '' }
+            LastUpdateCheck = $state.LastUpdateCheck
+            LastUpdated = $state.LastUpdated
             ShortcutBackups = @($state.ShortcutBackups)
             OwnedArtifacts = @($ownedArtifacts)
             UpdatedAt = $state.UpdatedAt
@@ -126,7 +130,8 @@ function New-CodexPlusState {
         [int]$Port = (Get-CodexPlusDefaultPort),
         [bool]$HebrewReplyEnabled = $true,
         [object[]]$ShortcutBackups = @(),
-        [string[]]$OwnedArtifacts = @()
+        [string[]]$OwnedArtifacts = @(),
+        [switch]$NoUpdate
     )
 
     $allOwnedArtifacts = @(
@@ -143,6 +148,10 @@ function New-CodexPlusState {
         RuntimeRoot = Get-CodexPlusRuntimeRoot
         LauncherScriptPath = Get-CodexPlusLauncherScriptPath
         HebrewReplyEnabled = $HebrewReplyEnabled
+        NoUpdate = [bool]$NoUpdate
+        RuntimeCommitSha = ''
+        LastUpdateCheck = $null
+        LastUpdated = $null
         ShortcutBackups = @($ShortcutBackups)
         OwnedArtifacts = @($allOwnedArtifacts)
         UpdatedAt = [DateTimeOffset]::Now.ToString('o')

@@ -21,8 +21,9 @@ function Write-ActionMenu {
     Write-Host ""
     Write-Host "Select an action:" -ForegroundColor White
     Write-Host "  1. Patch Codex Plus"
-    Write-Host "  2. Restore Codex Plus"
-    Write-Host "  3. Exit"
+    Write-Host "  2. Check for Updates / Update from GitHub"
+    Write-Host "  3. Restore Codex Plus"
+    Write-Host "  4. Exit"
 }
 
 function Invoke-SelectedAppAction {
@@ -61,6 +62,11 @@ function Invoke-SelectedAppAction {
                 -Warning "Restore removes the RTL launcher and shortcuts created by this tool.`nIf Codex is still open, you may need to restart it afterward." `
                 -Action { Restore-CodexPlusPatch }
         }
+        'Update' {
+            & $invokeWithConfirmation `
+                -Warning "Downloads and installs the latest runtime from GitHub. The current runtime is restored automatically if validation or activation fails." `
+                -Action { Update-CodexPlus -Force | Out-Null }
+        }
         default {
             Write-Warn "Unknown action: $ActionId"
         }
@@ -80,8 +86,9 @@ function Show-Menu {
 
         switch ($choice) {
             '1' { Invoke-SelectedAppAction -ActionId 'Patch' }
-            '2' { Invoke-SelectedAppAction -ActionId 'Restore' }
-            '3' { return }
+            '2' { Invoke-SelectedAppAction -ActionId 'Update' }
+            '3' { Invoke-SelectedAppAction -ActionId 'Restore' }
+            '4' { return }
             default {
                 Write-Warn "Unknown action: $choice"
                 Start-Sleep -Seconds 2

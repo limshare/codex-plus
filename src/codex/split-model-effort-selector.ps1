@@ -205,6 +205,40 @@ function Get-CodexSplitModelEffortSelectorPayload {
     return nativeTrigger.parentElement;
   }
 
+  function isOpaqueColor(color) {
+    const normalized = String(color || '').trim().toLowerCase();
+    if (!normalized || normalized === 'transparent') return false;
+    const alphaMatch = normalized.match(/\/\s*([0-9.]+%?)\s*\)$/i)
+      || normalized.match(/^rgba\([^,]+,[^,]+,[^,]+,\s*([^\)]+)\)$/i);
+    if (!alphaMatch) return true;
+    const alphaText = alphaMatch[1].trim();
+    const alpha = alphaText.endsWith('%')
+      ? Number.parseFloat(alphaText) / 100
+      : Number.parseFloat(alphaText);
+    return Number.isFinite(alpha) && alpha >= 0.99;
+  }
+
+  function getOpaqueSurfaceBackground(start) {
+    let node = start instanceof Element ? start : null;
+    while (node) {
+      const background = getComputedStyle(node).backgroundColor;
+      if (isOpaqueColor(background)) return background;
+      node = node.parentElement;
+    }
+    const rootBackground = getComputedStyle(document.documentElement).backgroundColor;
+    if (isOpaqueColor(rootBackground)) return rootBackground;
+    const isDark = getComputedStyle(document.documentElement).colorScheme.includes('dark');
+    return isDark ? 'rgb(32, 33, 35)' : 'rgb(255, 255, 255)';
+  }
+
+  function applyOpaqueSurfaceBackground() {
+    if (!host) return;
+    const background = getOpaqueSurfaceBackground(host.parentElement);
+    for (const element of host.querySelectorAll('.cp-split-selector, .cp-split-selector-speed-button')) {
+      element.style.setProperty('background-color', background, 'important');
+    }
+  }
+
   function directChildContaining(parent, descendant) {
     let child = descendant;
     while (child && child.parentElement !== parent) child = child.parentElement;
@@ -345,9 +379,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
   function positionMenu(button, menu) {
     if (!button || !menu) return;
     const rect = button.getBoundingClientRect();
-    const surface = document.querySelector('[class*="bg-token-side-bar-background"], [class*="bg-token-main-surface"]');
-    const surfaceColor = surface ? getComputedStyle(surface).backgroundColor : '';
-    if (surfaceColor && surfaceColor !== 'rgba(0, 0, 0, 0)') menu.style.backgroundColor = surfaceColor;
+    menu.style.backgroundColor = getOpaqueSurfaceBackground(button.parentElement);
     menu.style.color = getComputedStyle(button).color;
     const width = Math.max(rect.width, 132);
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
@@ -430,6 +462,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
     }
     syncButtonWidth(modelButton, modelLabel(selectedModel));
     syncButtonWidth(effortButton, effortLabel(selectedEffort));
+    applyOpaqueSurfaceBackground();
     modelButton.disabled = Boolean(controller.modelOptionsDisabled);
     effortButton.disabled = Boolean(controller.reasoningEffortDisabled || efforts.length === 0);
     if (modelMenu?.dataset.open === 'true') positionMenu(modelButton, modelMenu);

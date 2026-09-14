@@ -65,6 +65,8 @@ function Install-CodexPlusRuntimeFiles {
         'src/runtime/shortcuts.ps1',
         'src/runtime/launch.ps1',
         'src/runtime/patching.ps1',
+        'src/runtime/updater.ps1',
+        'runtime-manifest.json',
         'src/ui/menu.ps1'
     )
 
@@ -168,6 +170,13 @@ For argumentIndex = 1 To WScript.Arguments.Count - 1
         End If
     End If
 Next
+noUpdate = False
+For argumentIndex = 1 To WScript.Arguments.Count - 1
+    argumentValue = LCase(WScript.Arguments(argumentIndex))
+    If argumentValue = "--no-update" Or argumentValue = "-noupdate" Or argumentValue = "/noupdate" Then
+        noUpdate = True
+    End If
+Next
 preferredPort = 0
 portFromEnvironment = shell.Environment("Process")("CODEX_PLUS_REQUESTED_PORT")
 If portFromEnvironment <> "" Then
@@ -205,6 +214,9 @@ End If
 If hebrewReply <> "" Then
     command = command & " -HebrewReply " & hebrewReply
     launchSplashCommand = launchSplashCommand & " -HebrewReply " & hebrewReply
+End If
+If noUpdate Or shell.Environment("Process")("CODEX_PLUS_NO_UPDATE") = "1" Then
+    command = command & " -NoUpdate"
 End If
 shell.Run launchSplashCommand, 0, False
 shell.Run command, 7, False

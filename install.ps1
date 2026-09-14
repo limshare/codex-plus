@@ -5,7 +5,8 @@ param(
     [ValidateRange(1024, 65535)]
     [int]$Port = 0,
     [ValidateSet('on', 'off')]
-    [string]$HebrewReply = 'on'
+    [string]$HebrewReply = 'on',
+    [switch]$NoUpdate
 )
 
 function Pause-ForInstallerExit {
@@ -145,6 +146,7 @@ $ModuleFiles = @(
     'src/shared/prompting.ps1',
     'src/shared/asar.ps1',
     'src/codex/rtl-shared.ps1',
+    'src/codex/new-chat-button.ps1',
     'src/runtime/assets/codex-plus.ico',
     'src/runtime/ChatGPT Codex Plus Manager.exe',
     'src/runtime/dashboard-server.ps1',
@@ -158,13 +160,18 @@ $ModuleFiles = @(
     'src/codex/context-badge.ps1',
     'src/codex/split-model-effort-selector.ps1',
     'src/codex/sidebar-paging.ps1',
+    'src/codex/project-selector-guard.ps1',
+    'src/codex/auto-continue.ps1',
     'src/runtime/state.ps1',
     'src/runtime/agent-language.ps1',
+    'src/runtime/gpu.ps1',
     'src/runtime/files.ps1',
     'src/runtime/shortcuts.ps1',
     'src/runtime/launch.ps1',
+    'src/runtime/updater.ps1',
     'src/runtime/patching.ps1',
-    'src/ui/menu.ps1'
+    'src/ui/menu.ps1',
+    'runtime-manifest.json'
 )
 
 try {
@@ -192,7 +199,7 @@ if ($LocalDev) {
 
 if ($LocalDev) {
     Write-Host "Launching local Codex Plus installer..." -ForegroundColor Green
-    & (Join-Path $SourceRoot 'patch.ps1') -InstallCodexPlus -HebrewReply $HebrewReply
+    & (Join-Path $SourceRoot 'patch.ps1') -InstallCodexPlus -HebrewReply $HebrewReply -NoUpdate:$NoUpdate
     Write-Host "Codex Plus installer finished." -ForegroundColor Green
     Start-CodexPlusAfterInstall -Port $requestedPort
 } else {
@@ -224,7 +231,7 @@ if ($LocalDev) {
     try {
         [System.IO.File]::WriteAllText($TmpFile, $content, [System.Text.UTF8Encoding]::new($true))
         Write-Host "Codex Plus downloaded ($($patchBytes.Length) bytes) and modules staged. Running installer..." -ForegroundColor Green
-        & $TmpFile -InstallCodexPlus -HebrewReply $HebrewReply
+        & $TmpFile -InstallCodexPlus -HebrewReply $HebrewReply -NoUpdate:$NoUpdate
         Write-Host "Codex Plus installer finished." -ForegroundColor Green
         Start-CodexPlusAfterInstall -Port $requestedPort
     } finally {

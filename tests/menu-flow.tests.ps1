@@ -41,6 +41,7 @@ function Read-Host { param([string]$Prompt) return '' }
 
 function Install-CodexPlusPatch { $script:Calls += 'Install-CodexPlusPatch' }
 function Restore-CodexPlusPatch { $script:Calls += 'Restore-CodexPlusPatch' }
+function Update-CodexPlus { $script:Calls += 'Update-CodexPlus' }
 
 function New-TestApp {
     param(
@@ -122,7 +123,7 @@ Assert-Equal 'Codex Desktop' $detectedAppNames[0] 'Detected app target should be
 
 Reset-TestState
 $script:MenuInputs = [System.Collections.Generic.Queue[string]]::new()
-$script:MenuInputs.Enqueue('3')
+$script:MenuInputs.Enqueue('4')
 function Read-Host {
     param([string]$Prompt)
     if ($script:MenuInputs.Count -eq 0) { throw 'No test input left.' }

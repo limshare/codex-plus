@@ -13,6 +13,8 @@ param(
     [AllowEmptyString()][string]$LauncherKey,
     [switch]$InstallCodexPlus,
     [switch]$LaunchByAgent,
+    [switch]$Update,
+    [switch]$NoUpdate,
     [AllowEmptyString()]
     [string]$HebrewReply = '',
     [switch]$SkipMain
@@ -44,6 +46,7 @@ foreach ($module in @(
     'src/runtime/agent-language.ps1',
     'src/runtime/gpu.ps1',
     'src/runtime/files.ps1',
+    'src/runtime/updater.ps1',
     'src/runtime/shortcuts.ps1',
     'src/runtime/launch.ps1',
     'src/runtime/global-manager.ps1',
@@ -73,8 +76,13 @@ if ($SkipMain) {
     return
 }
 
+if ($Update) {
+    Update-CodexPlus -Force | Out-Null
+    return
+}
+
 if ($InstallCodexPlus) {
-    Install-CodexPlusPatch -HebrewReply $HebrewReply
+    Install-CodexPlusPatch -HebrewReply $HebrewReply -NoUpdate:$NoUpdate
     return
 }
 
@@ -84,7 +92,7 @@ if ($LaunchByAgent) {
 }
 
 if ($Launch) {
-    Launch-Codex -PreferredPort $PreferredPort -LauncherKey $LauncherKey -HebrewReply $HebrewReply
+    Launch-Codex -PreferredPort $PreferredPort -LauncherKey $LauncherKey -HebrewReply $HebrewReply -NoUpdate:$NoUpdate
     return
 }
 

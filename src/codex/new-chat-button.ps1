@@ -757,7 +757,11 @@ function Get-CodexNewChatButtonPayload {
     const currentButton = findCurrentProjectButton();
     const selectedName = readProjectButtonName(currentButton);
     if (selectedName) return selectedName;
-    if (isBlankComposer() && findProjectChooserButton()) return '';
+    // A blank composer is the source of truth for the new chat.  The active
+    // sidebar row can still point at the previous task/project while native
+    // navigation is settling, so never fall through to that stale context
+    // when the live composer has not mounted a selected project yet.
+    if (isBlankComposer()) return '';
 
     const activeSyntheticThread = document.querySelector('[data-codex-plus-sidebar-synthetic-row="threads"][data-app-action-sidebar-thread-active="true"]');
     if (activeSyntheticThread) {

@@ -1,7 +1,8 @@
 function Install-CodexPlusPatch {
     param(
         [ValidateSet('on', 'off')]
-        [string]$HebrewReply = 'on'
+        [string]$HebrewReply = 'on',
+        [switch]$NoUpdate
     )
 
     $installInfo = Get-CodexInstallInfo
@@ -71,6 +72,7 @@ function Install-CodexPlusPatch {
         -InstallInfo $installInfo `
         -Port $port `
         -HebrewReplyEnabled $hebrewReplyEnabled `
+        -NoUpdate:$NoUpdate `
         -ShortcutBackups @() `
         -OwnedArtifacts $ownedArtifacts
     Save-CodexPlusState -State $state
@@ -152,8 +154,15 @@ function Launch-Codex {
         [AllowEmptyString()][string]$LauncherKey,
         [int]$PreferredPort = 0,
         [AllowEmptyString()]
-        [string]$HebrewReply = ''
+        [string]$HebrewReply = '',
+        [switch]$NoUpdate
     )
+
+    $startupState = Read-CodexPlusState
+    $skipUpdate = $NoUpdate -or ($startupState -and $startupState.NoUpdate -eq $true) -or ($env:CODEX_PLUS_NO_UPDATE -eq '1')
+    if (-not $skipUpdate) {
+        Invoke-CodexPlusStartupUpdate -TargetDirectory (Get-CodexPlusRuntimeRoot) -NoUpdate:$NoUpdate | Out-Null
+    }
 
     $installInfo = Get-CodexInstallInfo
     if (-not $installInfo.PackageFound -or -not $installInfo.AppExe -or -not (Test-Path -LiteralPath $installInfo.AppExe)) {

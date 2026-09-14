@@ -107,6 +107,8 @@ Codex Desktop: Found
 - `Patch Codex Plus` installs the local runtime, creates or refreshes `Codex Plus` shortcuts, and relaunches Codex with enhancements if needed.
 - `Restore Codex Plus` removes the local runtime launcher artifacts and owned `Codex Plus` shortcuts.
 
+Codex Plus can also update its runtime automatically from GitHub when a `Codex Plus` shortcut is launched. Updates are pinned to one Git commit, downloaded into a staging directory, checked against the published SHA-256 manifest, and activated with a rollback copy. To disable this behavior for an installation or launch, use `-NoUpdate` or set `CODEX_PLUS_NO_UPDATE=1`. The menu also includes a manual update action, and `patch.ps1 -Update` forces an immediate check.
+
 ## Using It
 
 - Launch Codex through a `Codex Plus` shortcut when you want the enhanced runtime.
