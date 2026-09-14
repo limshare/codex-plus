@@ -1,7 +1,6 @@
 function Install-CodexPlusPatch {
     param(
-        [ValidateSet('on', 'off')]
-        [string]$HebrewReply = 'on',
+        [string]$ReplyLanguage = 'Hebrew',
         [switch]$NoUpdate
     )
 
@@ -15,8 +14,8 @@ function Install-CodexPlusPatch {
     $runtimePatchScript = Join-Path $runtimeRoot 'patch.ps1'
 
     $existingState = Read-CodexPlusState
-    $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State $existingState
-    Set-CodexPlusAgentLanguageConfig -Enabled $hebrewReplyEnabled | Out-Null
+    $replyLanguageEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $ReplyLanguage -State $existingState
+    Set-CodexPlusAgentLanguageConfig -Enabled $replyLanguageEnabled | Out-Null
     $preferredPort = if ($existingState -and $existingState.Port) { [int]$existingState.Port } else { 0 }
     $port = Get-CodexPlusLaunchPort -PreferredPort $preferredPort
     Install-CodexPlusLauncherScript -PatchScriptPath $runtimePatchScript | Out-Null
@@ -71,7 +70,7 @@ function Install-CodexPlusPatch {
     $state = New-CodexPlusState `
         -InstallInfo $installInfo `
         -Port $port `
-        -HebrewReplyEnabled $hebrewReplyEnabled `
+        -ReplyLanguageEnabled $replyLanguageEnabled `
         -NoUpdate:$NoUpdate `
         -ShortcutBackups @() `
         -OwnedArtifacts $ownedArtifacts
@@ -80,7 +79,7 @@ function Install-CodexPlusPatch {
     Write-Host "Codex Plus launcher installed." -ForegroundColor Green
     Write-Host "Created or refreshed $createdOrRefreshedCount Codex Plus shortcut(s)." -ForegroundColor Green
     Write-Host "Skipped $($skippedCodexShortcuts.Count) candidate location(s)." -ForegroundColor Green
-    Write-Host ("Hebrew reply instruction: " + $(if ($hebrewReplyEnabled) { 'on' } else { 'off' })) -ForegroundColor Green
+    Write-Host ("Reply language: " + $(if ($replyLanguageEnabled) { 'Hebrew' } else { 'Off' })) -ForegroundColor Green
     Write-Host "Launch Codex using a Codex Plus shortcut." -ForegroundColor Green
 }
 
@@ -154,7 +153,7 @@ function Launch-Codex {
         [AllowEmptyString()][string]$LauncherKey,
         [int]$PreferredPort = 0,
         [AllowEmptyString()]
-        [string]$HebrewReply = '',
+        [string]$ReplyLanguage = '',
         [switch]$NoUpdate
     )
 
@@ -173,8 +172,8 @@ function Launch-Codex {
         $LauncherKey = $env:CODEX_PLUS_LAUNCHER_KEY
     }
     $state = Read-CodexPlusState
-    $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State $state
-    Set-CodexPlusAgentLanguageConfig -Enabled $hebrewReplyEnabled | Out-Null
+    $replyLanguageEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $ReplyLanguage -State $state
+    Set-CodexPlusAgentLanguageConfig -Enabled $replyLanguageEnabled | Out-Null
     $env:CODEX_HOME = Get-CodexPlusAgentHome
     $statePreferredPort = if ($state -and $state.Port) { [int]$state.Port } else { 0 }
     # A desktop shortcut supplies a fresh candidate port on every invocation.
@@ -244,7 +243,7 @@ function Launch-Codex {
 function Launch-CodexAgentWindow {
     param(
         [AllowEmptyString()]
-        [string]$HebrewReply = ''
+        [string]$ReplyLanguage = ''
     )
 
     # Port probing is not atomic: two agent launchers can both observe the
@@ -272,8 +271,8 @@ function Launch-CodexAgentWindow {
     }
 
     $agentKey = 'codex-agent-{0}' -f ([guid]::NewGuid().ToString('N'))
-    $hebrewReplyEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $HebrewReply -State (Read-CodexPlusState)
-    Set-CodexPlusAgentLanguageConfig -Enabled $hebrewReplyEnabled | Out-Null
+    $replyLanguageEnabled = Resolve-CodexPlusAgentLanguageEnabled -Requested $ReplyLanguage -State (Read-CodexPlusState)
+    Set-CodexPlusAgentLanguageConfig -Enabled $replyLanguageEnabled | Out-Null
     $env:CODEX_HOME = Get-CodexPlusAgentHome
     $port = Get-CodexPlusAvailablePort -StartPort ((Get-CodexPlusDefaultPort) + 1)
     $userDataDirectory = Get-CodexPlusAgentUserDataDirectory -AgentKey $agentKey

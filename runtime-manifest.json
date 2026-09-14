@@ -5,8 +5,8 @@
                   {
                       "path":  "patch.ps1",
                       "target":  "patch.ps1",
-                      "size":  2512,
-                      "sha256":  "05aad71dc410bcffaf171af9fa7c7bc7c480c1b33e930173a75ebf31102e8553"
+                      "size":  2526,
+                      "sha256":  "c3bff26b44c2545a8e279259e879821bbcaeba62685555f61ad59bb6c92cc090"
                   },
                   {
                       "path":  "src/runtime/ChatGPT Codex Plus Manager.exe",
@@ -71,8 +71,8 @@
                   {
                       "path":  "src/codex/new-chat-button.ps1",
                       "target":  "src/codex/new-chat-button.ps1",
-                      "size":  64952,
-                      "sha256":  "4c316f1f554b82919aa244070be7d5f6b46331cd9a3c4dbd85d5702764aebd4a"
+                      "size":  67673,
+                      "sha256":  "873184e6dd73a0f4b6e1eb0319dbb654cb73b2772eb5ba8960ec9c7934d7371c"
                   },
                   {
                       "path":  "src/codex/new-window-button.ps1",
@@ -137,20 +137,20 @@
                   {
                       "path":  "src/runtime/state.ps1",
                       "target":  "src/runtime/state.ps1",
-                      "size":  6063,
-                      "sha256":  "cec71cb76a0be55f83351acf972edc430a03b3514d0c19e30b73fff8ee6030bf"
+                      "size":  5907,
+                      "sha256":  "64766159e440e8f8269ad41c23a9ad79f12c3dd880ca8a09783500d0d38525ee"
                   },
                   {
                       "path":  "src/runtime/agent-language.ps1",
                       "target":  "src/runtime/agent-language.ps1",
-                      "size":  4176,
-                      "sha256":  "343d95ded249a1465e060c0185203e63fe8c9092d4f610f97a3fe588523c4f81"
+                      "size":  4051,
+                      "sha256":  "35173d46434ed29a802a31898f31416bf19628f2bc8d47c12ccde0940e814ecc"
                   },
                   {
                       "path":  "src/runtime/files.ps1",
                       "target":  "src/runtime/files.ps1",
-                      "size":  9833,
-                      "sha256":  "3517ebd1969b0697824f01c2f90990af949ae7e7344bb8ae3aa7531179ab0a25"
+                      "size":  9865,
+                      "sha256":  "ac48ae3acfe072ead871d9a281927bdf9acf9fcfa40424c95b2dc3b82eae10e0"
                   },
                   {
                       "path":  "src/runtime/launch.ps1",
@@ -161,8 +161,8 @@
                   {
                       "path":  "src/runtime/patching.ps1",
                       "target":  "src/runtime/patching.ps1",
-                      "size":  16017,
-                      "sha256":  "86ca198a670ea10d098aa0958f87245670f148abcf19e28eccff08950c4893c8"
+                      "size":  16010,
+                      "sha256":  "97d97511e8ee9143d4dc6bbf7a4210b95651160154f11167a2912233cbcbaa4d"
                   },
                   {
                       "path":  "src/runtime/updater.ps1",

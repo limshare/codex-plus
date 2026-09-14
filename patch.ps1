@@ -16,7 +16,7 @@ param(
     [switch]$Update,
     [switch]$NoUpdate,
     [AllowEmptyString()]
-    [string]$HebrewReply = '',
+    [string]$ReplyLanguage = '',
     [switch]$SkipMain
 )
 
@@ -82,17 +82,17 @@ if ($Update) {
 }
 
 if ($InstallCodexPlus) {
-    Install-CodexPlusPatch -HebrewReply $HebrewReply -NoUpdate:$NoUpdate
+    Install-CodexPlusPatch -ReplyLanguage $ReplyLanguage -NoUpdate:$NoUpdate
     return
 }
 
 if ($LaunchByAgent) {
-    Launch-CodexAgentWindow -HebrewReply $HebrewReply | ConvertTo-Json -Depth 8 -Compress
+    Launch-CodexAgentWindow -ReplyLanguage $ReplyLanguage | ConvertTo-Json -Depth 8 -Compress
     return
 }
 
 if ($Launch) {
-    Launch-Codex -PreferredPort $PreferredPort -LauncherKey $LauncherKey -HebrewReply $HebrewReply -NoUpdate:$NoUpdate
+    Launch-Codex -PreferredPort $PreferredPort -LauncherKey $LauncherKey -ReplyLanguage $ReplyLanguage -NoUpdate:$NoUpdate
     return
 }
 

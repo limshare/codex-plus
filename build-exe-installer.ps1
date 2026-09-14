@@ -14,6 +14,10 @@ try {
     "  @{ Path = '$relative'; Data = '$encoded' }"
   }
   @"
+param(
+  [string]`$ReplyLanguage = 'Hebrew',
+  [switch]`$NoUpdate
+)
 `$ErrorActionPreference = 'Stop'
 `$root = Join-Path `$env:TEMP ('CodexPlus-Setup-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force `$root | Out-Null
@@ -30,7 +34,9 @@ $($payload -join "`r`n")
   `$psi.FileName = 'powershell.exe'
   `$psi.UseShellExecute = `$false
   `$scriptPath = Join-Path `$root 'install.ps1'
-  `$psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + `$scriptPath + '" -LocalDev'
+  `$installerArguments = '-NoProfile -ExecutionPolicy Bypass -File "' + `$scriptPath + '" -LocalDev -ReplyLanguage "' + `$ReplyLanguage + '"'
+  if (`$NoUpdate) { `$installerArguments += ' -NoUpdate' }
+  `$psi.Arguments = `$installerArguments
   `$process = [Diagnostics.Process]::Start(`$psi)
   `$process.WaitForExit()
   if (`$process.ExitCode -ne 0) { throw "Installer exited with code `$(`$process.ExitCode)." }
@@ -39,8 +45,6 @@ $($payload -join "`r`n")
   Write-Host ''
   Write-Host 'Codex Plus installation failed:' -ForegroundColor Red
   Write-Host `$_.Exception.Message -ForegroundColor Yellow
-  Write-Host ''
-  Read-Host 'Press Enter to close'
   exit 1
 } finally { Remove-Item `$root -Recurse -Force -ErrorAction SilentlyContinue }
 "@ | Set-Content $wrapper -Encoding UTF8

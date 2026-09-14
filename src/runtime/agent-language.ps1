@@ -25,11 +25,8 @@ function Get-CodexPlusAgentConfigPath {
 function Get-CodexPlusAgentLanguageEnabled {
     param($State)
 
-    if ($State -and $State.PSObject.Properties.Name -contains 'HebrewReplyEnabled') {
-        return [bool]$State.HebrewReplyEnabled
-    }
-    if ($State -and $State.PSObject.Properties.Name -contains 'AgentLanguageEnabled') {
-        return [bool]$State.AgentLanguageEnabled
+    if ($State -and $State.PSObject.Properties.Name -contains 'ReplyLanguageEnabled') {
+        return [bool]$State.ReplyLanguageEnabled
     }
     return $true
 }
@@ -40,12 +37,12 @@ function Resolve-CodexPlusAgentLanguageEnabled {
         $State
     )
 
-    if ($Requested -and $Requested -notin @('on', 'off')) {
-        throw "HebrewReply must be 'on' or 'off'."
+    if ($Requested -and $Requested -notin @('Hebrew', 'Off')) {
+        throw "ReplyLanguage must be 'Hebrew' or 'Off'."
     }
 
     switch ($Requested.ToLowerInvariant()) {
-        'on' { return $true }
+        'hebrew' { return $true }
         'off' { return $false }
         default { return Get-CodexPlusAgentLanguageEnabled -State $State }
     }

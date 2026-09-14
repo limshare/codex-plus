@@ -93,13 +93,9 @@ function Read-CodexPlusState {
             AppExe = $state.AppExe
             RuntimeRoot = if ($state.RuntimeRoot) { $state.RuntimeRoot } else { Get-CodexPlusRuntimeRoot }
             LauncherScriptPath = if ($state.LauncherScriptPath) { $state.LauncherScriptPath } else { Get-CodexPlusLauncherScriptPath }
-            HebrewReplyEnabled = if ($state.PSObject.Properties.Name -contains 'HebrewReplyEnabled') {
-                [bool]$state.HebrewReplyEnabled
-            } elseif ($state.PSObject.Properties.Name -contains 'AgentLanguageEnabled') {
-                [bool]$state.AgentLanguageEnabled
-            } else {
-                $true
-            }
+            ReplyLanguageEnabled = if ($state.PSObject.Properties.Name -contains 'ReplyLanguageEnabled') {
+                [bool]$state.ReplyLanguageEnabled
+            } else { $true }
             NoUpdate = if ($state.PSObject.Properties.Name -contains 'NoUpdate') { [bool]$state.NoUpdate } else { $false }
             RuntimeCommitSha = if ($state.PSObject.Properties.Name -contains 'RuntimeCommitSha') { [string]$state.RuntimeCommitSha } else { '' }
             LastUpdateCheck = $state.LastUpdateCheck
@@ -128,7 +124,7 @@ function New-CodexPlusState {
     param(
         [Parameter(Mandatory)]$InstallInfo,
         [int]$Port = (Get-CodexPlusDefaultPort),
-        [bool]$HebrewReplyEnabled = $true,
+        [bool]$ReplyLanguageEnabled = $true,
         [object[]]$ShortcutBackups = @(),
         [string[]]$OwnedArtifacts = @(),
         [switch]$NoUpdate
@@ -147,7 +143,7 @@ function New-CodexPlusState {
         AppExe = $InstallInfo.AppExe
         RuntimeRoot = Get-CodexPlusRuntimeRoot
         LauncherScriptPath = Get-CodexPlusLauncherScriptPath
-        HebrewReplyEnabled = $HebrewReplyEnabled
+        ReplyLanguageEnabled = $ReplyLanguageEnabled
         NoUpdate = [bool]$NoUpdate
         RuntimeCommitSha = ''
         LastUpdateCheck = $null

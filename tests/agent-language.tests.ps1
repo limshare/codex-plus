@@ -35,14 +35,15 @@ try {
     Set-CodexPlusAgentLanguageConfig -Enabled $false | Out-Null
     Assert-True ([IO.File]::ReadAllText($configPath) -ceq $originalConfig) 'Disabled language should remove only the managed instruction.'
     Assert-True (Resolve-CodexPlusAgentLanguageEnabled -Requested '' -State $null) 'Agent language should default to on without state.'
-    Assert-True (-not (Resolve-CodexPlusAgentLanguageEnabled -Requested 'off' -State $null)) 'The off launch flag should disable agent language.'
-    Assert-True (Resolve-CodexPlusAgentLanguageEnabled -Requested 'on' -State ([pscustomobject]@{HebrewReplyEnabled = $false})) 'The on launch flag should override saved state.'
-    Assert-True (-not (Get-CodexPlusAgentLanguageEnabled -State ([pscustomobject]@{AgentLanguageEnabled = $false}))) 'Legacy saved state should remain readable.'
+    Assert-True (Resolve-CodexPlusAgentLanguageEnabled -Requested 'Hebrew' -State $null) 'The Hebrew reply language should enable the Hebrew instruction.'
+    Assert-True (-not (Resolve-CodexPlusAgentLanguageEnabled -Requested 'Off' -State $null)) 'The Off reply language should disable agent language.'
+    Assert-True (-not (Get-CodexPlusAgentLanguageEnabled -State ([pscustomobject]@{ReplyLanguageEnabled = $false}))) 'Saved reply language state should be readable.'
 
     $launcher = New-CodexPlusLauncherScriptContent -PatchScriptPath 'C:\Codex Plus\patch.ps1'
-    Assert-True ($launcher.Contains('candidateReply = "off"')) 'The launcher should accept a Hebrew reply override argument.'
-    Assert-True ($launcher.Contains('hebrew-reply=')) 'The launcher should recognize the Hebrew reply override argument.'
-    Assert-True ($launcher.Contains('-HebrewReply')) 'The launcher should forward the Hebrew reply override to PowerShell.'
+    Assert-True ($launcher.Contains('candidateLanguage = Mid(argumentValue, 16)')) 'The launcher should accept a reply language override argument.'
+    Assert-True ($launcher.Contains('reply-language=')) 'The launcher should recognize the reply language override argument.'
+    Assert-True ($launcher.Contains('-ReplyLanguage')) 'The launcher should forward the reply language override to PowerShell.'
+    Assert-True (-not $launcher.Contains('hebrew-reply=')) 'The launcher should not preserve the removed Hebrew reply override argument.'
 
     $installer = Get-Content -Raw (Join-Path $repoRoot 'install.ps1')
     Assert-True ($installer.Contains("'src/runtime/agent-language.ps1'")) 'The online installer should stage the agent-language module.'

@@ -48,10 +48,35 @@ irm https://raw.githubusercontent.com/limudim972/codex-plus/main/install.ps1 | i
 
 The installer downloads `patch.ps1`, stages the required module files, and opens the Codex Plus menu without prompting for elevation by default.
 
-New installs and subsequent launches use the regular Codex settings folder, `%USERPROFILE%\.codex`. Existing settings, account, plugins, and task history are shared. Hebrew replies are enabled by default; use `-HebrewReply off` to remove the Codex Plus instruction from the shared configuration:
+New installs and subsequent launches use the regular Codex settings folder, `%USERPROFILE%\.codex`. Existing settings, account, plugins, and task history are shared. Replies are set to Hebrew by default. Use `-ReplyLanguage Off` to remove the Codex Plus language instruction from the shared configuration:
 
 ```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\install.ps1 -HebrewReply off
+powershell.exe -ExecutionPolicy Bypass -File .\install.ps1 -ReplyLanguage Off
+```
+
+Use `-ReplyLanguage Hebrew` to enable the Hebrew instruction explicitly. `Off`
+removes the Codex Plus instruction; it does not force English, so Codex uses its
+normal language behavior.
+
+## Install From The EXE
+
+For an end-user installation, run `CodexPlus-Setup.exe`. The EXE contains the
+installer and the required Codex Plus runtime files, so no PowerShell scripts or
+repository checkout are required on the target machine:
+
+```text
+CodexPlus-Setup.exe
+```
+
+The EXE performs the installation directly, without the interactive Codex Plus
+menu or configuration questions. The PowerShell installer above uses the same
+non-interactive installation path. After installation completes, it launches
+Codex Plus through the newly created shortcut. Codex Desktop must already be
+installed. Errors are printed and the installer exits automatically. To disable
+the Hebrew instruction when launching the EXE, pass `-ReplyLanguage Off`:
+
+```text
+CodexPlus-Setup.exe -ReplyLanguage Off
 ```
 
 ## If You Prefer To Run From A Local Checkout
@@ -112,10 +137,10 @@ Codex Plus can also update its runtime automatically from GitHub when a `Codex P
 ## Using It
 
 - Launch Codex through a `Codex Plus` shortcut when you want the enhanced runtime.
-- Reply language defaults to Hebrew while preserving code, commands, paths, URLs, and product names. Pass `-HebrewReply off` to remove the Codex Plus instruction for that installation or launch, or `-HebrewReply on` to restore it.
+- Reply language defaults to Hebrew while preserving code, commands, paths, URLs, and product names. Pass `-ReplyLanguage Off` to remove the Codex Plus instruction for that installation or launch, or `-ReplyLanguage Hebrew` to restore it.
 
 ```powershell
-powershell.exe -ExecutionPolicy Bypass -File .\patch.ps1 -Launch -HebrewReply off
+powershell.exe -ExecutionPolicy Bypass -File .\patch.ps1 -Launch -ReplyLanguage Off
 ```
 
 - Launching `Codex Plus` again reuses the shared Codex profile and asks the already-running Codex process to open another native window; other non-Plus Codex sessions stay open.

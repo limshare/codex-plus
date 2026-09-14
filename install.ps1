@@ -4,25 +4,9 @@ param(
     [switch]$LocalDev,
     [ValidateRange(1024, 65535)]
     [int]$Port = 0,
-    [ValidateSet('on', 'off')]
-    [string]$HebrewReply = 'on',
+    [string]$ReplyLanguage = 'Hebrew',
     [switch]$NoUpdate
 )
-
-function Pause-ForInstallerExit {
-    param([string]$Message = 'Press Enter to close this window.')
-
-    if ($Host.Name -ne 'ConsoleHost') {
-        return
-    }
-
-    Write-Host ""
-    Write-Host $Message -ForegroundColor Yellow
-    try {
-        [void](Read-Host)
-    } catch {
-    }
-}
 
 function Test-InstallerPortAvailable {
     param([Parameter(Mandatory)][int]$Port)
@@ -199,7 +183,7 @@ if ($LocalDev) {
 
 if ($LocalDev) {
     Write-Host "Launching local Codex Plus installer..." -ForegroundColor Green
-    & (Join-Path $SourceRoot 'patch.ps1') -InstallCodexPlus -HebrewReply $HebrewReply -NoUpdate:$NoUpdate
+    & (Join-Path $SourceRoot 'patch.ps1') -InstallCodexPlus -ReplyLanguage $ReplyLanguage -NoUpdate:$NoUpdate
     Write-Host "Codex Plus installer finished." -ForegroundColor Green
     Start-CodexPlusAfterInstall -Port $requestedPort
 } else {
@@ -231,7 +215,7 @@ if ($LocalDev) {
     try {
         [System.IO.File]::WriteAllText($TmpFile, $content, [System.Text.UTF8Encoding]::new($true))
         Write-Host "Codex Plus downloaded ($($patchBytes.Length) bytes) and modules staged. Running installer..." -ForegroundColor Green
-        & $TmpFile -InstallCodexPlus -HebrewReply $HebrewReply -NoUpdate:$NoUpdate
+        & $TmpFile -InstallCodexPlus -ReplyLanguage $ReplyLanguage -NoUpdate:$NoUpdate
         Write-Host "Codex Plus installer finished." -ForegroundColor Green
         Start-CodexPlusAfterInstall -Port $requestedPort
     } finally {

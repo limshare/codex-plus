@@ -160,13 +160,13 @@ End If
 If WScript.Arguments.Count > 1 Then
     desktopLaunch = (LCase(WScript.Arguments(1)) = "desktop")
 End If
-hebrewReply = ""
+replyLanguage = ""
 For argumentIndex = 1 To WScript.Arguments.Count - 1
     argumentValue = LCase(WScript.Arguments(argumentIndex))
-    If Left(argumentValue, 13) = "hebrew-reply=" Then
-        candidateReply = Mid(argumentValue, 14)
-        If candidateReply = "on" Or candidateReply = "off" Then
-            hebrewReply = candidateReply
+    If Left(argumentValue, 15) = "reply-language=" Then
+        candidateLanguage = Mid(argumentValue, 16)
+        If candidateLanguage = "hebrew" Or candidateLanguage = "off" Then
+            replyLanguage = candidateLanguage
         End If
     End If
 Next
@@ -211,9 +211,9 @@ If instanceKey <> "" Then
     command = command & " -LauncherKey " & Chr(34) & instanceKey & Chr(34)
     launchSplashCommand = launchSplashCommand & " -LauncherKey " & Chr(34) & instanceKey & Chr(34)
 End If
-If hebrewReply <> "" Then
-    command = command & " -HebrewReply " & hebrewReply
-    launchSplashCommand = launchSplashCommand & " -HebrewReply " & hebrewReply
+If replyLanguage <> "" Then
+    command = command & " -ReplyLanguage " & replyLanguage
+    launchSplashCommand = launchSplashCommand & " -ReplyLanguage " & replyLanguage
 End If
 If noUpdate Or shell.Environment("Process")("CODEX_PLUS_NO_UPDATE") = "1" Then
     command = command & " -NoUpdate"

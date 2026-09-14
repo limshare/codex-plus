@@ -122,7 +122,7 @@ function New-CodexLauncherShortcutSpec {
         TargetPath = "$env:SystemRoot\System32\wscript.exe"
         # Keep the user-facing shortcut explicit: Hebrew replies remain enabled
         # even when no saved preference exists or an older state is present.
-        Arguments = "`"$launcherScript`" `"$launcherKey`"$desktopArgument hebrew-reply=on"
+        Arguments = "`"$launcherScript`" `"$launcherKey`"$desktopArgument reply-language=Hebrew"
         WorkingDirectory = Get-CodexPlusWorkingDirectory
         IconLocation = Get-CodexIconLocation -InstallInfo $InstallInfo
         LauncherKey = $launcherKey
