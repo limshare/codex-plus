@@ -17,6 +17,8 @@ function Get-CodexNewChatButtonPayload {
   const TASK_UTILITY_HIDDEN_ATTR = 'data-codex-plus-task-utility-hidden';
   const CONVERSATION_ID_ATTR = 'data-above-composer-conversation-id';
   const PENDING_CONTEXT_STORAGE_KEY = 'codex-plus-new-chat-pending-context-v1';
+  const SILENT_PROJECT_RESTORE_ATTR = 'data-codex-plus-silent-project-restore';
+  const SILENT_PROJECT_RESTORE_STYLE_ID = 'codex-plus-silent-project-restore-style';
   const PERSISTENT_UTILITY_BAR_BACKGROUND = '#f1f1f1';
   const NATIVE_UTILITY_BAR_HEIGHT = '47.4px';
   const NATIVE_UTILITY_BAR_STYLE_ID = 'codex-plus-native-composer-utility-style';
@@ -29,6 +31,7 @@ function Get-CodexNewChatButtonPayload {
   let selectedThreadProjectKnown = false;
   let selectedThreadIsTask = false;
   let projectSelectionInFlight = '';
+  let silentProjectRestoreActive = false;
   let commitPushAvailabilityObserver = null;
   let observedNativeCommitPushButton = null;
 
@@ -48,6 +51,31 @@ function Get-CodexNewChatButtonPayload {
 
   function normalizeText(value) {
     return String(value || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function setSilentProjectRestore(active) {
+    silentProjectRestoreActive = Boolean(active);
+    const root = document.documentElement;
+    if (!root) return;
+
+    if (silentProjectRestoreActive) {
+      if (!document.getElementById(SILENT_PROJECT_RESTORE_STYLE_ID)) {
+        const style = document.createElement('style');
+        style.id = SILENT_PROJECT_RESTORE_STYLE_ID;
+        style.textContent = [
+          'html[' + SILENT_PROJECT_RESTORE_ATTR + '] [data-slot="popover-content"][data-state="open"],',
+          'html[' + SILENT_PROJECT_RESTORE_ATTR + '] [role="dialog"][data-state="open"] {',
+          '  visibility: hidden !important;',
+          '  pointer-events: none !important;',
+          '}'
+        ].join('\n');
+        (document.head || root).appendChild(style);
+      }
+      root.setAttribute(SILENT_PROJECT_RESTORE_ATTR, 'true');
+      return;
+    }
+
+    root.removeAttribute(SILENT_PROJECT_RESTORE_ATTR);
   }
 
   function hasInstalledButtons() {
@@ -936,6 +964,7 @@ function Get-CodexNewChatButtonPayload {
   }
 
   function clearPendingContext() {
+    setSilentProjectRestore(false);
     setPendingContext(null);
   }
 
@@ -945,7 +974,10 @@ function Get-CodexNewChatButtonPayload {
     return Array.from(document.querySelectorAll(PROJECT_OPTION_SELECTOR))
       .find((item) => {
         if (!isVisibleElement(item)) return false;
-        const firstLine = normalizeText((item.innerText || item.textContent || '').split('\n')[0]);
+        // innerText is layout-aware and becomes empty while the chooser is
+        // intentionally hidden. textContent remains stable for this silent
+        // selection path.
+        const firstLine = normalizeText((item.textContent || item.innerText || '').split('\n')[0]);
         return firstLine === target;
       })
       || null;
@@ -955,7 +987,10 @@ function Get-CodexNewChatButtonPayload {
     const targetProjectName = normalizeText(pending?.projectName);
     if (!targetProjectName) return false;
     const currentName = normalizeText(currentProjectName());
-    if (currentName === targetProjectName) return false;
+    if (currentName === targetProjectName) {
+      setSilentProjectRestore(false);
+      return false;
+    }
 
     const option = getProjectOption(targetProjectName);
     if (option) {
@@ -971,8 +1006,15 @@ function Get-CodexNewChatButtonPayload {
 
     const chooser = findProjectChooserButton();
     if (chooser && (!pending.projectMenuOpenedAt || now - pending.projectMenuOpenedAt >= 2000)) {
+      // The renderer only exposes the project selection callback after the
+      // chooser has mounted its options. Keep that internal mount invisible
+      // so starting a new chat never flashes a project menu to the user.
+      setSilentProjectRestore(true);
       pending.projectMenuOpenedAt = now;
       chooser.click();
+    }
+    if (pending.projectMenuOpenedAt && now - pending.projectMenuOpenedAt >= RESTORE_TIMEOUT_MS) {
+      setSilentProjectRestore(false);
     }
     return true;
   }
@@ -1360,10 +1402,15 @@ function Get-CodexNewChatButtonPayload {
     window.setTimeout(() => {
       installPending = false;
       install();
+      // A native new-chat navigation can mount the chooser options in a
+      // later mutation pass. Retry from that pass as well as the interval so
+      // silent project restoration runs as soon as the option exists.
+      restorePendingNewChatContext();
     }, 80);
   };
 
   install();
+  restorePendingNewChatContext();
   window.__CODEX_PLUS_NEW_CHAT_BUTTON = true;
   document.addEventListener('click', rememberSyntheticThreadProject, true);
   new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
