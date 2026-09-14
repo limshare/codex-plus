@@ -58,12 +58,6 @@ The EXE contains the installer and the required Codex Plus runtime files, so no 
 
 Codex Desktop must already be installed. Errors are printed and the installer exits automatically.
 
-To disable the Hebrew instruction during installation, pass `-ReplyLanguage Off`:
-
-```text
-CodexPlus-Setup.exe -ReplyLanguage Off
-```
-
 ---
 
 ### Installer Options (EXE & PowerShell)
