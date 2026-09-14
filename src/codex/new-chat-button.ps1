@@ -26,6 +26,7 @@ function Get-CodexNewChatButtonPayload {
   const NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID = 'codex-plus-native-composer-bootstrap-style';
   const NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR = 'data-codex-plus-native-composer-bootstrap-ready';
   const RESTORE_TIMEOUT_MS = 15000;
+  const PROJECT_CONFIRMATION_STABLE_MS = 5000;
   const RESTORE_POLL_INTERVAL_MS = 120;
   let selectedThreadProjectName = '';
   let selectedThreadProjectKnown = false;
@@ -256,7 +257,18 @@ function Get-CodexNewChatButtonPayload {
     return Boolean(candidate.closest(COMPOSER_ACCESS_CELL_SELECTOR));
   }
 
-  function getNativeSidebarNewChatButton() {
+  function getNativeSidebarNewChatButton(projectName) {
+    const targetProjectName = normalizeText(projectName);
+    if (targetProjectName) {
+      const projectNewChatLabel = 'Start new chat in ' + targetProjectName;
+      const projectButton = Array.from(document.querySelectorAll('button'))
+        .find((candidate) => isVisibleElement(candidate)
+          && !candidate.hasAttribute(BUTTON_ATTR)
+          && !isInsideComposerAccessSurface(candidate)
+          && normalizeText(candidate.getAttribute('aria-label')) === projectNewChatLabel);
+      if (projectButton) return projectButton;
+    }
+
     return Array.from(document.querySelectorAll(NATIVE_NEW_CHAT_SELECTOR))
       .find((candidate) => isVisibleElement(candidate) && !candidate.hasAttribute(BUTTON_ATTR) && !isInsideComposerAccessSurface(candidate))
       || null;
@@ -856,7 +868,7 @@ function Get-CodexNewChatButtonPayload {
           && normalizeText((candidate.textContent || '').split('\n')[0]) === target;
       });
       if (option) {
-        option.click();
+        activateProjectOption(option);
         projectSelectionInFlight = '';
         window.setTimeout(syncPersistentProjectLabels, 120);
         return;
@@ -940,6 +952,7 @@ function Get-CodexNewChatButtonPayload {
       browserSrc,
       createdAt,
       expiresAt: createdAt + RESTORE_TIMEOUT_MS,
+      projectMatchedAt: 0,
       projectMenuOpenedAt: 0,
       projectSelectionAttemptedAt: 0,
       sidePanelToggleAttemptedAt: 0,
@@ -994,6 +1007,19 @@ function Get-CodexNewChatButtonPayload {
       || null;
   }
 
+  function activateProjectOption(option) {
+    if (!isElement(option)) return false;
+    // React's command-menu handler is attached above the option. Dispatch a
+    // bubbling mouse event so the native selection state is updated; calling
+    // HTMLElement.click() alone is not reliable after repeated new-chat
+    // remounts when the option was created by a fresh portal.
+    return option.dispatchEvent(new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      view: window
+    }));
+  }
+
   function restoreProjectSelection(pending, now) {
     const targetProjectName = normalizeText(pending?.projectName);
     if (!targetProjectName) return false;
@@ -1004,16 +1030,19 @@ function Get-CodexNewChatButtonPayload {
     // that the requested project was restored.
     const currentName = currentComposerProjectName();
     if (currentName === targetProjectName) {
+      if (!pending.projectMatchedAt) pending.projectMatchedAt = now;
+      if (now - pending.projectMatchedAt < PROJECT_CONFIRMATION_STABLE_MS) return true;
       setSilentProjectRestore(false);
       return false;
     }
+    pending.projectMatchedAt = 0;
 
     const option = getProjectOption(targetProjectName);
     if (option) {
       if (!pending.projectSelectionAttemptedAt || now - pending.projectSelectionAttemptedAt >= 1000) {
         pending.projectSelectionAttemptedAt = now;
         pending.projectMenuOpenedAt = 0;
-        option.click();
+        activateProjectOption(option);
       }
       return true;
     }
@@ -1154,7 +1183,10 @@ function Get-CodexNewChatButtonPayload {
 
   function isPendingNewChatContextSatisfied(pending) {
     const targetProjectName = normalizeText(pending?.projectName);
-    if (targetProjectName && currentComposerProjectName() !== targetProjectName) return false;
+    if (targetProjectName) {
+      if (currentComposerProjectName() !== targetProjectName) return false;
+      if (!pending.projectMatchedAt || Date.now() - pending.projectMatchedAt < PROJECT_CONFIRMATION_STABLE_MS) return false;
+    }
 
     const targetModelName = normalizeText(pending?.model);
     const targetEffort = normalizeText(pending?.reasoningEffort);
@@ -1206,14 +1238,20 @@ function Get-CodexNewChatButtonPayload {
     }
 
     const now = Date.now();
+    let restoring = false;
     const targetProjectName = normalizeText(pending.projectName);
-    if (targetProjectName && normalizeText(currentProjectName()) !== targetProjectName) {
-      if (restoreProjectSelection(pending, now)) return true;
+    if (restoreSidePanelState(pending, now)) restoring = true;
+    if (restoreBrowserPanelState(pending, now)) restoring = true;
+    if (restoreModelSelection(pending, now)) restoring = true;
+
+    // Model/effort restoration can remount the composer and clear its
+    // project control.  Restore the project last so the final native render
+    // is the one that owns the requested project selection.
+    if (targetProjectName && currentComposerProjectName() !== targetProjectName) {
+      if (restoreProjectSelection(pending, now)) restoring = true;
     }
 
-    if (restoreSidePanelState(pending, now)) return true;
-    if (restoreBrowserPanelState(pending, now)) return true;
-    if (restoreModelSelection(pending, now)) return true;
+    if (restoring) return true;
 
     if (isPendingNewChatContextSatisfied(pending)) {
       clearPendingContext();
@@ -1224,10 +1262,13 @@ function Get-CodexNewChatButtonPayload {
   }
 
   function triggerNewChat() {
-    const nativeButton = getNativeSidebarNewChatButton();
+    const context = captureCurrentChatContext();
+    // A project-selected composer must use Codex's project-scoped new-chat
+    // action. The global sidebar action creates a projectless Task first and
+    // makes project restoration depend on a later renderer remount.
+    const nativeButton = getNativeSidebarNewChatButton(context?.projectName);
     if (!nativeButton) return false;
 
-    const context = captureCurrentChatContext();
     if (context) {
       setPendingContext(context);
     } else {
