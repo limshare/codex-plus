@@ -746,6 +746,10 @@ function Get-CodexNewChatButtonPayload {
       || null;
   }
 
+  function currentComposerProjectName() {
+    return normalizeText(readProjectButtonName(findCurrentProjectButton()));
+  }
+
   function currentProjectName() {
     const directContext = normalizeText(window.__CODEX_PLUS_PROJECT_WINDOW_CONTEXT?.name);
     if (directContext) return directContext;
@@ -913,7 +917,10 @@ function Get-CodexNewChatButtonPayload {
     const selectedModel = controller ? findModel(controller, controller.model) : null;
     const model = normalizeText(controller?.model || selectedModel?.model || selectedModel?.id);
     const reasoningEffort = normalizeText(controller?.reasoningEffort || selectedModel?.defaultReasoningEffort || '');
-    const projectName = normalizeText(window.__CODEX_PLUS_PROJECT_WINDOW_CONTEXT?.name || currentProjectName());
+    // Capture only the project that is visibly selected in the live composer.
+    // A sidebar row can describe the previously opened thread and must not
+    // turn a projectless new chat into an accidental project chat.
+    const projectName = normalizeText(window.__CODEX_PLUS_PROJECT_WINDOW_CONTEXT?.name || currentComposerProjectName());
     const sidePanelOpen = isToggleOpen(findVisibleButtonByLabel('Toggle side panel'));
     const browserUrlInput = findBrowserUrlInput();
     const browserTabButton = findBrowserTabButton();
@@ -990,7 +997,12 @@ function Get-CodexNewChatButtonPayload {
   function restoreProjectSelection(pending, now) {
     const targetProjectName = normalizeText(pending?.projectName);
     if (!targetProjectName) return false;
-    const currentName = normalizeText(currentProjectName());
+    // During native new-chat navigation the old composer can disappear
+    // before the new one mounts.  currentProjectName() intentionally has
+    // sidebar fallbacks for existing threads, but those fallbacks are stale
+    // while restoring a new chat.  Only the live composer selection can prove
+    // that the requested project was restored.
+    const currentName = currentComposerProjectName();
     if (currentName === targetProjectName) {
       setSilentProjectRestore(false);
       return false;
@@ -1142,7 +1154,7 @@ function Get-CodexNewChatButtonPayload {
 
   function isPendingNewChatContextSatisfied(pending) {
     const targetProjectName = normalizeText(pending?.projectName);
-    if (targetProjectName && normalizeText(currentProjectName()) !== targetProjectName) return false;
+    if (targetProjectName && currentComposerProjectName() !== targetProjectName) return false;
 
     const targetModelName = normalizeText(pending?.model);
     const targetEffort = normalizeText(pending?.reasoningEffort);
