@@ -22,8 +22,9 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
 - Freshness is proven by the before/after port/profile delta returned by the agent launcher, plus its new renderer target. If the returned pair already existed before launch, stop instead of inspecting a user window.
 - A user may override this rule only by explicitly directing inspection of a specific existing window, port, profile, or ordinal. A general request to inspect or verify the app is not an override.
 - A window the agent launched earlier in the same verification remains an eligible test window.
-- The agent may gracefully close a Codex Plus window only when that window was launched by the agent during the current debugging task. Immediately before closing it, revalidate that its `port`, matching `--user-data-dir`, manager key, and native window or renderer identity match the values returned by the current task's agent launcher and were absent from the pre-launch inventory.
-- Never close, restart, terminate, or replace a pre-existing or user-launched Codex window. If the target's ownership or identity is uncertain, leave it open. If a fresh runtime load is required, launch another isolated agent window; after verification, either isolated window created by the current task may be closed gracefully.
+- Track every agent-created window in a task-local cleanup record containing its `port`, matching `--user-data-dir`, manager key, and native window or renderer identity.
+- As soon as an agent-created window is no longer needed—and again during the final cleanup pass before completing the task—revalidate its recorded identity and close it gracefully. Close only windows created by the agent during the current task and absent from the pre-launch inventory.
+- Never close, restart, terminate, or replace a pre-existing or user-launched Codex window. If ownership or identity cannot be proven, leave the window open. If a fresh runtime load is required, launch another isolated agent window.
 - Close an eligible agent-created window through a graceful, identity-scoped window or renderer close request. If that request fails, leave the window open; do not escalate to `Stop-Process`, broad process termination, or manager termination.
 - Never manually stop, kill, or replace any Codex Plus manager process. Do not use `Stop-Process`, task termination, service/process replacement, or an equivalent direct action against a shared or agent manager.
 - A normal launcher-triggered manager refresh is safe only with a runtime that does not use `KILL_ON_JOB_CLOSE` (diagnostic runtime `2026.09.10.2` or newer). The manager's Job Objects may terminate processes only after the manager has revalidated that the instance has no open window; closing a manager handle must leave live Plus windows running.
@@ -58,7 +59,7 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
    - After launch, use only the returned port and profile. Never attach to a pre-existing window merely because it has a matching title or is reachable on another port.
    - If you updated a Codex payload or injected renderer behavior, do not inject the script into an already-open page; launch a fresh Plus window and verify the change there.
    - For installer, launcher, session-monitor, or other non-renderer runtime changes, do not launch another Plus window unless the user explicitly requests live verification. Never restart an existing window; record that existing windows retain the old loaded code and that the change will apply to the next fresh launch.
-   - After verification, an agent-isolated window created during the current task may be closed using the identity and graceful-close rules above. Leave every pre-existing or user-launched window open.
+   - When verification no longer needs an agent-isolated window, immediately revalidate its recorded identity and close it gracefully. Before reporting completion, perform a final cleanup pass for every agent-created window and leave every pre-existing or user-launched window open.
    - A manager-only refresh does not require a new Plus window. Use the safe refresh procedure above, then verify manager health and process continuity without touching the existing renderer.
 3. Resolve the debug port only for the fresh agent-launched Codex instance.
    - Check the running `ChatGPT.exe` command line for `--remote-debugging-port=...`.
@@ -179,7 +180,6 @@ When writing down verification results, prefer concrete observations over impres
 ## Practical Rules
 
 - Prefer debugger verification in a fresh agent-launched Codex Plus window; never reuse a user window for convenience.
-- Never close, restart, terminate, or replace a pre-existing or user-launched Codex window. Agent-isolated windows created during the current task may be gracefully closed after their identity is revalidated; leave them open if ownership or identity cannot be proven.
 - Never directly stop or restart the Codex Plus global manager. If a manager-only reload is required, use only the safe launcher-triggered refresh procedure and verify PID/profile/CDP continuity afterward.
 - Never run manager contract tests against the live shared profile. Use a distinct test `user_data_dir`, and ensure diagnostics, process matching, Job Object assignment, and cleanup are scoped to that registered profile so test teardown cannot adopt or terminate a live Plus process.
 - Keep the scope limited to inspection and validation.
