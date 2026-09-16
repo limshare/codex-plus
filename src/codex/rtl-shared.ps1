@@ -62,8 +62,12 @@ function Get-CodexPlusSharedPayload {
 
   function proseDirection(text) {
     const value = String(text || '');
-    const first = firstStrongDirection(value);
-    return first;
+    // Any Hebrew/Arabic/Persian content makes the prose block RTL, even when
+    // the first visible run is an English link, project name, or label. Keep
+    // English-only prose LTR and let the browser's bidi algorithm isolate the
+    // embedded Latin runs inside an RTL block.
+    if (hasRtlCodePoint(value)) return 'rtl';
+    return firstStrongDirection(value);
   }
 
   function hasMixedTerminalLtrTail(text) {
@@ -141,7 +145,6 @@ function Get-CodexPlusSharedPayload {
   }
 
   function ensureHelpers(scope) {
-    if (scope.__CODEX_RTL_SHARED_HELPERS) return scope.__CODEX_RTL_SHARED_HELPERS;
     const helpers = {
       RTL_RE,
       LTR_RE,

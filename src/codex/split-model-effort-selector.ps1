@@ -532,7 +532,9 @@ function Get-CodexSplitModelEffortSelectorPayload {
     hideNativeTrigger(nativeTrigger);
     const toolbar = findToolbar(nativeTrigger);
     const anchor = directChildContaining(toolbar, nativeTrigger) || nativeTrigger;
-    if (!host || !host.isConnected) {
+    if (!host || !host.isConnected || !modelMenu?.isConnected || !effortMenu?.isConnected) {
+      host?.remove();
+      host = null;
       removeMenus();
       buildUi(nativeTrigger, controller);
     } else {

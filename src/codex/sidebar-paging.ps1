@@ -26,6 +26,9 @@ function Get-CodexSidebarPagingPayload {
   const THREAD_NAVIGATION_OVERLAY_ATTR = 'data-codex-plus-thread-navigation-overlay';
   const THREAD_NAVIGATION_MIN_DISPLAY_MS = 100;
   const THREAD_NAVIGATION_TIMEOUT_MS = 20000;
+  const THREAD_RENDER_RECOVERY_RETRY_MS = 750;
+  const THREAD_RENDER_RECOVERY_MAX_ATTEMPTS = 3;
+  const THREAD_RENDER_RECOVERY_REMOUNT_DELAY_MS = 100;
   const THREAD_PRELOAD_TIMEOUT_MS = 15000;
   const THREAD_PRELOAD_START_DELAY_MS = 500;
   // Hydrate visible synthetic Recents after startup so opening one does not
@@ -1682,6 +1685,20 @@ function Get-CodexSidebarPagingPayload {
   let threadNavigationState = null;
   let threadNavigationTimer = 0;
   let threadNavigationSequence = 0;
+  let threadRenderRecoveryTimer = 0;
+  let threadRenderRecoveryGeneration = 0;
+  let threadRenderRecoveryInFlight = false;
+  let threadRenderRecoveryQueued = false;
+  const threadRenderRecoveryState = {
+    phase: 'idle',
+    threadId: '',
+    attempts: 0,
+    turnCount: 0,
+    itemCount: 0,
+    remountAttempted: false,
+    lastError: '',
+    updatedAt: 0
+  };
 
   function clearThreadNavigationLoading(sequence) {
     if (!threadNavigationState || (sequence && threadNavigationState.sequence !== sequence)) return;
@@ -1744,6 +1761,388 @@ function Get-CodexSidebarPagingPayload {
     checkThreadNavigationLoading(sequence);
   }
 
+  function updateThreadRenderRecoveryState(patch) {
+    Object.assign(threadRenderRecoveryState, patch);
+    threadRenderRecoveryState.updatedAt = Date.now();
+  }
+
+  function getThreadConversationViewId(root) {
+    let fiber = getReactFiberFromSubtree(root);
+    let depth = 0;
+    while (fiber && depth < 40) {
+      const conversationId = normalizeThreadId(fiber.memoizedProps?.conversationId);
+      if (conversationId) return conversationId;
+      fiber = fiber.return;
+      depth += 1;
+    }
+    return '';
+  }
+
+  function hasVisibleRenderedThreadTurns(root) {
+    if (!root) return false;
+    const viewport = root.closest('.thread-scroll-container')
+      || root.closest('[data-app-action-timeline-scroll]')
+      || getMainSurface();
+    if (!viewport) return false;
+    const viewportRect = viewport.getBoundingClientRect();
+    if (viewportRect.width <= 0 || viewportRect.height <= 0) return false;
+
+    return Array.from(root.querySelectorAll('[data-turn-key]')).some((turn) => {
+      const rect = turn.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      if (
+        rect.bottom <= viewportRect.top
+        || rect.top >= viewportRect.bottom
+        || rect.right <= viewportRect.left
+        || rect.left >= viewportRect.right
+      ) {
+        return false;
+      }
+
+      let current = turn;
+      while (current && root.contains(current)) {
+        const style = window.getComputedStyle(current);
+        if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) {
+          return false;
+        }
+        current = current.parentElement;
+      }
+      return true;
+    });
+  }
+
+  function hasThreadComposerDraft() {
+    const mainSurface = getMainSurface() || document;
+    const editors = Array.from(mainSurface.querySelectorAll(
+      '[contenteditable="true"], textarea, input:not([type="hidden"])'
+    ));
+    return editors.some((editor) => {
+      if (editor.disabled || editor.readOnly) return false;
+      const value = 'value' in editor
+        ? editor.value
+        : editor.innerText || editor.textContent || '';
+      return Boolean(normalizeText(value));
+    });
+  }
+
+  function getThreadRenderRecoveryRoute(threadId) {
+    const location = getReactRouterLocationFromSidebar();
+    const pathname = String(location?.pathname || '');
+    if (!pathname || pathname === '/') return '';
+
+    const routeContainsThread = pathname.split('/').some((segment) => {
+      try {
+        return normalizeThreadId(decodeURIComponent(segment)) === threadId;
+      } catch {
+        return normalizeThreadId(segment) === threadId;
+      }
+    });
+    if (!routeContainsThread) return '';
+    return pathname + String(location?.search || '') + String(location?.hash || '');
+  }
+
+  function requestThreadRenderRecoveryRemount(threadId, generation) {
+    if (
+      threadRenderRecoveryState.remountAttempted
+      || generation !== threadRenderRecoveryGeneration
+      || document.visibilityState !== 'visible'
+      || document.hidden
+      || normalizeThreadId(getActiveThreadId()) !== threadId
+    ) {
+      return false;
+    }
+
+    const root = getThreadConversationElement();
+    if (
+      !root
+      || getThreadConversationViewId(root) !== threadId
+      || hasVisibleRenderedThreadTurns(root)
+    ) {
+      return false;
+    }
+
+    const recoveryRoute = getThreadRenderRecoveryRoute(threadId);
+    const navigator = getReactRouterNavigatorFromSidebar();
+    if (!recoveryRoute || !navigator) return false;
+
+    const manager = getThreadHydrationManager(getAppScopeFromSidebar());
+    if (!manager) return false;
+    if (hasThreadComposerDraft()) {
+      updateThreadRenderRecoveryState({ phase: 'deferred-user-draft' });
+      return true;
+    }
+
+    const activeRow = Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'))
+      .find((row) => normalizeThreadId(getThreadIdForRow(row)) === threadId);
+    const rowWorking = activeRow?.getAttribute('data-codex-plus-thread-working') === 'true'
+      || isWorkingThreadStatus(getReactThreadStatusState(activeRow));
+    let executionState = null;
+    let isStreaming = false;
+    try {
+      executionState = manager.getThreadExecutionState?.(threadId) || null;
+      isStreaming = manager.isConversationStreaming?.(threadId) === true;
+    } catch {
+      isStreaming = true;
+    }
+    if (
+      rowWorking
+      || executionState?.inProgress === true
+      || (isStreaming && executionState?.inProgress !== false)
+    ) {
+      updateThreadRenderRecoveryState({ phase: 'deferred-active-turn' });
+      return true;
+    }
+
+    const navigate = typeof navigator.replace === 'function'
+      ? navigator.replace.bind(navigator)
+      : typeof navigator.push === 'function'
+        ? navigator.push.bind(navigator)
+        : null;
+    if (!navigate) return false;
+
+    updateThreadRenderRecoveryState({
+      phase: 'remounting',
+      remountAttempted: true,
+      lastError: ''
+    });
+    try {
+      // A history notification cannot revive a stale virtualizer when its
+      // timeline is already complete. Bounce through the home route to force
+      // React to mount this exact conversation view again.
+      navigate('/');
+    } catch (error) {
+      updateThreadRenderRecoveryState({
+        phase: 'error',
+        lastError: String(error?.message || error || 'Thread view remount failed')
+      });
+      return true;
+    }
+
+    window.setTimeout(() => {
+      if (threadRenderRecoveryState.threadId !== threadId) return;
+      const currentPath = String(navigator.location?.pathname || getReactRouterLocationFromSidebar()?.pathname || '');
+      if (currentPath !== '/') {
+        updateThreadRenderRecoveryState({ phase: 'remount-aborted-route-changed' });
+        return;
+      }
+      try {
+        navigate(recoveryRoute);
+        updateThreadRenderRecoveryState({
+          phase: 'verifying-remount',
+          attempts: 0,
+          lastError: ''
+        });
+        scheduleThreadRenderRecovery(THREAD_RENDER_RECOVERY_RETRY_MS);
+      } catch (error) {
+        updateThreadRenderRecoveryState({
+          phase: 'error',
+          lastError: String(error?.message || error || 'Thread view restore failed')
+        });
+      }
+    }, THREAD_RENDER_RECOVERY_REMOUNT_DELAY_MS);
+    return true;
+  }
+
+  function scheduleThreadRenderRecovery(delayMs = 250, resetAttempts = false) {
+    if (threadRenderRecoveryTimer) {
+      window.clearTimeout(threadRenderRecoveryTimer);
+      threadRenderRecoveryTimer = 0;
+    }
+    if (resetAttempts) {
+      threadRenderRecoveryGeneration += 1;
+      updateThreadRenderRecoveryState({
+        phase: 'idle',
+        attempts: 0,
+        remountAttempted: false,
+        lastError: ''
+      });
+    }
+    const generation = threadRenderRecoveryGeneration;
+    threadRenderRecoveryTimer = window.setTimeout(() => {
+      threadRenderRecoveryTimer = 0;
+      void recoverActiveThreadRendering(generation);
+    }, Math.max(0, delayMs));
+  }
+
+  async function recoverActiveThreadRendering(generation = threadRenderRecoveryGeneration) {
+    if (generation !== threadRenderRecoveryGeneration) return;
+    if (threadRenderRecoveryInFlight) {
+      threadRenderRecoveryQueued = true;
+      return;
+    }
+
+    threadRenderRecoveryInFlight = true;
+    try {
+      await recoverActiveThreadRenderingAttempt(generation);
+    } catch (error) {
+      if (generation === threadRenderRecoveryGeneration) {
+        updateThreadRenderRecoveryState({
+          phase: 'error',
+          lastError: String(error?.message || error || 'Thread render recovery failed')
+        });
+      }
+    } finally {
+      threadRenderRecoveryInFlight = false;
+      if (threadRenderRecoveryQueued) {
+        threadRenderRecoveryQueued = false;
+        scheduleThreadRenderRecovery(0);
+      }
+    }
+  }
+
+  async function recoverActiveThreadRenderingAttempt(generation) {
+    if (generation !== threadRenderRecoveryGeneration) return;
+    if (document.visibilityState !== 'visible' || document.hidden) return;
+
+    const threadId = normalizeThreadId(getActiveThreadId());
+    const root = getThreadConversationElement();
+    if (!threadId || !root || getThreadConversationViewId(root) !== threadId) return;
+
+    // A virtualizer can retain turn nodes outside the viewport after a stale
+    // background measurement. Count only turns that intersect the real scroll
+    // viewport, not nodes stranded in an off-screen virtual range.
+    if (hasVisibleRenderedThreadTurns(root)) {
+      updateThreadRenderRecoveryState({
+        phase: 'recovered',
+        threadId,
+        attempts: 0,
+        remountAttempted: false,
+        lastError: ''
+      });
+      return;
+    }
+
+    const scope = getAppScopeFromSidebar();
+    const manager = getThreadHydrationManager(scope);
+    if (!manager || typeof manager.getConversation !== 'function') return;
+    const conversation = manager.getConversation(threadId);
+    const historyMetrics = getConversationHistoryMetrics(conversation);
+    if (historyMetrics.turnCount === 0 || historyMetrics.itemCount === 0) return;
+
+    if (threadRenderRecoveryState.threadId !== threadId) {
+      updateThreadRenderRecoveryState({
+        phase: 'idle',
+        threadId,
+        attempts: 0,
+        remountAttempted: false,
+        lastError: ''
+      });
+    }
+    if (threadRenderRecoveryState.attempts >= THREAD_RENDER_RECOVERY_MAX_ATTEMPTS) {
+      if (!requestThreadRenderRecoveryRemount(threadId, generation)) {
+        updateThreadRenderRecoveryState({ phase: 'stalled' });
+      }
+      return;
+    }
+
+    const attempt = threadRenderRecoveryState.attempts + 1;
+    updateThreadRenderRecoveryState({
+      phase: 'refreshing',
+      threadId,
+      attempts: attempt,
+      turnCount: historyMetrics.turnCount,
+      itemCount: historyMetrics.itemCount,
+      lastError: ''
+    });
+
+    try {
+      // Finish any pending canonical-history read before waking the view.
+      const canonicalHistory = conversation?.turnHistory?.kind === 'canonical'
+        ? conversation.turnHistory.history
+        : null;
+      if (
+        attempt === 1
+        && canonicalHistory?.isComplete !== true
+        && typeof manager.getCompleteConversationTurns === 'function'
+      ) {
+        await withThreadPreloadTimeout(
+          manager.getCompleteConversationTurns(threadId),
+          'visible thread render recovery'
+        );
+      }
+    } catch (error) {
+      if (
+        generation === threadRenderRecoveryGeneration
+        && threadRenderRecoveryState.threadId === threadId
+      ) {
+        updateThreadRenderRecoveryState({
+          lastError: String(error?.message || error || 'Thread render recovery failed')
+        });
+      }
+    }
+
+    if (
+      generation !== threadRenderRecoveryGeneration
+      || threadRenderRecoveryState.threadId !== threadId
+      || document.visibilityState !== 'visible'
+      || document.hidden
+      || normalizeThreadId(getActiveThreadId()) !== threadId
+      || getThreadConversationViewId(getThreadConversationElement()) !== threadId
+    ) {
+      return;
+    }
+
+    try {
+      // A background renderer can miss the conversation event or initial
+      // virtualizer measurement even though the canonical history is ready.
+      manager.notifyConversationUpdated?.(threadId);
+      window.dispatchEvent(new Event('resize'));
+    } catch (error) {
+      updateThreadRenderRecoveryState({
+        lastError: String(error?.message || error || 'Thread render refresh failed')
+      });
+    }
+
+    threadRenderRecoveryTimer = window.setTimeout(() => {
+      threadRenderRecoveryTimer = 0;
+      if (
+        generation !== threadRenderRecoveryGeneration
+        || threadRenderRecoveryState.threadId !== threadId
+      ) {
+        return;
+      }
+      const currentRoot = getThreadConversationElement();
+      if (
+        document.visibilityState !== 'visible'
+        || document.hidden
+        || normalizeThreadId(getActiveThreadId()) !== threadId
+        || !currentRoot
+        || getThreadConversationViewId(currentRoot) !== threadId
+      ) {
+        return;
+      }
+      if (hasVisibleRenderedThreadTurns(currentRoot)) {
+        updateThreadRenderRecoveryState({ phase: 'recovered', lastError: '' });
+        return;
+      }
+
+      if (threadRenderRecoveryState.attempts < THREAD_RENDER_RECOVERY_MAX_ATTEMPTS) {
+        scheduleThreadRenderRecovery(THREAD_RENDER_RECOVERY_RETRY_MS);
+        return;
+      }
+
+      if (!requestThreadRenderRecoveryRemount(threadId, generation)) {
+        updateThreadRenderRecoveryState({ phase: 'stalled' });
+      }
+    }, THREAD_RENDER_RECOVERY_RETRY_MS);
+  }
+
+  function startThreadRenderRecoveryMonitor() {
+    if (window.__CODEX_PLUS_THREAD_RENDER_RECOVERY_MONITOR) return;
+    window.__CODEX_PLUS_THREAD_RENDER_RECOVERY_MONITOR = true;
+
+    const handleWake = () => {
+      if (document.visibilityState === 'visible' && !document.hidden) {
+        scheduleThreadRenderRecovery(150, true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleWake);
+    window.addEventListener('focus', handleWake);
+    window.addEventListener('pageshow', handleWake);
+    window.addEventListener('popstate', () => scheduleThreadRenderRecovery(500, true));
+    window.setTimeout(() => scheduleThreadRenderRecovery(THREAD_PRELOAD_START_DELAY_MS), 0);
+  }
+
   function getThreadNavigationRowFromEvent(event) {
     const target = event?.target;
     if (!(target instanceof Element)) return null;
@@ -1773,6 +2172,7 @@ function Get-CodexSidebarPagingPayload {
       return;
     }
     startThreadNavigationLoading(threadId);
+    scheduleThreadRenderRecovery(1000, true);
   }
 
   function startThreadNavigationLoadingMonitor() {
@@ -4958,8 +5358,10 @@ function Get-CodexSidebarPagingPayload {
     observer,
     preload: startupThreadPreloadState
   };
+  window.__CODEX_PLUS_THREAD_RENDER_RECOVERY = threadRenderRecoveryState;
 
   startThreadNavigationLoadingMonitor();
+  startThreadRenderRecoveryMonitor();
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', start, { once: true });

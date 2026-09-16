@@ -1,5 +1,5 @@
 function Get-CodexPlusRtlPayloadVersion {
-    '2026.09.13.11'
+    '2026.09.16.3'
 }
 
 function Get-CodexPlusPayload {
@@ -187,17 +187,18 @@ function Get-CodexPlusPayload {
   }
 
   function ensureInlineIslandsStyle() {
-    if (document.head && document.head.querySelector('style[' + INLINE_STYLE_ID + ']')) return;
     if (!document.head) return;
 
-    const style = document.createElement('style');
-    style.setAttribute(INLINE_STYLE_ID, 'true');
+    const style = document.head.querySelector('style[' + INLINE_STYLE_ID + ']') || document.createElement('style');
+    if (!style.isConnected) {
+      style.setAttribute(INLINE_STYLE_ID, 'true');
+    }
     style.textContent = [
       PROSE_CSS_SELECTORS + ' {',
-      '  unicode-bidi: plaintext !important;',
+      '  unicode-bidi: normal !important;',
       '}',
       '[data-codex-rtl-fix="rtl"] {',
-      '  unicode-bidi: plaintext !important;',
+      '  unicode-bidi: isolate !important;',
       '  text-align: right !important;',
       '}',
       '[data-codex-rtl-fix="ltr"] {',
@@ -235,7 +236,7 @@ function Get-CodexPlusPayload {
       '[' + REQUEST_CARD_DIRECTION_ATTRIBUTE + '="rtl"] {',
       '  direction: rtl !important;',
       '  text-align: start !important;',
-      '  unicode-bidi: plaintext !important;',
+      '  unicode-bidi: isolate !important;',
       '}',
       '[' + REQUEST_CARD_DIRECTION_ATTRIBUTE + '="rtl"] ' + REQUEST_CARD_ACTION_ICON_SELECTOR + ' {',
       '  transform: none !important;',
@@ -247,7 +248,7 @@ function Get-CodexPlusPayload {
       '  display: none !important;',
       '}'
     ].join('\n');
-    document.head.appendChild(style);
+    if (!style.isConnected) document.head.appendChild(style);
   }
 
   function cleanupConversationRoot(root) {
@@ -272,7 +273,7 @@ function Get-CodexPlusPayload {
     const forceLtr = Boolean(options && options.forceLtr);
 
     if (direction === 'rtl') {
-      setOwnedDirection(element, 'rtl', 'rtl', 'plaintext', false);
+      setOwnedDirection(element, 'rtl', 'rtl', 'isolate', false);
       return;
     }
 
@@ -565,8 +566,8 @@ function Get-CodexPlusPayload {
     if (card.style.textAlign !== 'start') {
       card.style.textAlign = 'start';
     }
-    if (card.style.unicodeBidi !== 'plaintext') {
-      card.style.unicodeBidi = 'plaintext';
+    if (card.style.unicodeBidi !== 'isolate') {
+      card.style.unicodeBidi = 'isolate';
     }
   }
 

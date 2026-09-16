@@ -1196,6 +1196,26 @@ Assert-True ($sidebarPagingPayload.Contains('getReactFiberCandidates')) 'Synthet
 Assert-True ($sidebarPagingPayload.Contains('getNativeThreadRows')) 'Synthetic Threads should discover native rows from the live sidebar DOM.'
 Assert-True ($sidebarPagingPayload.Contains('data-codex-plus-thread-navigation-overlay')) 'Thread navigation should expose a dedicated main-surface loading overlay.'
 Assert-True ($sidebarPagingPayload.Contains("setStatus('- Loading thread')")) 'Thread loading should publish its status to the badge.'
+Assert-True ($sidebarPagingPayload.Contains('function getThreadConversationViewId(root)')) 'Render recovery should verify the conversation component is bound to the active thread.'
+Assert-True ($sidebarPagingPayload.Contains('function hasVisibleRenderedThreadTurns(root)')) 'Render recovery should require virtualized turns to intersect the actual scroll viewport.'
+Assert-True ($sidebarPagingPayload.Contains('rect.bottom <= viewportRect.top')) 'Render recovery should reject turns stranded outside the viewport.'
+Assert-True ($sidebarPagingPayload.Contains('document.visibilityState !== ''visible'' || document.hidden')) 'Render recovery should only run for a visible Codex window.'
+Assert-True ($sidebarPagingPayload.Contains('historyMetrics.turnCount === 0 || historyMetrics.itemCount === 0')) 'Render recovery should leave genuinely empty or still-loading conversations to Codex.'
+Assert-True ($sidebarPagingPayload.Contains('canonicalHistory?.isComplete !== true')) 'Render recovery should not reload canonical history that is already complete.'
+Assert-True ($sidebarPagingPayload.Contains('manager.notifyConversationUpdated?.(threadId)')) 'Render recovery should wake Codex conversation subscribers without changing session data.'
+Assert-True ($sidebarPagingPayload.Contains("window.dispatchEvent(new Event('resize'))")) 'Render recovery should remeasure the virtualized message list after a window wake.'
+Assert-True ($sidebarPagingPayload.Contains('function hasThreadComposerDraft()')) 'Render recovery should preserve unsent composer text before remounting a view.'
+Assert-True ($sidebarPagingPayload.Contains('manager.getThreadExecutionState?.(threadId)')) 'Render recovery should not remount a thread with an active turn.'
+Assert-True ($sidebarPagingPayload.Contains('function requestThreadRenderRecoveryRemount(threadId, generation)')) 'Render recovery should have a bounded route-remount fallback for stale virtualizers.'
+Assert-True ($sidebarPagingPayload.Contains('threadRenderRecoveryState.remountAttempted')) 'Render recovery should attempt the route remount only once per wake cycle.'
+Assert-True ($sidebarPagingPayload.Contains("navigate('/')")) 'Render recovery should unmount the stale thread view before restoring its exact route.'
+Assert-True (-not $sidebarPagingPayload.Contains('window.location.reload')) 'Thread recovery should not reload the renderer or discard unrelated view state.'
+Assert-True ($sidebarPagingPayload.Contains("document.addEventListener('visibilitychange', handleWake)")) 'Render recovery should retry when a background window becomes visible.'
+Assert-True ($sidebarPagingPayload.Contains("window.addEventListener('focus', handleWake)")) 'Render recovery should also respond to native window focus.'
+Assert-True ($sidebarPagingPayload.Contains('generation !== threadRenderRecoveryGeneration')) 'Render recovery should ignore stale async completions after a window wake or thread switch.'
+Assert-True ($sidebarPagingPayload.Contains('threadRenderRecoveryQueued = true')) 'Render recovery should queue a wake that overlaps an in-flight history read.'
+Assert-True ($sidebarPagingPayload.Contains('THREAD_RENDER_RECOVERY_MAX_ATTEMPTS = 3')) 'Render recovery should be bounded to avoid repeated work in a broken renderer.'
+Assert-True ($sidebarPagingPayload.Contains('window.__CODEX_PLUS_THREAD_RENDER_RECOVERY = threadRenderRecoveryState')) 'Render recovery should expose lightweight diagnostics for live verification.'
 Assert-True (-not $sidebarPagingPayload.Contains('warmStartupThreadNavigation')) 'Startup should not import Codex private modules while the app module graph is still evaluating.'
 Assert-True ($sidebarPagingPayload.Contains("window.addEventListener('load', beginStartupPreload")) 'Startup preloading should wait for the full app load event.'
 Assert-True ($sidebarPagingPayload.Contains('THREAD_PRELOAD_START_DELAY_MS = 500')) 'Startup preloading should leave a short settling interval after full load.'
@@ -1896,12 +1916,16 @@ Assert-True ($sharedPayload.Contains('ensureHelpers')) 'Shared bidi payload shou
 Assert-True ($sharedPayload.Contains('classifyDirection')) 'Shared bidi payload should own the direction classifier used by multiple surfaces.'
 Assert-True ($sharedPayload.Contains('lastStrongDirection')) 'Shared bidi payload should detect the final strong script in mixed prose.'
 Assert-True ($sharedPayload.Contains('proseDirection')) 'Shared bidi payload should expose prose direction detection.'
+Assert-True (-not ($sharedPayload.Contains('if (scope.__CODEX_RTL_SHARED_HELPERS) return scope.__CODEX_RTL_SHARED_HELPERS'))) 'Shared bidi helpers should refresh when a newer payload is injected into an existing window.'
 Assert-True ($sharedPayload.Contains('hasMixedTerminalLtrTail')) 'Shared bidi payload should detect terminal Latin runs in RTL prose.'
 Assert-True (-not $sharedPayload.Contains('segmentText')) 'Shared bidi payload should not expose a text-segmentation path that can rewrite message text.'
 Assert-True ($sharedPayload.Contains('tableDirectionFromCells')) 'Shared bidi payload should expose RTL table direction detection.'
 $rtlPayload = Get-CodexPlusPayload
 Assert-True (-not $rtlPayload.Contains('data-codex-rtl-math-island')) 'RTL payload should not wrap or replace math text nodes.'
-Assert-True ($rtlPayload.Contains('unicode-bidi: plaintext !important;')) 'RTL prose should use plaintext bidi through a resilient important CSS rule.'
+Assert-True ($rtlPayload.Contains('unicode-bidi: isolate !important;')) 'RTL prose should use an isolated bidi context so an English prefix cannot change the block base direction.'
+Assert-True ($rtlPayload.Contains('unicode-bidi: normal !important;')) 'Unowned prose should retain normal bidi behavior until its content direction is classified.'
+Assert-True ($rtlPayload.Contains("setOwnedDirection(element, 'rtl', 'rtl', 'isolate', false)")) 'RTL message blocks should use isolate instead of plaintext.'
+Assert-True ($rtlPayload.Contains("document.head.querySelector('style[' + INLINE_STYLE_ID + ']') || document.createElement('style')")) 'RTL style updates should replace stale inline CSS during payload reinjection.'
 Assert-True ($rtlPayload.Contains('ensureMixedLtrTail')) 'RTL prose should isolate a terminal Latin run without changing message text.'
 Assert-True ($rtlPayload.Contains('data-codex-rtl-ltr-tail')) 'Mixed RTL/LTR message blocks should mark their isolated terminal Latin run.'
 Assert-True ($rtlPayload.Contains('const punctuationMatch = /[.!?,;:)\]}]+$/u.exec(fullTail);')) 'Mixed RTL/LTR message blocks should keep terminal punctuation outside the LTR word span.'
@@ -1937,8 +1961,10 @@ $nodeCommand = Get-Command -Name node -ErrorAction SilentlyContinue
 if ($nodeCommand) {
     $payloadTempPath = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-rtl-payload-{0}.js" -f ([guid]::NewGuid().ToString('N')))
     $runnerTempPath = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-rtl-runner-{0}.js" -f ([guid]::NewGuid().ToString('N')))
+    $sidebarPayloadTempPath = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-sidebar-payload-{0}.js" -f ([guid]::NewGuid().ToString('N')))
     try {
         Set-Content -LiteralPath $payloadTempPath -Value ($sharedPayload + "`n" + $payload) -Encoding UTF8
+        Set-Content -LiteralPath $sidebarPayloadTempPath -Value $sidebarPagingPayload -Encoding UTF8
         Set-Content -LiteralPath $runnerTempPath -Encoding UTF8 -Value @'
 const fs = require('fs');
 const vm = require('vm');
@@ -1992,7 +2018,7 @@ for (const [expected, input] of cases) {
 const proseCases = [
   ['rtl', '\u05e0\u05d5\u05e1\u05e3 \u05de\u05e8\u05d5\u05d5\u05d7 \u05ea\u05d7\u05ea Projects.'],
   ['rtl', '\u05e0\u05d5\u05e1\u05e3 \u05de\u05e8\u05d5\u05d5\u05d7 \u05ea\u05d7\u05ea \u05e4\u05e8\u05d5\u05d9\u05e7\u05d8.'],
-  ['ltr', 'Please review \u05e9\u05dc\u05d5\u05dd world.']
+  ['rtl', 'Please review \u05e9\u05dc\u05d5\u05dd world.']
 ];
 for (const [expected, input] of proseCases) {
   const actual = helpers.proseDirection(input);
@@ -2025,8 +2051,14 @@ if (helpers.tableDirectionFromCells(['ltr', 'ltr'], ['ltr']) !== null) {
         if ($nodeExitCode -ne 0) {
             throw "Payload classifier behavior check failed:`n$($nodeOutput | Out-String)"
         }
+
+        $sidebarSyntaxOutput = & $nodeCommand.Path --check $sidebarPayloadTempPath 2>&1 | ForEach-Object { "$_" }
+        $sidebarSyntaxExitCode = $LASTEXITCODE
+        if ($sidebarSyntaxExitCode -ne 0) {
+            throw "Sidebar payload syntax check failed:`n$($sidebarSyntaxOutput | Out-String)"
+        }
     } finally {
-        foreach ($tempPath in @($payloadTempPath, $runnerTempPath)) {
+        foreach ($tempPath in @($payloadTempPath, $runnerTempPath, $sidebarPayloadTempPath)) {
             if (Test-Path -LiteralPath $tempPath) {
                 Remove-Item -LiteralPath $tempPath -Force
             }
