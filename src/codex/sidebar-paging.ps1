@@ -28,6 +28,7 @@ function Get-CodexSidebarPagingPayload {
   const THREAD_NAVIGATION_TIMEOUT_MS = 20000;
   const THREAD_RENDER_RECOVERY_RETRY_MS = 750;
   const THREAD_RENDER_RECOVERY_MAX_ATTEMPTS = 3;
+  const THREAD_RENDER_RECOVERY_MAX_WAIT_ATTEMPTS = 12;
   const THREAD_RENDER_RECOVERY_REMOUNT_DELAY_MS = 100;
   const THREAD_PRELOAD_TIMEOUT_MS = 15000;
   const THREAD_PRELOAD_START_DELAY_MS = 500;
@@ -50,6 +51,8 @@ function Get-CodexSidebarPagingPayload {
   const NATIVE_TIMESTAMP_ELEMENT_ATTR = 'data-codex-plus-native-timestamp';
   const PROJECT_WINDOW_MARKER = 'data-codex-plus-project-window';
   const THREAD_UNREAD_INDICATOR_ATTR = 'data-codex-plus-thread-unread-indicator';
+  const THREAD_NEEDS_INPUT_INDICATOR_ATTR = 'data-codex-plus-thread-needs-input-indicator';
+  const THREAD_NEEDS_INPUT_ATTR = 'data-codex-plus-thread-needs-input';
   const THREAD_UPDATED_ATTR = 'data-codex-plus-thread-updated-ms';
   const THREAD_SOURCE_TEMPLATE_ATTR = 'data-codex-plus-thread-source-template-id';
   const THREADS_HEADER_ATTR = 'data-codex-plus-sidebar-threads-header';
@@ -1580,6 +1583,42 @@ function Get-CodexSidebarPagingPayload {
     return status && typeof status.type === 'string' ? status : null;
   }
 
+  function isNeedsInputStatus(status) {
+    if (!status || typeof status !== 'object') return false;
+    const type = normalizeText(status.type).toLowerCase().replace(/[\s-]+/g, '_');
+    return Boolean(
+      status.needsInput === true
+      || status.requiresInput === true
+      || status.requiresUserInput === true
+      || status.waitingForInput === true
+      || status.waitingForUserInput === true
+      || [
+        'needs_input',
+        'need_input',
+        'input_required',
+        'requires_input',
+        'waiting_for_input',
+        'waiting_for_user_input',
+        'user_input_required'
+      ].includes(type)
+    );
+  }
+
+  function hasNeedsInputMarker(row) {
+    if (!row) return false;
+    const markerPattern = /(?:^|\s)(?:needs\s+input|input\s+required|waiting\s+for\s+input)(?:\s|$)/i;
+    const attributes = ['aria-label', 'title', 'data-status', 'data-state'];
+    for (const element of [row, ...Array.from(row.querySelectorAll('*'))]) {
+      for (const attribute of attributes) {
+        if (markerPattern.test(normalizeText(element.getAttribute(attribute)))) return true;
+      }
+      if (element.children.length === 0 && markerPattern.test(normalizeText(element.textContent))) {
+        return true;
+      }
+    }
+    return markerPattern.test(normalizeText(row.innerText));
+  }
+
   function isWorkingThreadStatus(status) {
     return status?.type === 'loading' || status?.type === 'active';
   }
@@ -1594,7 +1633,9 @@ function Get-CodexSidebarPagingPayload {
       || Boolean(row.querySelector('[' + THREAD_UNREAD_INDICATOR_ATTR + ']'))
       || Boolean(getThreadUnreadIndicator(row))
       || getNativeThreadUnreadState(row) === true;
-    return working || unread;
+    const needsInput = row.getAttribute(THREAD_NEEDS_INPUT_ATTR) === 'true'
+      || Boolean(getThreadNeedsInputIndicator(row));
+    return working || unread || needsInput;
   }
 
   function getActiveThreadId() {
@@ -1693,6 +1734,7 @@ function Get-CodexSidebarPagingPayload {
     phase: 'idle',
     threadId: '',
     attempts: 0,
+    waitAttempts: 0,
     turnCount: 0,
     itemCount: 0,
     remountAttempted: false,
@@ -1825,6 +1867,35 @@ function Get-CodexSidebarPagingPayload {
     });
   }
 
+  function notifyThreadRenderSnapshot(manager, threadId) {
+    if (!manager || !threadId) return false;
+
+    // A follower window can receive the canonical history but miss the
+    // invalidation event that tells React to rebuild its virtualized entries.
+    // Notify the store with an explicit history invalidation first; the
+    // generic conversation callback does not invalidate that snapshot.
+    try {
+      const threadStore = manager.threadStore;
+      if (typeof threadStore?.notifyConversationCallbacks === 'function') {
+        threadStore.notifyConversationCallbacks(threadId, {
+          historyInvalidation: true,
+          includeAnyCallbacks: true
+        });
+        return true;
+      }
+    } catch {
+    }
+
+    try {
+      if (typeof manager.notifyConversationUpdated === 'function') {
+        manager.notifyConversationUpdated(threadId);
+        return true;
+      }
+    } catch {
+    }
+    return false;
+  }
+
   function getThreadRenderRecoveryRoute(threadId) {
     const location = getReactRouterLocationFromSidebar();
     const pathname = String(location?.pathname || '');
@@ -1953,6 +2024,7 @@ function Get-CodexSidebarPagingPayload {
       updateThreadRenderRecoveryState({
         phase: 'idle',
         attempts: 0,
+        waitAttempts: 0,
         remountAttempted: false,
         lastError: ''
       });
@@ -1962,6 +2034,24 @@ function Get-CodexSidebarPagingPayload {
       threadRenderRecoveryTimer = 0;
       void recoverActiveThreadRendering(generation);
     }, Math.max(0, delayMs));
+  }
+
+  function scheduleThreadRenderRecoveryWait(threadId, generation) {
+    if (
+      generation !== threadRenderRecoveryGeneration
+      || !threadId
+      || threadRenderRecoveryState.waitAttempts >= THREAD_RENDER_RECOVERY_MAX_WAIT_ATTEMPTS
+    ) {
+      return false;
+    }
+
+    updateThreadRenderRecoveryState({
+      phase: 'waiting-for-history',
+      threadId,
+      waitAttempts: threadRenderRecoveryState.waitAttempts + 1
+    });
+    scheduleThreadRenderRecovery(THREAD_RENDER_RECOVERY_RETRY_MS);
+    return true;
   }
 
   async function recoverActiveThreadRendering(generation = threadRenderRecoveryGeneration) {
@@ -1992,11 +2082,14 @@ function Get-CodexSidebarPagingPayload {
 
   async function recoverActiveThreadRenderingAttempt(generation) {
     if (generation !== threadRenderRecoveryGeneration) return;
-    if (document.visibilityState !== 'visible' || document.hidden) return;
 
     const threadId = normalizeThreadId(getActiveThreadId());
+    if (!threadId) return;
     const root = getThreadConversationElement();
-    if (!threadId || !root || getThreadConversationViewId(root) !== threadId) return;
+    if (!root || getThreadConversationViewId(root) !== threadId) {
+      scheduleThreadRenderRecoveryWait(threadId, generation);
+      return;
+    }
 
     // A virtualizer can retain turn nodes outside the viewport after a stale
     // background measurement. Count only turns that intersect the real scroll
@@ -2014,16 +2107,23 @@ function Get-CodexSidebarPagingPayload {
 
     const scope = getAppScopeFromSidebar();
     const manager = getThreadHydrationManager(scope);
-    if (!manager || typeof manager.getConversation !== 'function') return;
+    if (!manager || typeof manager.getConversation !== 'function') {
+      scheduleThreadRenderRecoveryWait(threadId, generation);
+      return;
+    }
     const conversation = manager.getConversation(threadId);
     const historyMetrics = getConversationHistoryMetrics(conversation);
-    if (historyMetrics.turnCount === 0 || historyMetrics.itemCount === 0) return;
+    if (historyMetrics.turnCount === 0 || historyMetrics.itemCount === 0) {
+      scheduleThreadRenderRecoveryWait(threadId, generation);
+      return;
+    }
 
     if (threadRenderRecoveryState.threadId !== threadId) {
       updateThreadRenderRecoveryState({
         phase: 'idle',
         threadId,
         attempts: 0,
+        waitAttempts: 0,
         remountAttempted: false,
         lastError: ''
       });
@@ -2040,6 +2140,7 @@ function Get-CodexSidebarPagingPayload {
       phase: 'refreshing',
       threadId,
       attempts: attempt,
+      waitAttempts: 0,
       turnCount: historyMetrics.turnCount,
       itemCount: historyMetrics.itemCount,
       lastError: ''
@@ -2053,6 +2154,8 @@ function Get-CodexSidebarPagingPayload {
       if (
         attempt === 1
         && canonicalHistory?.isComplete !== true
+        && document.visibilityState === 'visible'
+        && !document.hidden
         && typeof manager.getCompleteConversationTurns === 'function'
       ) {
         await withThreadPreloadTimeout(
@@ -2074,8 +2177,6 @@ function Get-CodexSidebarPagingPayload {
     if (
       generation !== threadRenderRecoveryGeneration
       || threadRenderRecoveryState.threadId !== threadId
-      || document.visibilityState !== 'visible'
-      || document.hidden
       || normalizeThreadId(getActiveThreadId()) !== threadId
       || getThreadConversationViewId(getThreadConversationElement()) !== threadId
     ) {
@@ -2085,7 +2186,7 @@ function Get-CodexSidebarPagingPayload {
     try {
       // A background renderer can miss the conversation event or initial
       // virtualizer measurement even though the canonical history is ready.
-      manager.notifyConversationUpdated?.(threadId);
+      notifyThreadRenderSnapshot(manager, threadId);
       window.dispatchEvent(new Event('resize'));
     } catch (error) {
       updateThreadRenderRecoveryState({
@@ -2103,9 +2204,7 @@ function Get-CodexSidebarPagingPayload {
       }
       const currentRoot = getThreadConversationElement();
       if (
-        document.visibilityState !== 'visible'
-        || document.hidden
-        || normalizeThreadId(getActiveThreadId()) !== threadId
+        normalizeThreadId(getActiveThreadId()) !== threadId
         || !currentRoot
         || getThreadConversationViewId(currentRoot) !== threadId
       ) {
@@ -2210,6 +2309,10 @@ function Get-CodexSidebarPagingPayload {
     return indicator;
   }
 
+  function getThreadNeedsInputIndicator(row) {
+    return row?.querySelector('[' + THREAD_NEEDS_INPUT_INDICATOR_ATTR + ']') || null;
+  }
+
   function keepSyntheticUnreadIndicatorVisible(indicator) {
     if (!indicator?.classList) return indicator;
     indicator.classList.remove('group-hover:hidden');
@@ -2307,6 +2410,122 @@ function Get-CodexSidebarPagingPayload {
     slot.appendChild(status);
     indicator.appendChild(slot);
     return indicator;
+  }
+
+  function createThreadNeedsInputIndicator() {
+    const indicator = document.createElement('span');
+    indicator.setAttribute(THREAD_NEEDS_INPUT_INDICATOR_ATTR, 'true');
+    indicator.setAttribute('role', 'status');
+    indicator.setAttribute('aria-label', 'Needs input');
+    indicator.setAttribute('title', 'Needs input');
+    indicator.textContent = '?';
+    indicator.className = 'inline-flex size-6 min-w-6 items-center justify-center rounded-full p-0 text-sm font-semibold leading-none';
+    indicator.style.backgroundColor = 'var(--vscode-textLink-activeBackground, #dbeafe)';
+    indicator.style.color = 'var(--vscode-textLink-foreground, #2563eb)';
+    indicator.style.width = '1.5rem';
+    indicator.style.minWidth = '1.5rem';
+    indicator.style.height = '1.5rem';
+    indicator.style.borderRadius = '50%';
+    indicator.style.padding = '0';
+    indicator.style.fontWeight = '600';
+    indicator.style.lineHeight = '1.5rem';
+    indicator.style.pointerEvents = 'none';
+    return indicator;
+  }
+
+  function positionSyntheticNeedsInputIndicator(indicator) {
+    if (!indicator?.style) return indicator;
+    indicator.style.position = 'absolute';
+    indicator.style.top = '50%';
+    indicator.style.right = '12px';
+    indicator.style.left = 'auto';
+    indicator.style.transform = 'translateY(-50%)';
+    indicator.style.width = '1.5rem';
+    indicator.style.minWidth = '1.5rem';
+    indicator.style.height = '1.5rem';
+    indicator.style.borderRadius = '50%';
+    indicator.style.padding = '0';
+    indicator.style.display = 'inline-flex';
+    indicator.style.alignItems = 'center';
+    indicator.style.justifyContent = 'center';
+    indicator.style.zIndex = '10';
+    indicator.style.pointerEvents = 'none';
+    return indicator;
+  }
+
+  function removeSyntheticWorkingIndicatorsForNeedsInput(row) {
+    if (!row) return;
+    for (const attribute of [
+      THREAD_SPINNER_ATTR,
+      THREAD_PRELOAD_SPINNER_ATTR,
+      THREAD_PRELOAD_COMPLETE_ATTR
+    ]) {
+      for (const indicator of Array.from(row.querySelectorAll('[' + attribute + ']'))) {
+        indicator.remove();
+      }
+    }
+    removeSyntheticNativeWorkingIndicators(row);
+  }
+
+  function removeSyntheticNativeNeedsInputMarkers(row) {
+    if (!row) return;
+    const markerPattern = /^(?:needs\s+input|input\s+required|waiting\s+for\s+input)$/i;
+    const attributes = ['aria-label', 'title', 'data-status', 'data-state'];
+    for (const element of Array.from(row.querySelectorAll('*'))) {
+      const hasMarkerAttribute = attributes.some((attribute) => {
+        return markerPattern.test(normalizeText(element.getAttribute(attribute)));
+      });
+      const hasMarkerText = element.children.length === 0
+        && markerPattern.test(normalizeText(element.textContent));
+      if (hasMarkerAttribute || hasMarkerText) element.remove();
+    }
+  }
+
+  function syncThreadNeedsInputIndicator(row, nativeRow, liveRecord, entryNeedsInput) {
+    if (!row) return;
+
+    const existing = getThreadNeedsInputIndicator(row);
+    const nativeStatus = nativeRow ? getReactThreadStatusState(nativeRow) : null;
+    const needsInput = Boolean(
+      entryNeedsInput === true
+      || isNeedsInputStatus(liveRecord?.threadRuntimeStatus)
+      || isNeedsInputStatus(nativeStatus)
+      || hasNeedsInputMarker(nativeRow)
+    );
+    row.setAttribute(THREAD_NEEDS_INPUT_ATTR, needsInput ? 'true' : 'false');
+
+    if (!needsInput) {
+      if (existing) existing.remove();
+      syncThreadTimestampVisibility(row);
+      return;
+    }
+
+    // A pending input request is the most actionable row state. Keep its
+    // question badge in the same right-side rail, replacing the less useful
+    // unread dot when both states are reported for the same thread.
+    const unreadIndicator = getThreadUnreadIndicator(row);
+    if (unreadIndicator) unreadIndicator.remove();
+
+    const button = getSyntheticThreadButton(row);
+    if (!button) return;
+    removeSyntheticWorkingIndicatorsForNeedsInput(row);
+    const next = positionSyntheticNeedsInputIndicator(createThreadNeedsInputIndicator());
+    if (existing) {
+      existing.replaceWith(next);
+      syncThreadTimestampVisibility(row);
+      return;
+    }
+
+    const mainContent = Array.from(button.children).find((candidate) => {
+      return candidate.querySelector?.('[data-thread-title-trigger="true"]')
+        || candidate.querySelector?.('[data-thread-title="true"]');
+    });
+    if (mainContent?.parentElement === button) {
+      button.insertBefore(next, mainContent);
+    } else {
+      button.appendChild(next);
+    }
+    syncThreadTimestampVisibility(row);
   }
 
   function syncThreadUnreadIndicator(row, nativeRow, liveRecord) {
@@ -2424,6 +2643,11 @@ function Get-CodexSidebarPagingPayload {
     // one working thread gets exactly one Plus-owned spinner.
     for (const duplicate of ownedSpinners) duplicate.remove();
 
+    if (row.getAttribute(THREAD_NEEDS_INPUT_ATTR) === 'true') {
+      if (existing) existing.remove();
+      return;
+    }
+
     // Native Codex rows already own their working indicator. Plus only needs
     // a fallback for synthetic Recents rows, whose source project row may be
     // collapsed and therefore not visible. Remove any fallback left by an
@@ -2477,6 +2701,11 @@ function Get-CodexSidebarPagingPayload {
     if (!row) return;
     const spinner = row.querySelector('[' + THREAD_PRELOAD_SPINNER_ATTR + ']');
     const complete = row.querySelector('[' + THREAD_PRELOAD_COMPLETE_ATTR + ']');
+    if (row.getAttribute(THREAD_NEEDS_INPUT_ATTR) === 'true') {
+      if (spinner) spinner.remove();
+      if (complete) complete.remove();
+      return;
+    }
     if (loading) {
       if (complete) complete.remove();
       if (spinner) return;
@@ -2595,11 +2824,21 @@ function Get-CodexSidebarPagingPayload {
       ? conversation.turnHistory.history
       : null;
     const entitiesByKey = history?.entitiesByKey;
+    const readCanonicalEntity = (entry) => {
+      const entityKey = typeof entry === 'string'
+        ? entry
+        : entry?.value || entry?.key || '';
+      if (!entityKey) return null;
+      if (typeof entitiesByKey?.get === 'function') {
+        return entitiesByKey.get(entityKey) || null;
+      }
+      return entitiesByKey?.[entityKey] || null;
+    };
     const canonicalTurns = Array.isArray(history?.islands)
       ? history.islands.flatMap((island) => (
         Array.isArray(island?.entries)
           ? island.entries
-            .map((entry) => entitiesByKey?.[entry?.value])
+            .map(readCanonicalEntity)
             .filter((turn) => turn && Array.isArray(turn.items))
           : []
       ))
@@ -4381,8 +4620,17 @@ function Get-CodexSidebarPagingPayload {
     );
   }
 
+  function isNeedsInputSyntheticThreadRow(row) {
+    return Boolean(
+      row?.hasAttribute(SYNTHETIC_ROW_ATTR)
+      && row.getAttribute(THREAD_NEEDS_INPUT_ATTR) === 'true'
+    );
+  }
+
   function isAlwaysVisibleSyntheticThreadRow(row) {
-    return isUnreadSyntheticThreadRow(row) || isWorkingSyntheticThreadRow(row);
+    return isUnreadSyntheticThreadRow(row)
+      || isWorkingSyntheticThreadRow(row)
+      || isNeedsInputSyntheticThreadRow(row);
   }
 
   function clearPagers(root) {
@@ -4530,6 +4778,7 @@ function Get-CodexSidebarPagingPayload {
 
     const unreadIndicator = getThreadUnreadIndicator(row);
     if (unreadIndicator) unreadIndicator.remove();
+    removeSyntheticNativeNeedsInputMarkers(row);
     removeSyntheticNativeStatusIcons(row);
     removeSyntheticThreadActions(row);
   }
@@ -4743,6 +4992,12 @@ function Get-CodexSidebarPagingPayload {
         nativeRowsByThreadId.get(threadId) || null,
         getLiveThreadRecordById(catalog, threadId)
       );
+      syncThreadNeedsInputIndicator(
+        row,
+        nativeRowsByThreadId.get(threadId) || null,
+        getLiveThreadRecordById(catalog, threadId),
+        entry.needsInput
+      );
       positionNativeThreadStatusSlot(row);
       wireSyntheticThreadRow(row, entry.row.getAttribute(SOURCE_LIST_ATTR) || 'Tasks', entry.row.getAttribute(SOURCE_TEXT_ATTR) || getThreadTitleForRow(entry.row));
       orderedRows.push(row);
@@ -4772,6 +5027,7 @@ function Get-CodexSidebarPagingPayload {
 
     const projectTitleMap = getProjectTitleMap();
     const nativeThreadTitleMap = getNativeThreadTitleMap();
+    const nativeThreadRowsByThreadId = getNativeThreadRowsByThreadId();
     const nativePinnedThreadIds = getNativePinnedThreadIds();
     const suppressedArchivedThreadIds = getSuppressedArchivedThreadIds(catalog);
     const projectGroupByThreadId = new Map();
@@ -4807,6 +5063,10 @@ function Get-CodexSidebarPagingPayload {
       if (suppressedArchivedThreadIds.has(id)) continue;
       const liveTitle = normalizeText(record.title);
       const nativeTitle = nativeThreadTitleMap.get(id) || '';
+      const nativeRow = nativeThreadRowsByThreadId.get(id) || null;
+      const needsInput = isNeedsInputStatus(record.threadRuntimeStatus)
+        || isNeedsInputStatus(getReactThreadStatusState(nativeRow))
+        || hasNeedsInputMarker(nativeRow);
       const attentionState = catalog.state?.threadAttentionStateByKey?.get?.(threadKey);
       const isUnread = attentionState === 'unread'
         || (attentionState === undefined && Boolean(
@@ -4845,6 +5105,7 @@ function Get-CodexSidebarPagingPayload {
         projectTitle,
         projectId: normalizeText(projectGroup?.projectId),
         branch: normalizeText(record.branch || record.branchName || record.gitBranch || projectGroup?.branch || projectGroup?.branchName),
+        needsInput,
         kind,
         lastModifiedMs,
         sourceListLabel: kind === 'project' ? ('Scheduled tasks in ' + projectTitle) : 'Tasks',
@@ -4926,6 +5187,7 @@ function Get-CodexSidebarPagingPayload {
       clone.setAttribute(THREAD_UPDATED_ATTR, String(entry.lastModifiedMs));
       clone.setAttribute(THREAD_SOURCE_TEMPLATE_ATTR, sourceRow ? threadId : 'fallback');
       clone.setAttribute(THREAD_KIND_ATTR, entry.kind || 'task');
+      clone.setAttribute(THREAD_NEEDS_INPUT_ATTR, entry.needsInput ? 'true' : 'false');
       if (entry.projectTitle) clone.setAttribute(THREAD_PROJECT_TITLE_ATTR, entry.projectTitle);
       if (entry.branch) clone.setAttribute(THREAD_BRANCH_ATTR, entry.branch);
       // Reapply the display label for existing synthetic rows too. Otherwise
@@ -4938,7 +5200,8 @@ function Get-CodexSidebarPagingPayload {
       threadRows.push({
         row: clone,
         timestampMs: entry.lastModifiedMs,
-        label
+        label,
+        needsInput: entry.needsInput === true
       });
     }
 
