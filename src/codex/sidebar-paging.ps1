@@ -1587,7 +1587,11 @@ function Get-CodexSidebarPagingPayload {
     if (!status || typeof status !== 'object') return false;
     const type = normalizeText(status.type).toLowerCase().replace(/[\s-]+/g, '_');
     return Boolean(
-      status.needsInput === true
+      // Runtime summaries retain this flag even when the native project row
+      // is unmounted. Read it directly instead of relying on its rendered badge.
+      (type === 'active' && Array.isArray(status.activeFlags)
+        && status.activeFlags.includes('waitingOnUserInput'))
+      || status.needsInput === true
       || status.requiresInput === true
       || status.requiresUserInput === true
       || status.waitingForInput === true
