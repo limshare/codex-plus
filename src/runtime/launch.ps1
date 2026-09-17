@@ -539,6 +539,10 @@ $script:CodexPlusPrematureAlerted = @{}
 $script:CodexPlusAutoContinuationAttempted = @{}
 $script:CodexPlusPrematurePending = [hashtable]::Synchronized(@{})
 $script:CodexPlusChangedSessionPaths = [hashtable]::Synchronized(@{})
+# The UI composer/feedback guard is the active path. Keep the JSONL/session
+# watchdog implementation below intact as a reusable future fallback, but do
+# not read session files for premature-stop alerts until it is explicitly re-enabled.
+$script:CodexPlusPrematureSessionMonitoringEnabled = $false
 
 function Get-CodexSessionPromptPreview {
     param([Parameter(Mandatory)][string]$Path)
@@ -782,9 +786,14 @@ function Test-CodexAutomaticContinuationError {
     param([Parameter(Mandatory)]$Alert)
     $code = [string]$Alert.error_code
     $message = [string]$Alert.error_message
+    $flags = @($Alert.active_flags) + @($Alert.activeFlags) | ForEach-Object { [string]$_ }
+    $capacityFlag = @($flags | Where-Object {
+        $_ -match '(?i)(?:model[\s_-]*(?:at[\s_-]*)?capacity|server[\s_-]*(?:overload|busy)|overload(?:ed)?|model[\s_-]*unavailable)'
+    }).Count -gt 0
     return (
         $code -match '(?i)server[_-]?overloaded' -or
-        $message -match '(?i)selected model is at capacity'
+        $message -match '(?i)selected model is at capacity' -or
+        $capacityFlag
     )
 }
 
@@ -946,6 +955,7 @@ function Get-CodexFastTailLines {
 
 function Update-CodexPrematureSessionState {
     param([Parameter(Mandatory)][string[]]$Paths)
+    if (-not $script:CodexPlusPrematureSessionMonitoringEnabled) { return }
     $sessionsRoot = Join-Path $env:USERPROFILE '.codex\sessions'
     if (-not (Test-Path -LiteralPath $sessionsRoot -PathType Container)) { return @() }
     foreach ($path in @($Paths | Select-Object -Unique)) {
@@ -1055,6 +1065,7 @@ function Update-CodexPrematureSessionState {
 }
 
 function Get-CodexPrematureSessionAlerts {
+    if (-not $script:CodexPlusPrematureSessionMonitoringEnabled) { return @() }
     $now = [DateTime]::UtcNow
     $alerts = @()
     foreach ($path in @($script:CodexPlusPrematurePending.Keys)) {
@@ -1125,6 +1136,9 @@ Last event: $($Alert.last_type)
 Record: line $($Alert.record_line), $($Alert.record_type), id $($Alert.record_id)
 Record timestamp: $($Alert.record_timestamp)
 Age: $($Alert.age_seconds) seconds
+Runtime state: $($Alert.runtime_state)
+isResponseInProgress: $(if ($null -eq $Alert.is_response_in_progress) { 'unknown' } else { [bool]$Alert.is_response_in_progress })
+Active flags: $(if (@($Alert.active_flags).Count -gt 0) { @($Alert.active_flags) -join ', ' } else { 'none' })
 Triggered by: No new session row was written for at least 120 seconds after a turn started, and the session had no task_complete, turn_aborted, or final item_completed event.
 "@
     $popupScript = @'
@@ -1170,7 +1184,7 @@ $form.AcceptButton = $button
     $literal = (@{ name=$Alert.name; session=$Alert.session; turn=$Alert.turn; project=$Alert.project; path=$Alert.path; last_type=$Alert.last_type; age_seconds=$Alert.age_seconds; trigger='A new turn started after monitor startup and remained without task_complete, turn_aborted, or final item_completed for at least 120 seconds.' } | ConvertTo-Json -Compress).Replace('\\', '\\\\').Replace('`"', '\\`"')
     $script:CodexPlusPrematureAlertPayload = $literal
     $trigger = if ($Alert.shell_error) { 'The terminal task_complete event contained an error.' } else { 'A new turn started after monitor startup and remained without task_complete, turn_aborted, or final item_completed for at least 120 seconds.' }
-    $script:CodexPlusPrematureAlertPayload = (@{ name=$Alert.name; session=$Alert.session; turn=$Alert.turn; project=$Alert.project; cwd=$Alert.cwd; path=$Alert.path; last_type=$Alert.last_type; record_line=$Alert.record_line; record_timestamp=$Alert.record_timestamp; record_id=$Alert.record_id; record_type=$Alert.record_type; age_seconds=$Alert.age_seconds; shell_error=$Alert.shell_error; error_message=$Alert.error_message; error_code=$Alert.error_code; trigger=$trigger } | ConvertTo-Json -Compress).Replace('\\', '\\\\').Replace('`"', '\\\`"')
+    $script:CodexPlusPrematureAlertPayload = (@{ name=$Alert.name; session=$Alert.session; turn=$Alert.turn; project=$Alert.project; cwd=$Alert.cwd; path=$Alert.path; last_type=$Alert.last_type; record_line=$Alert.record_line; record_timestamp=$Alert.record_timestamp; record_id=$Alert.record_id; record_type=$Alert.record_type; age_seconds=$Alert.age_seconds; shell_error=$Alert.shell_error; error_message=$Alert.error_message; error_code=$Alert.error_code; runtime_state=$Alert.runtime_state; is_response_in_progress=$Alert.is_response_in_progress; isResponseInProgress=$Alert.is_response_in_progress; active_flags=@($Alert.active_flags); activeFlags=@($Alert.active_flags); trigger=$trigger } | ConvertTo-Json -Compress).Replace('\\', '\\\\').Replace('`"', '\\\`"')
 }
 
 function Show-CodexAutoContinueAlert {
@@ -1380,7 +1394,26 @@ function Get-CodexUsageWindowTitle {
 }
 
 function Get-CodexDesiredWindowTitle {
-    param([int]$Ordinal = 0, [AllowEmptyString()][string]$ProjectName = '')
+    param(
+        [int]$Ordinal = 0,
+        [AllowEmptyString()][string]$ProjectName = '',
+        [AllowEmptyString()][string]$AgentTitle = ''
+    )
+
+    $agentLabel = ([string]$AgentTitle -replace '\s+', ' ').Trim()
+    if ($agentLabel.Length -gt 96) {
+        $agentLabel = $agentLabel.Substring(0, 93) + '...'
+    }
+
+    if ($agentLabel) {
+        if (-not [string]::IsNullOrWhiteSpace($ProjectName)) {
+            $agentLabel = "$agentLabel · $ProjectName"
+        }
+        if ($Ordinal -gt 0) {
+            return "$Ordinal.$agentLabel"
+        }
+        return $agentLabel
+    }
 
     if (-not [string]::IsNullOrWhiteSpace($ProjectName)) {
         if ($Ordinal -gt 0) {
@@ -1421,12 +1454,241 @@ public static class CodexPlusNativeWindowTitle {
     return [CodexPlusNativeWindowTitle]::SetWindowText($WindowHandle, $Title)
 }
 
+function Get-CodexPlusAgentTaskbarIconHandle {
+    param(
+        [AllowEmptyString()][string]$AgentSeed = 'codex-agent',
+        [IntPtr]$BaseIconHandle = [IntPtr]::Zero,
+        [switch]$InitializeOnly
+    )
+
+    # Keep generated HICONs alive for the lifetime of the launcher/manager.
+    # WM_SETICON stores the handle on the native window, so it must remain
+    # valid while the Agent window is alive. The seed selects a stable color.
+    if (-not $script:CodexPlusAgentTaskbarIconHandles) { $script:CodexPlusAgentTaskbarIconHandles = @{} }
+    $seed = ([string]$AgentSeed).Trim()
+    if (-not $seed) { $seed = 'codex-agent' }
+    if ($script:CodexPlusAgentTaskbarIconHandles.ContainsKey($seed)) {
+        return [IntPtr]$script:CodexPlusAgentTaskbarIconHandles[$seed]
+    }
+
+    try {
+        Add-Type -AssemblyName System.Drawing
+
+        if (-not ('CodexPlusNativeTaskbarIcon' -as [type])) {
+            Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class CodexPlusNativeTaskbarIcon {
+    private const uint WM_SETICON = 0x0080;
+    private const uint WM_GETICON = 0x007F;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, IntPtr> CachedIcons = new System.Collections.Concurrent.ConcurrentDictionary<string, IntPtr>();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ICONINFO {
+        public bool fIcon;
+        public uint xHotspot;
+        public uint yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr CreateIconIndirect(ref ICONINFO iconInfo);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr objectHandle);
+
+    public static IntPtr CreateIndependentIcon(IntPtr colorBitmap, IntPtr maskBitmap) {
+        if (colorBitmap == IntPtr.Zero || maskBitmap == IntPtr.Zero) return IntPtr.Zero;
+        var iconInfo = new ICONINFO {
+            fIcon = true,
+            xHotspot = 0,
+            yHotspot = 0,
+            hbmMask = maskBitmap,
+            hbmColor = colorBitmap
+        };
+        var icon = CreateIconIndirect(ref iconInfo);
+        DeleteObject(maskBitmap);
+        DeleteObject(colorBitmap);
+        return icon;
+    }
+
+    public static IntPtr GetWindowIcon(IntPtr hwnd) {
+        if (hwnd == IntPtr.Zero) return IntPtr.Zero;
+        var icon = SendMessage(hwnd, WM_GETICON, new IntPtr(2), IntPtr.Zero);
+        if (icon == IntPtr.Zero) icon = SendMessage(hwnd, WM_GETICON, IntPtr.Zero, IntPtr.Zero);
+        if (icon == IntPtr.Zero) icon = SendMessage(hwnd, WM_GETICON, new IntPtr(1), IntPtr.Zero);
+        return icon;
+    }
+
+    public static IntPtr GetCachedIcon(string seed) {
+        if (String.IsNullOrEmpty(seed)) return IntPtr.Zero;
+        IntPtr icon;
+        return CachedIcons.TryGetValue(seed, out icon) ? icon : IntPtr.Zero;
+    }
+
+    public static void CacheIcon(string seed, IntPtr icon) {
+        if (!String.IsNullOrEmpty(seed) && icon != IntPtr.Zero) CachedIcons[seed] = icon;
+    }
+
+    public static bool SetWindowIcon(IntPtr hwnd, IntPtr icon) {
+        if (hwnd == IntPtr.Zero || icon == IntPtr.Zero) return false;
+        SendMessage(hwnd, WM_SETICON, new IntPtr(2), icon);
+        SendMessage(hwnd, WM_SETICON, IntPtr.Zero, icon);
+        SendMessage(hwnd, WM_SETICON, new IntPtr(1), icon);
+        return true;
+    }
+}
+'@
+        }
+
+        if ($InitializeOnly) { return [IntPtr]::Zero }
+
+        $nativeCachedIcon = [CodexPlusNativeTaskbarIcon]::GetCachedIcon($seed)
+        if ($nativeCachedIcon -ne [IntPtr]::Zero) {
+            $script:CodexPlusAgentTaskbarIconHandles[$seed] = $nativeCachedIcon
+            return $nativeCachedIcon
+        }
+
+        $baseIcon = $null
+        $baseIconOwned = $false
+        if ($BaseIconHandle -ne [IntPtr]::Zero) {
+            try { $baseIcon = [System.Drawing.Icon]::FromHandle($BaseIconHandle) } catch { $baseIcon = $null }
+        }
+        try {
+            if (-not $baseIcon) {
+                $installInfo = Get-CodexInstallInfo
+                if ($installInfo.AppExe -and (Test-Path -LiteralPath $installInfo.AppExe)) {
+                    $baseIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($installInfo.AppExe)
+                    $baseIconOwned = [bool]$baseIcon
+                }
+            }
+        } catch {
+        }
+        if (-not $baseIcon) {
+            $baseIcon = Get-CodexLaunchSplashIcon
+            $baseIconOwned = [bool]$baseIcon
+        }
+        if (-not $baseIcon) {
+            $baseIcon = [System.Drawing.SystemIcons]::Application
+        }
+        $iconDimension = 32
+        try {
+            if ($baseIcon.Width -ge 16 -and $baseIcon.Width -le 64) { $iconDimension = [int]$baseIcon.Width }
+        } catch {
+        }
+        $bitmap = [System.Drawing.Bitmap]::new($iconDimension, $iconDimension, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $hash = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))
+        $palette = @('#F97316', '#06B6D4', '#22C55E', '#EAB308', '#EC4899', '#8B5CF6', '#EF4444', '#3B82F6')
+        $accent = [System.Drawing.ColorTranslator]::FromHtml($palette[[int]$hash[0] % $palette.Count])
+        $dotFill = [System.Drawing.SolidBrush]::new($accent)
+        try {
+            $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $graphics.Clear([System.Drawing.Color]::Transparent)
+            $graphics.DrawIcon($baseIcon, [System.Drawing.Rectangle]::new(0, 0, $iconDimension, $iconDimension))
+            $dotDiameter = [Math]::Max(5, [int][Math]::Round($iconDimension * 0.20))
+            # Center the dot in the actual native icon canvas. The icon can
+            # be 32x32, 40x40, or another shell-selected size, so do not use
+            # a fixed rasterization offset.
+            $iconCanvasCenter = $iconDimension / 2.0
+            $dotX = $iconCanvasCenter - ($dotDiameter / 2.0)
+            $dotY = $iconCanvasCenter - ($dotDiameter / 2.0)
+            # Explicit symmetric pixel coverage avoids GDI+ ellipse sampling
+            # bias. Pixel centers are x+0.5/y+0.5 in canvas coordinates.
+            $graphics.Flush()
+            $dotRadius = $dotDiameter / 2.0
+            for ($py = [int][Math]::Floor($dotY - 1); $py -le [Math]::Ceiling($dotY + $dotDiameter); $py++) {
+                for ($px = [int][Math]::Floor($dotX - 1); $px -le [Math]::Ceiling($dotX + $dotDiameter); $px++) {
+                    if ($px -lt 0 -or $py -lt 0 -or $px -ge $iconDimension -or $py -ge $iconDimension) { continue }
+                    $dx = $px + 0.5 - $iconCanvasCenter
+                    $dy = $py + 0.5 - $iconCanvasCenter
+                    $coverage = [Math]::Min(1.0, [Math]::Max(0.0, $dotRadius + 0.5 - [Math]::Sqrt($dx * $dx + $dy * $dy)))
+                    if ($coverage -le 0) { continue }
+                    $under = $bitmap.GetPixel($px, $py)
+                    $underWeight = ($under.A / 255.0) * (1.0 - $coverage)
+                    $alpha = $coverage + $underWeight
+                    $red = [int][Math]::Round(($accent.R * $coverage + $under.R * $underWeight) / $alpha)
+                    $green = [int][Math]::Round(($accent.G * $coverage + $under.G * $underWeight) / $alpha)
+                    $blue = [int][Math]::Round(($accent.B * $coverage + $under.B * $underWeight) / $alpha)
+                    $bitmap.SetPixel($px, $py, [System.Drawing.Color]::FromArgb([int][Math]::Round(255 * $alpha), $red, $green, $blue))
+                }
+            }
+
+            # CreateIconIndirect returns an independent native HICON. This
+            # avoids both GDI+ transparent-pixel noise and a handle lifetime
+            # tied to a managed Icon object in a refresh runspace.
+            $colorBitmapHandle = $bitmap.GetHbitmap([System.Drawing.Color]::Transparent)
+            $maskBitmap = [System.Drawing.Bitmap]::new($iconDimension, $iconDimension, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $maskGraphics = [System.Drawing.Graphics]::FromImage($maskBitmap)
+            try {
+                $maskGraphics.Clear([System.Drawing.Color]::Black)
+                $maskBitmapHandle = $maskBitmap.GetHbitmap()
+            } finally {
+                $maskGraphics.Dispose()
+                $maskBitmap.Dispose()
+            }
+            $iconHandle = [CodexPlusNativeTaskbarIcon]::CreateIndependentIcon($colorBitmapHandle, $maskBitmapHandle)
+            [CodexPlusNativeTaskbarIcon]::CacheIcon($seed, $iconHandle)
+            $script:CodexPlusAgentTaskbarIconHandles[$seed] = $iconHandle
+        } finally {
+            $dotFill.Dispose()
+            $graphics.Dispose()
+            $bitmap.Dispose()
+            if ($baseIconOwned -and $baseIcon -is [System.IDisposable]) {
+                $baseIcon.Dispose()
+            }
+        }
+        return [IntPtr]$iconHandle
+    } catch {
+        return [IntPtr]::Zero
+    }
+}
+
+function Set-CodexNativeWindowTaskbarIcon {
+    param(
+        [Parameter(Mandatory)][IntPtr]$WindowHandle,
+        [switch]$AgentWindow,
+        [AllowEmptyString()][string]$AgentSeed = 'codex-agent'
+    )
+
+    if ($WindowHandle -eq [IntPtr]::Zero -or -not $AgentWindow) {
+        return $false
+    }
+
+    $normalizedSeed = ([string]$AgentSeed).Trim()
+    if (-not $normalizedSeed) { $normalizedSeed = 'codex-agent' }
+    $iconHandle = [IntPtr]::Zero
+    if ('CodexPlusNativeTaskbarIcon' -as [type]) {
+        $iconHandle = [CodexPlusNativeTaskbarIcon]::GetCachedIcon($normalizedSeed)
+    }
+    if ($iconHandle -eq [IntPtr]::Zero) {
+        if (-not ('CodexPlusNativeTaskbarIcon' -as [type])) {
+            Get-CodexPlusAgentTaskbarIconHandle -AgentSeed $normalizedSeed -InitializeOnly | Out-Null
+        }
+        $originalIconHandle = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle)
+        $iconHandle = Get-CodexPlusAgentTaskbarIconHandle -AgentSeed $normalizedSeed -BaseIconHandle $originalIconHandle
+    }
+    if ($iconHandle -eq [IntPtr]::Zero) {
+        return $false
+    }
+
+    return [CodexPlusNativeTaskbarIcon]::SetWindowIcon($WindowHandle, $iconHandle)
+}
+
 function Set-CodexNativeWindowTitleForProcessWindow {
     param(
         [Parameter(Mandatory)]$Process,
         [Parameter(Mandatory)][IntPtr]$WindowHandle,
         [Parameter(Mandatory)][IntPtr]$PrimaryWindowHandle,
-        [int]$ProcessOrdinal = 0
+        [int]$ProcessOrdinal = 0,
+        [switch]$AgentWindow,
+        [AllowEmptyString()][string]$AgentTitle = '',
+        [AllowEmptyString()][string]$AgentSeed = 'codex-agent'
     )
 
     if ($WindowHandle -eq [IntPtr]::Zero) {
@@ -1442,7 +1704,8 @@ function Set-CodexNativeWindowTitleForProcessWindow {
         -WindowHandle $WindowHandle `
         -PrimaryWindowHandle $PrimaryWindowHandle `
         -ProcessOrdinal $ProcessOrdinal
-    $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $windowOrdinal
+    $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $windowOrdinal -AgentTitle $AgentTitle
+    Set-CodexNativeWindowTaskbarIcon -WindowHandle $WindowHandle -AgentWindow:$AgentWindow -AgentSeed $AgentSeed | Out-Null
     if ((Get-CodexNativeWindowTitle -WindowHandle $WindowHandle) -eq $desiredTitle) {
         return $false
     }
@@ -2099,7 +2362,8 @@ function Set-CodexNativeWindowProgrammatic {
 function Maximize-CodexPlusWindows {
     param(
         [Parameter(Mandatory)][int]$Port,
-        [AllowEmptyString()][string]$LauncherKey
+        [AllowEmptyString()][string]$LauncherKey,
+        [AllowEmptyString()][string]$AgentTitle = ''
     )
 
     $matchingProcesses = @(
@@ -2117,6 +2381,9 @@ function Maximize-CodexPlusWindows {
 
     $currentWindowHandleKeys = @{}
     $isAgentLauncher = Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey
+    # The launcher key is the agent identity. Keep the color stable when the
+    # same agent opens several windows with different thread titles.
+    $agentSeed = $LauncherKey
     $maximized = $false
     foreach ($process in $matchingProcesses) {
         $processOrdinal = Get-CodexProcessWindowTitleOrdinal -Process $process
@@ -2136,7 +2403,10 @@ function Maximize-CodexPlusWindows {
                 -Process $process `
                 -WindowHandle ([IntPtr]$windowHandle) `
                 -PrimaryWindowHandle $primaryWindowHandle `
-                -ProcessOrdinal $processOrdinal | Out-Null
+                -ProcessOrdinal $processOrdinal `
+                -AgentWindow:$isAgentLauncher `
+                -AgentTitle $AgentTitle `
+                -AgentSeed $agentSeed | Out-Null
             if ($isAgentLauncher) {
                 if (-not $script:CodexPlusKnownWindowHandles.ContainsKey($handleKey)) {
                     Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
@@ -2190,7 +2460,8 @@ function Maximize-CodexPlusWindows {
 function Update-CodexWindowTitles {
     param(
         [Parameter(Mandatory)][int]$Port,
-        [AllowEmptyString()][string]$LauncherKey
+        [AllowEmptyString()][string]$LauncherKey,
+        [AllowEmptyString()][string]$AgentTitle = ''
     )
 
     $matchingProcesses = @(
@@ -2203,6 +2474,8 @@ function Update-CodexWindowTitles {
     }
 
     $updated = $false
+    $isAgentLauncher = Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey
+    $agentSeed = $LauncherKey
     if (-not $script:CodexPlusPrimaryWindowHandles) {
         $script:CodexPlusPrimaryWindowHandles = @{}
     }
@@ -2394,10 +2667,14 @@ function Update-CodexWindowTitles {
                     1
                 }
                 $desiredTitle = if (-not $isProjectWindow) {
-                    Get-CodexDesiredWindowTitle -Ordinal $ordinalToUse
+                    Get-CodexDesiredWindowTitle -Ordinal $ordinalToUse -AgentTitle $AgentTitle
                 } else {
-                    Get-CodexDesiredWindowTitle -Ordinal $ordinalToUse -ProjectName $projectName
+                    Get-CodexDesiredWindowTitle -Ordinal $ordinalToUse -ProjectName $projectName -AgentTitle $AgentTitle
                 }
+                Set-CodexNativeWindowTaskbarIcon `
+                    -WindowHandle ([IntPtr]$windowHandle) `
+                    -AgentWindow:$isAgentLauncher `
+                    -AgentSeed $agentSeed | Out-Null
                 if ((Get-CodexNativeWindowTitle -WindowHandle $windowHandle) -ne $desiredTitle) {
                     if (Set-CodexNativeWindowTitle -WindowHandle $windowHandle -Title $desiredTitle) {
                         $updated = $true
@@ -2425,6 +2702,7 @@ function Wait-CodexWindowTitleSync {
     param(
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
+        [AllowEmptyString()][string]$AgentTitle = '',
         [int]$TimeoutSeconds = 15
     )
 
@@ -2444,7 +2722,7 @@ function Wait-CodexWindowTitleSync {
                     $liveProcess = Get-Process -Id $process.ProcessId -ErrorAction Stop
                     if ($liveProcess.MainWindowHandle -ne 0) {
                         $visibleProcessCount += 1
-                        $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $processOrdinal
+                        $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $processOrdinal -AgentTitle $AgentTitle
                         if ([string]$liveProcess.MainWindowTitle -ne $desiredTitle) {
                             $allVisibleTitlesMatch = $false
                         }
@@ -2454,7 +2732,7 @@ function Wait-CodexWindowTitleSync {
             }
 
             if ($visibleProcessCount -gt 0) {
-                Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey | Out-Null
+                Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey -AgentTitle $AgentTitle | Out-Null
                 if ($allVisibleTitlesMatch) {
                     return $true
                 }
@@ -2926,6 +3204,7 @@ function Start-CodexWithRtlDebug {
         [AllowEmptyString()][string]$LauncherKey,
         [int]$WindowTitleOrdinal = 0,
         [AllowEmptyString()][string]$UserDataDirectory,
+        [AllowEmptyString()][string]$AgentTitle = '',
         [switch]$StartMinimized
     )
 
@@ -2956,7 +3235,11 @@ function Start-CodexWithRtlDebug {
                         $windowHandle = [IntPtr]$visibleHandles[0]
                         Set-CodexNativeWindowTitle `
                             -WindowHandle $windowHandle `
-                            -Title (Get-CodexDesiredWindowTitle -Ordinal $WindowTitleOrdinal) | Out-Null
+                            -Title (Get-CodexDesiredWindowTitle -Ordinal $WindowTitleOrdinal -AgentTitle $AgentTitle) | Out-Null
+                        Set-CodexNativeWindowTaskbarIcon `
+                            -WindowHandle $windowHandle `
+                            -AgentWindow:(Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey) `
+                            -AgentSeed $LauncherKey | Out-Null
                         break
                     }
                 } catch {
@@ -2982,6 +3265,7 @@ function Start-CodexForRtl {
         [Parameter(Mandatory)]$Inspection,
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
+        [AllowEmptyString()][string]$AgentTitle = '',
         [switch]$AllowRestart
     )
 
@@ -2998,11 +3282,11 @@ function Start-CodexForRtl {
                 Write-Host 'Restarting Codex with local RTL injection support...' -ForegroundColor Yellow
                 Stop-CodexDesktopProcesses -Port $Port -LauncherKey $LauncherKey -CurrentInstanceOnly
                 Start-Sleep -Milliseconds 700
-                Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $windowTitleOrdinal
+                Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $windowTitleOrdinal -AgentTitle $AgentTitle
                 return 'restarted'
             }
             try {
-                if (Open-CodexNativeNewWindow -Port $Port) {
+                if (Open-CodexNativeNewWindow -Port $Port -LauncherKey $LauncherKey -AgentTitle $AgentTitle) {
                     return 'window-opened'
                 }
             } catch {
@@ -3012,7 +3296,7 @@ function Start-CodexForRtl {
         }
 
         $windowTitleOrdinal = Get-CodexNextWindowTitleOrdinal
-        Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $windowTitleOrdinal
+        Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $windowTitleOrdinal -AgentTitle $AgentTitle
         return 'started'
     }
 
@@ -3024,11 +3308,11 @@ function Start-CodexForRtl {
             Write-Host 'Restarting Codex with local RTL injection support...' -ForegroundColor Yellow
             Stop-CodexDesktopProcesses
             Start-Sleep -Milliseconds 700
-            Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -WindowTitleOrdinal $windowTitleOrdinal
+            Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -WindowTitleOrdinal $windowTitleOrdinal -AgentTitle $AgentTitle
             return 'restarted'
         }
         try {
-            if (Open-CodexNativeNewWindow -Port $Port) {
+            if (Open-CodexNativeNewWindow -Port $Port -LauncherKey $LauncherKey -AgentTitle $AgentTitle) {
                 return 'window-opened'
             }
         } catch {
@@ -3043,14 +3327,14 @@ function Start-CodexForRtl {
             Write-Host 'Restarting Codex with local RTL injection support...' -ForegroundColor Yellow
             Stop-CodexDesktopProcesses
             Start-Sleep -Milliseconds 700
-            Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -WindowTitleOrdinal $windowTitleOrdinal
+            Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -WindowTitleOrdinal $windowTitleOrdinal -AgentTitle $AgentTitle
             return 'restarted'
         }
         return 'running-without-debug-port'
     }
 
     $windowTitleOrdinal = Get-CodexNextWindowTitleOrdinal
-    Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -WindowTitleOrdinal $windowTitleOrdinal
+    Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -WindowTitleOrdinal $windowTitleOrdinal -AgentTitle $AgentTitle
     return 'started'
 }
 
@@ -3058,6 +3342,8 @@ function Open-CodexNativeNewWindow {
     param(
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$Path,
+        [AllowEmptyString()][string]$LauncherKey,
+        [AllowEmptyString()][string]$AgentTitle = '',
         [switch]$StartMinimized
     )
 
@@ -3137,7 +3423,11 @@ function Open-CodexNativeNewWindow {
                 $script:CodexPlusWindowTitleOrdinals[$titleHandleKey] = [int]$newWindowOrdinal
                 Set-CodexNativeWindowTitle `
                     -WindowHandle ([IntPtr]$windowHandle) `
-                    -Title (Get-CodexDesiredWindowTitle -Ordinal $newWindowOrdinal) | Out-Null
+                    -Title (Get-CodexDesiredWindowTitle -Ordinal $newWindowOrdinal -AgentTitle $AgentTitle) | Out-Null
+                Set-CodexNativeWindowTaskbarIcon `
+                    -WindowHandle ([IntPtr]$windowHandle) `
+                    -AgentWindow:(Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey) `
+                    -AgentSeed $LauncherKey | Out-Null
                 if ($StartMinimized) {
                     Set-CodexNativeWindowProgrammatic -WindowHandle ([IntPtr]$windowHandle) | Out-Null
                     Set-CodexNativeWindowMinimized -WindowHandle ([IntPtr]$windowHandle) | Out-Null
@@ -3163,6 +3453,46 @@ function Test-CodexDevToolsTarget {
 
     $url = [string]$Target.url
     return ($url -like 'app://*')
+}
+
+function Get-CodexPlusSessionRuntimeState {
+    param(
+        [Parameter(Mandatory)][string]$Session,
+        [Parameter(Mandatory)][hashtable]$Instances
+    )
+
+    $normalizedSession = ([string]$Session).Trim().ToLowerInvariant() -replace '^(?:local|remote):', ''
+    if (-not $normalizedSession) { return $null }
+    $probe = New-CodexCdpCommand -Id 92 -Method 'Runtime.evaluate' -Params @{
+        expression = 'JSON.stringify(window.__CODEX_PLUS_SESSION_MONITOR_STATE?.() || {known:false,source:"runtime-probe-unavailable"})'
+        awaitPromise = $true
+        returnByValue = $true
+    }
+
+    foreach ($instance in @($Instances.Values)) {
+        foreach ($target in @(Get-CodexDevToolsTargets -Port $instance.Port | Where-Object {
+            (Test-CodexDevToolsTarget -Target $_) -and [string]$_.url -eq 'app://-/index.html'
+        })) {
+            try {
+                $responseText = @(Invoke-CodexCdpCommand -WebSocketDebuggerUrl $target.webSocketDebuggerUrl -Command $probe |
+                    Where-Object { $_ -is [string] } | Select-Object -Last 1)
+                if ($responseText.Count -eq 0) { continue }
+                $response = $responseText[0] | ConvertFrom-Json
+                $value = $response.result.result.value
+                if (-not $value) { continue }
+                $state = if ($value -is [string]) { $value | ConvertFrom-Json } else { $value }
+                if (-not [bool]$state.known) { continue }
+                $ids = @($state.threadId, $state.conversationId) | ForEach-Object {
+                    ([string]$_).Trim().ToLowerInvariant() -replace '^(?:local|remote):', ''
+                } | Where-Object { $_ }
+                if ($ids -contains $normalizedSession) {
+                    return $state
+                }
+            } catch {
+            }
+        }
+    }
+    return $null
 }
 
 function Get-CodexDevToolsTargets {
@@ -3371,7 +3701,8 @@ function Invoke-CodexPlusInjectionForTarget {
 function Invoke-CodexPlusInjection {
     param(
         [Parameter(Mandatory)][int]$Port,
-        [AllowEmptyString()][string]$LauncherKey
+        [AllowEmptyString()][string]$LauncherKey,
+        [AllowEmptyString()][string]$AgentTitle = ''
     )
 
     if (-not $script:CodexPlusInjectedTargetIds) {
@@ -3406,7 +3737,7 @@ function Invoke-CodexPlusInjection {
             # A newly opened project target exposes its project context as soon as
             # this injection completes. Sync native titles before moving on to
             # other targets so the taskbar does not wait for the whole batch.
-            Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey | Out-Null
+            Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey -AgentTitle $AgentTitle | Out-Null
             # A newly-created project target can finish adopting its pending
             # context just after Runtime.evaluate returns. Retry briefly so
             # the native taskbar title observes the project name as soon as it
@@ -3415,13 +3746,13 @@ function Invoke-CodexPlusInjection {
             # DevTools round-trips on targets that resolve quickly.
             foreach ($titleSyncDelay in @(100, 250, 500, 1000)) {
                 Start-Sleep -Milliseconds $titleSyncDelay
-                $titleChanged = Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey
+                $titleChanged = Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey -AgentTitle $AgentTitle
                 if (-not $titleChanged) { break }
             }
         } catch {
             Write-Warn "Codex Plus injection failed for target '$($target.title)': $($_.Exception.Message)"
         }
     }
-    Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey | Out-Null
+    Update-CodexWindowTitles -Port $Port -LauncherKey $LauncherKey -AgentTitle $AgentTitle | Out-Null
     return ($injectedCount -gt 0)
 }

@@ -262,7 +262,9 @@ function Launch-Codex {
 function Launch-CodexAgentWindow {
     param(
         [AllowEmptyString()]
-        [string]$ReplyLanguage = ''
+        [string]$ReplyLanguage = '',
+        [AllowEmptyString()]
+        [string]$AgentTitle = ''
     )
 
     # Port probing is not atomic: two agent launchers can both observe the
@@ -299,7 +301,8 @@ function Launch-CodexAgentWindow {
         -LauncherKey $agentKey `
         -ManagerKey $agentKey `
         -Port $port `
-        -UserDataDirectory $userDataDirectory
+        -UserDataDirectory $userDataDirectory `
+        -AgentTitle $AgentTitle
 
     $managerRegistered = $true
     try {
@@ -308,6 +311,7 @@ function Launch-CodexAgentWindow {
             -Port $port `
             -LauncherKey $agentKey `
             -UserDataDirectory $userDataDirectory `
+            -AgentTitle $AgentTitle `
             -StartMinimized
 
         # Do not return a half-started agent window.  The caller receives the
@@ -342,6 +346,7 @@ function Launch-CodexAgentWindow {
         ok = $true
         launcher_key = $agentKey
         manager_key = $agentKey
+        agent_title = $AgentTitle
         port = $port
         user_data_dir = $userDataDirectory
         instances = @($registration.instances)

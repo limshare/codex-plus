@@ -661,6 +661,8 @@ Assert-True (Test-CodexProcessIsCodexPlusManaged -Process $windowOrdinalProcess)
 Assert-Equal '1.Codex' (Get-CodexDesiredWindowTitle -Ordinal 1) 'Desired taskbar titles should prefix Codex with the ordinal.'
 Assert-Equal 'codex-plus' (Get-CodexDesiredWindowTitle -ProjectName 'codex-plus') 'The first project window should initially use only the project name.'
 Assert-Equal '2.codex-plus' (Get-CodexDesiredWindowTitle -Ordinal 2 -ProjectName 'codex-plus') 'Project windows should use the project name after the unique ordinal.'
+Assert-Equal '1.Agent thread' (Get-CodexDesiredWindowTitle -Ordinal 1 -AgentTitle 'Agent thread') 'Agent windows should use the originating thread title instead of generic Codex text.'
+Assert-Equal '2.Agent thread · codex-plus' (Get-CodexDesiredWindowTitle -Ordinal 2 -ProjectName 'codex-plus' -AgentTitle 'Agent thread') 'Agent project windows should retain both the thread and project labels.'
 $fixedNow = [DateTimeOffset]::Parse('2026-07-31T00:00:00Z')
 $sixDayReset = $fixedNow.AddDays(6).ToUnixTimeSeconds()
 $hourReset = $fixedNow.AddHours(3).AddMinutes(20).ToUnixTimeSeconds()
@@ -1468,6 +1470,18 @@ Assert-True ($newChatPayload.Contains('data-composer-rail-placement="above"')) '
 Assert-True ($newChatPayload.Contains('const isUtilityRail = Boolean(rail.querySelector(UTILITY_BAR_SCROLL_SELECTOR))')) 'Native composer styling should identify the visible utility rail by its scroll area.'
 Assert-True ($newChatPayload.Contains('const isGoalRail = rail.getAttribute(''data-composer-rail-placement'') === ''above'' && !isUtilityRail')) 'Only a non-utility above-composer rail should be treated as a goal rail.'
 Assert-True ($newChatPayload.Contains("rail.style.setProperty('border', '0px', 'important')")) 'Goal rails should not draw a border around the goal line.'
+Assert-True ($newChatPayload.Contains("rail.style.removeProperty('height')")) 'Goal rails should not inherit the compact utility-bar height.'
+Assert-True ($newChatPayload.Contains("rail.style.removeProperty('min-height')")) 'Goal rails should be allowed to grow to the full queued-message list height.'
+Assert-True ($newChatPayload.Contains('data-composer-rail-placement="above"]:not(:has')) 'Goal-rail CSS should be scoped separately from the utility rail.'
+Assert-True ($newChatPayload.Contains('[data-composer-rail-item] { border: 0 !important; background: transparent !important; border-radius: 0 !important; }')) 'Queued-message items should use the flat composer surface without a second card outline.'
+Assert-True ($newChatPayload.Contains("item.style.setProperty('border', '0px', 'important')")) 'Queued-message items should remove every visible border inline as well as through CSS.'
+Assert-True ($newChatPayload.Contains("item.style.setProperty('box-shadow', 'none', 'important')")) 'Queued-message items should not replace the removed border with a shadow outline.'
+Assert-True ($newChatPayload.Contains(')) * { border-color: transparent !important; }')) 'Queued-message descendants should not reintroduce native border colors through their border classes.'
+Assert-True ($newChatPayload.Contains('data-above-composer-portal]:has([data-composer-rail][data-composer-rail-placement="above"])')) 'The above-composer portal should not draw a second queue outline.'
+Assert-True ($newChatPayload.Contains('[data-codex-composer-root] [data-above-composer-portal]')) 'Queue outline removal should not depend on a transient utility-bar scope marker.'
+Assert-True ($newChatPayload.Contains('data-composer-rail-placement="above"]:not(:has') -and $newChatPayload.Contains('::after { content: none !important; display: none !important; border: 0 !important; }')) 'Goal rails should suppress the native pseudo-element that paints the queue outline.'
+Assert-True ($newChatPayload.Contains("goalPortal.style.setProperty('border', '0px', 'important')")) 'Goal portal wrappers should remove their native border inline.'
+Assert-True ($newChatPayload.Contains('[data-composer-rail]:has('' + UTILITY_BAR_SCROLL_SELECTOR + '') [class*="_content_"]')) 'Utility content sizing should not constrain the queued-message rail.'
 Assert-True ($newChatPayload.Contains("rail.style.border = '1px solid rgba(0, 0, 0, 0.12)'")) 'Non-goal utility rails should retain the continuous outer frame.'
 Assert-True ($newChatPayload.Contains("rail.style.borderBottom = '0px'")) 'Non-goal utility rails should join the composer body without a lower divider.'
 Assert-True ($newChatPayload.Contains("const NATIVE_UTILITY_BAR_HEIGHT = '47.4px'")) 'Blank-chat utility rail should use the compact in-chat header height.'
@@ -1480,6 +1494,9 @@ Assert-True ($newChatPayload.Contains('NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR')
 Assert-True ($newChatPayload.Contains("scrollArea.style.margin = '0px'")) 'Blank-chat utility scroll area should not reintroduce an inline inset.'
 Assert-True ($newChatPayload.Contains('function ensureNativeUtilityBarStyle')) 'Blank-chat utility geometry should survive native row replacement.'
 Assert-True ($newChatPayload.Contains('NATIVE_UTILITY_BAR_SCOPE_ATTR')) 'Blank-chat utility CSS should be scoped to the active composer.'
+Assert-True ($newChatPayload.Contains('function findHomeComposerDock')) 'Home composers should have a dedicated bottom dock instead of scrolling with the page.'
+Assert-True ($newChatPayload.Contains('function ensureHomeComposerDock')) 'Home composer positioning should be reapplied after native remounts.'
+Assert-True ($newChatPayload.Contains('data-composer-placement') -and $newChatPayload.Contains("position: 'absolute'")) 'The home composer dock should be fixed to the home pane bottom.'
 Assert-True ($newChatPayload.Contains('// The native utility row can mount a moment after the composer root')) 'Blank-chat utility geometry should be reapplied after the late-mounted row is found.'
 Assert-True ($newChatPayload.Contains('function styleFlatComposerSurface')) 'Composer surface styling should be owned by a dedicated helper.'
 Assert-True ($newChatPayload.Contains('const surface = findComposerContentHost(root)')) 'Composer framing should target the composer surface rather than above-composer portals.'
@@ -1626,10 +1643,28 @@ Assert-True ($launchSource.Contains('record_timestamp')) 'Premature-session aler
 Assert-True ($launchSource.Contains('record_id')) 'Premature-session alerts should include the last record id when available.'
 Assert-True ($launchSource.Contains('function Test-CodexReasoningRecord')) 'Premature-session monitoring should recognize active reasoning records.'
 Assert-True ($launchSource.Contains('function Test-CodexGoalContinuationSequence')) 'Premature-session monitoring should recognize goal continuation sequences.'
+Assert-True ($launchSource.Contains('$script:CodexPlusPrematureSessionMonitoringEnabled = $false')) 'Session-file premature monitoring should remain disabled while the UI guard is active.'
+Assert-True ($launchSource.Contains('if (-not $script:CodexPlusPrematureSessionMonitoringEnabled) { return }')) 'Session-file monitoring should remain available as a guarded future fallback.'
+Assert-True ($launchSource.Contains('function Get-CodexPlusSessionRuntimeState')) 'Premature-session monitoring should query the live Codex Plus execution state.'
+Assert-True ($launchSource.Contains('__CODEX_PLUS_SESSION_MONITOR_STATE')) 'Runtime session-state probes should use the injected live-state API.'
+Assert-True ($launchSource.Contains("app://-/index.html")) 'Runtime session-state probes should target the real Codex page, not an overlay.'
 Assert-True ($launchSource.Contains('function Test-CodexAutomaticContinuationError')) 'Session monitoring should identify model-capacity errors for automatic continuation.'
 Assert-True ($autoContinuePayload.Contains("manager.sendRequest('thread/resume'")) 'Automatic continuation should resume the existing thread through the active Codex app-server.'
 Assert-True ($autoContinuePayload.Contains("manager.sendRequest('turn/start'")) 'Automatic continuation should submit a new turn through the active Codex app-server.'
 Assert-True ($autoContinuePayload.Contains('codex-plus-auto-continue')) 'Automatic continuation should be triggered by a hidden runtime event.'
+Assert-True ($autoContinuePayload.Contains('CAPACITY_ERROR_PATTERN')) 'Capacity errors shown in the UI should be recognized by the auto-retry payload.'
+Assert-True ($autoContinuePayload.Contains('CAPACITY_FLAG_PATTERN')) 'Capacity auto-retry should also use the live runtime flags exposed by the session alert.'
+Assert-True ($autoContinuePayload.Contains('__CODEX_PLUS_SESSION_MONITOR_STATE')) 'Capacity auto-retry should read the live session-monitor state.'
+Assert-True ($autoContinuePayload.Contains('activeFlags')) 'Capacity auto-retry should use activeFlags from the runtime state.'
+Assert-True ($autoContinuePayload.Contains("/^retry$/i")) 'The auto-retry payload should target the visible Retry control.'
+Assert-True ($autoContinuePayload.Contains('match.button.click()')) 'The auto-retry payload should activate the matching Retry control.'
+Assert-True ($autoContinuePayload.Contains('CAPACITY_RETRY_INTERVAL_MS')) 'The auto-retry payload should rescan for a late-mounted capacity banner.'
+Assert-True ($autoContinuePayload.Contains('CAPACITY_RETRY_DELAY_MS = 60000')) 'Capacity auto-retry should wait one minute between repeated attempts.'
+Assert-True ($autoContinuePayload.Contains('CAPACITY_COUNTDOWN_ATTR')) 'Capacity auto-retry should render a countdown status beside the error banner.'
+Assert-True ($autoContinuePayload.Contains('Automatic retry in ')) 'Capacity auto-retry should show the remaining countdown to the user.'
+Assert-True (-not $autoContinuePayload.Contains('…')) 'Capacity retry countdown should use ASCII punctuation compatible with the injected runtime encoding.'
+Assert-True ($autoContinuePayload.Contains('nextRetryAt')) 'Capacity auto-retry should track the next scheduled attempt.'
+Assert-True ($autoContinuePayload.Contains('removeCapacityCountdown')) 'Capacity auto-retry should remove the countdown when the error banner disappears.'
 Assert-True ($autoContinuePayload.Contains('__CODEX_PLUS_AUTO_CONTINUE_CAN_HANDLE_ERROR')) 'Codex Plus should expose a manager-availability probe for automatic continuation.'
 Assert-True ($autoContinuePayload.Contains('__CODEX_PLUS_AUTO_CONTINUE_PREFERS_ERROR')) 'Codex Plus should prefer the window that already owns the errored thread.'
 Assert-True ($autoContinuePayload.Contains('data-app-action-sidebar-thread-active="true"')) 'Automatic continuation should give highest priority to the window actively showing the errored thread.'
@@ -1649,15 +1684,18 @@ Assert-True ($managerSource.Contains('auto-continue-started')) 'Successful autom
 Assert-True ($managerSource.Contains('auto-continue-failed')) 'Failed automatic continuation should be logged.'
 Assert-True ($managerSource.Contains('Show-CodexAutoContinueAlert')) 'Automatic continuation should show a distinct status alert.'
 Assert-True ($managerSource.Contains('Test-CodexAutomaticContinuationError -Alert $alert')) 'Capacity errors should be handled before any premature-session alert is shown.'
+Assert-True ($managerSource.Contains('session-alert-deferred-active-runtime')) 'Premature-session alerts should wait while the live turn state is still active.'
 Assert-True ($managerSource.Contains('Test-CodexUsageLimitError -Alert $alert')) 'Usage-limit errors should bypass the red premature-session error path.'
 Assert-True ($managerSource.Contains("-Kind 'usage-limit-continue'")) 'Usage-limit errors should schedule a one-shot continuation for the reset boundary.'
 Assert-True ($managerSource.Contains('function Find-CodexAutoContinueTarget')) 'Scheduled continuation should resolve one preferred or fallback Codex target at execution time.'
 Assert-True ($managerSource.Contains('session-advanced-before-reset')) 'Scheduled continuation should be skipped if the session advances before the reset.'
 $capacityCodeAlert = [pscustomobject]@{ error_code = 'server_overloaded'; error_message = 'Please try a different model.' }
 $capacityMessageAlert = [pscustomobject]@{ error_code = ''; error_message = 'Selected model is at capacity. Please try a different model.' }
+$capacityFlagAlert = [pscustomobject]@{ error_code = ''; error_message = ''; active_flags = @('modelAtCapacity') }
 $otherErrorAlert = [pscustomobject]@{ error_code = 'internal_server_error'; error_message = 'Something went wrong.' }
 Assert-True (Test-CodexAutomaticContinuationError -Alert $capacityCodeAlert) 'server_overloaded should trigger automatic continuation.'
 Assert-True (Test-CodexAutomaticContinuationError -Alert $capacityMessageAlert) 'Capacity error text should trigger automatic continuation.'
+Assert-True (Test-CodexAutomaticContinuationError -Alert $capacityFlagAlert) 'A capacity active flag should trigger automatic continuation when error text is unavailable.'
 Assert-True (-not (Test-CodexAutomaticContinuationError -Alert $otherErrorAlert)) 'Unrelated shell errors should keep the normal alert path.'
 $usageLimitAlert = [pscustomobject]@{ error_code = 'usage_limit_exceeded'; error_message = 'Try again later.' }
 Assert-True (Test-CodexUsageLimitError -Alert $usageLimitAlert) 'usage_limit_exceeded should use the scheduled continuation path.'
@@ -1726,6 +1764,7 @@ try {
 }
 $tmpPrematureSessionRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-premature-session-{0}" -f ([guid]::NewGuid()))
 $oldUserProfileForPrematureSession = $env:USERPROFILE
+$oldPrematureMonitoringEnabled = $script:CodexPlusPrematureSessionMonitoringEnabled
 try {
     New-Item -ItemType Directory -Force -Path (Join-Path $tmpPrematureSessionRoot '.codex\sessions\2026\08\08') | Out-Null
     $prematureSessionId = '019fe0b7-f7ad-78e3-81aa-f6e581da20bc'
@@ -1736,6 +1775,7 @@ try {
         (@{ type='event_msg'; timestamp=$staleTimestamp; payload=@{ type='token_count'; turn_id='turn-premature-id' } } | ConvertTo-Json -Compress)
     ) | Set-Content -LiteralPath $prematureSessionPath -Encoding UTF8
     $env:USERPROFILE = $tmpPrematureSessionRoot
+    $script:CodexPlusPrematureSessionMonitoringEnabled = $true
     $script:CodexPlusPrematurePending = [hashtable]::Synchronized(@{})
     $script:CodexPlusPrematureAlerted = @{}
     Update-CodexPrematureSessionState -Paths @($prematureSessionPath)
@@ -1835,6 +1875,7 @@ Assert-Equal 0 $interruptedAlerts.Count 'A user-aborted session should not produ
     Assert-Equal 1 @(Get-CodexPrematureSessionAlerts | Where-Object { $_.path -eq $intermediateItemSessionPath }).Count 'An intermediate item_completed should remain eligible for a watchdog alert.'
 } finally {
     $env:USERPROFILE = $oldUserProfileForPrematureSession
+    $script:CodexPlusPrematureSessionMonitoringEnabled = $oldPrematureMonitoringEnabled
     if (Test-Path -LiteralPath $tmpPrematureSessionRoot) { Remove-Item -LiteralPath $tmpPrematureSessionRoot -Recurse -Force }
 }
 Assert-True (-not $launchSource.Contains('[int]$PollMilliseconds = 250')) 'The retired 250ms close-watchdog poll should be removed.'
@@ -1863,7 +1904,26 @@ Assert-True ($launchSource.Contains('const uint GW_OWNER = 4')) 'Native window d
 Assert-True ($launchSource.Contains('GetWindow(hWnd, GW_OWNER) == IntPtr.Zero')) 'Native window discovery should exclude owned select and menu popup windows.'
 Assert-True ($launchSource.Contains('function Maximize-CodexPlusWindows')) 'The Plus runtime should have a managed-window maximize helper.'
 Assert-True ($launchSource.Contains('function Set-CodexNativeWindowTitleForProcessWindow')) 'Native window titles should have an immediate process-window path.'
+Assert-True ($launchSource.Contains('WM_SETICON')) 'Native window handling should use a per-window Windows icon.'
+Assert-True ($launchSource.Contains('SendMessage')) 'Agent windows should receive their taskbar icon through the native window message API.'
+Assert-True ($launchSource.Contains('Get-CodexPlusAgentTaskbarIconHandle')) 'Agent taskbar icons should use a cached generated icon.'
+Assert-True ($launchSource.Contains('Get-CodexLaunchSplashIcon')) 'Agent taskbar icons should reuse the same base icon as user-launched windows.'
+Assert-True ($launchSource.Contains('SHA256')) 'Agent taskbar colors should be deterministic per agent seed.'
+Assert-True ($launchSource.Contains('$agentSeed = $LauncherKey')) 'All windows from one agent should share the launcher-key color seed.'
+Assert-True ($managerSource.Contains('$agentSeed = [string]$Instance.Key')) 'The global manager should seed every agent window from the stable instance key.'
+Assert-True ($launchSource.Contains('DrawIcon')) 'Agent taskbar icons should draw the user icon before adding the ownership dot.'
+Assert-True ($launchSource.Contains('ColorTranslator')) 'Agent taskbar icons should use a visible accent palette.'
+Assert-True ($launchSource.Contains('CreateIconIndirect')) 'Agent taskbar icons should use a native independent icon with a transparency mask.'
+Assert-True ($launchSource.Contains('$dx = $px + 0.5 - $iconCanvasCenter')) 'Agent taskbar color dots should use symmetric pixel-center coverage.'
+Assert-True ($launchSource.Contains('$iconCanvasCenter = $iconDimension / 2.0')) 'Agent taskbar color dots should use the actual native icon canvas center.'
+Assert-True ($launchSource.Contains('$iconDimension * 0.20')) 'Agent taskbar color dots should remain small.'
+Assert-True (-not $launchSource.Contains('$dotRing')) 'Agent taskbar color dots should not have a white border.'
+Assert-True ($launchSource.Contains('GetWindowIcon')) 'Agent taskbar icons should start from the live window icon used by Codex.'
+Assert-True ($launchSource.Contains('GetCachedIcon')) 'Agent taskbar icon handles should be shared across manager refresh runspaces.'
+Assert-True ($launchSource.Contains('AgentTitle')) 'Native window title reconciliation should accept the originating agent thread title.'
+Assert-True ($launchSource.Contains('-AgentWindow:$isAgentLauncher')) 'Window reconciliation should pass Agent ownership into taskbar decoration.'
 Assert-True ($managerSource.Contains('Assign the native title')) 'Native titles should be assigned immediately when a real window appears.'
+Assert-True ($managerSource.Contains('Set-CodexNativeWindowTaskbarIcon')) 'The global manager should decorate Agent windows in the native event path.'
 Assert-True ($managerSource.Contains('Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key')) 'The global manager should maximize newly event-discovered Plus windows.'
 Assert-True ($launchSource.Contains('$script:CodexPlusKnownWindowHandles')) 'Window maximization should retain per-handle state.'
 Assert-True ($launchSource.Contains('$script:CodexPlusWindowTitleOrdinals')) 'Native title ordinals should be retained per native window handle.'
@@ -1926,6 +1986,39 @@ Assert-True (-not $contextBadgePayload.Contains('data-codex-plus-hide-open-alert
 Assert-True (-not $contextBadgePayload.Contains('installOpenElsewhereAlertHider')) 'Context badge should not call the removed open-in-another-app alert hider.'
 Assert-True ($contextBadgePayload.Contains('codex-plus-usage-updated')) 'Context badge should refresh when the launcher updates the usage title.'
 Assert-True ($contextBadgePayload.Contains('data-codex-plus-session-alert')) 'Codex UI should render a premature-session alert.'
+Assert-True ($contextBadgePayload.Contains('isResponseInProgress')) 'Session alert state should read the live React execution state instead of the Stop button.'
+Assert-True ($contextBadgePayload.Contains('isComposerSubmitControl')) 'Composer state should prioritize the semantic submit/stop control Fiber.'
+Assert-True ($contextBadgePayload.Contains('readSessionMonitorState')) 'Session alert state should expose a live composer runtime-state probe.'
+Assert-True ($contextBadgePayload.Contains('data-codex-plus-session-monitor-state')) 'Codex UI should render the live session state below the composer.'
+Assert-True ($contextBadgePayload.Contains('submitButtonMode')) 'Live session state should show the composer submit-button mode.'
+Assert-True ($contextBadgePayload.Contains('isConversationStreaming:')) 'Live session state should show whether the conversation is streaming.'
+Assert-True ($contextBadgePayload.Contains('activeFlags:')) 'Live session state should show active flags below the composer.'
+Assert-True ($contextBadgePayload.Contains('function findLiveComposerRoot')) 'Live session state should select the visible composer in existing chats.'
+Assert-True ($contextBadgePayload.Contains('getClientRects().length')) 'Live composer selection should ignore detached or hidden composer roots.'
+Assert-True ($contextBadgePayload.Contains('function findComposerDock')) 'Live session state should locate the native fixed composer dock.'
+Assert-True ($contextBadgePayload.Contains("position: 'static'")) 'Live session state should flow below the fixed composer instead of overlapping it.'
+Assert-True ($contextBadgePayload.Contains("width: '100%'")) 'Live session state should span the fixed composer dock.'
+Assert-True ($contextBadgePayload.Contains('normal-flow') -and $contextBadgePayload.Contains('sibling')) 'Live session state should keep the composer dock fixed while the conversation scrolls.'
+Assert-True ($contextBadgePayload.Contains("].join('  |  ')")) 'Live session state should render all diagnostics in one row.'
+Assert-True ($contextBadgePayload.Contains("position: 'absolute'")) 'Live session state should be anchored inside the chat pane.'
+Assert-True ($contextBadgePayload.Contains('[class*="left-panel"]')) 'Live session state should use the chat pane instead of the full viewport.'
+Assert-True ($contextBadgePayload.Contains("left: '0'") -and $contextBadgePayload.Contains("right: '0'")) 'Live session state should span the chat pane width.'
+Assert-True ($contextBadgePayload.Contains("textAlign: 'center'")) 'Live session state should center its row inside the chat pane.'
+Assert-True ($contextBadgePayload.Contains("borderTop: '0'")) 'Live session state should not render a divider above the row.'
+Assert-True ($contextBadgePayload.Contains('getSessionMonitorState')) 'Session alert state should prefer the app-server execution state when available.'
+Assert-True ($contextBadgePayload.Contains('Active flags:')) 'Premature-session alert should show the live active flags.'
+Assert-True ($contextBadgePayload.Contains('is_response_in_progress')) 'Premature-session alert should include the live response-in-progress value.'
+Assert-True ($launchSource.Contains('isResponseInProgress=$Alert.is_response_in_progress')) 'Premature-session payload should expose the camelCase response-in-progress value.'
+Assert-True ($launchSource.Contains('activeFlags=@($Alert.active_flags)')) 'Premature-session payload should expose the camelCase active flags.'
+$sidebarPayload = Get-CodexSidebarPagingPayload
+Assert-True ($sidebarPayload.Contains('getThreadExecutionState')) 'Sidebar runtime state should read the authoritative thread execution state.'
+Assert-True ($sidebarPayload.Contains('isConversationStreaming')) 'Sidebar runtime state should retain the streaming state as a secondary live signal.'
+Assert-True ($sidebarPayload.Contains('activeFlags')) 'Sidebar runtime state should include active flags as diagnostic context.'
+Assert-True ($sidebarPayload.Contains('collectActiveFlags')) 'Sidebar runtime state should normalize active flags from all supported status shapes.'
+Assert-True ($sidebarPayload.Contains('getThreadRuntimeStatusEvidence')) 'Sidebar runtime state should include runtime status evidence when available.'
+Assert-True ($sidebarPayload.Contains('getLiveThreadStatus')) 'Sidebar runtime state should read active flags from the live thread status.'
+Assert-True ($launchSource.Contains('Runtime state:')) 'Native premature-session alert should show the runtime state source.'
+Assert-True ($launchSource.Contains('Active flags:')) 'Native premature-session alert should show the live active flags.'
 Assert-True ($contextBadgePayload.Contains('Dismiss')) 'Premature-session alert should provide a dismiss button.'
 Assert-True ($contextBadgePayload.Contains("copy.textContent = 'Copy'")) 'Premature-session alert should provide a copy button.'
 Assert-True ($contextBadgePayload.Contains('Project:')) 'Premature-session alert should show the project.'
@@ -1933,6 +2026,11 @@ Assert-True ($contextBadgePayload.Contains('CWD:')) 'Premature-session alert sho
 Assert-True ($contextBadgePayload.Contains('Record: line')) 'Premature-session alert should show the JSONL line and record identity.'
 Assert-True ($contextBadgePayload.Contains('Record timestamp:')) 'Premature-session alert should show the record timestamp.'
 Assert-True ($contextBadgePayload.Contains('Triggered by:')) 'Premature-session alert should explain its trigger.'
+Assert-True ($contextBadgePayload.Contains('COMPOSER_STOP_BUTTON_SELECTOR')) 'Composer stop guard should identify the native Stop button inside the composer.'
+Assert-True ($contextBadgePayload.Contains('findLatestFeedbackPair')) 'Composer stop guard should check the latest assistant message for Like/Dislike controls.'
+Assert-True ($contextBadgePayload.Contains('composerStopGuard')) 'Composer stop guard should keep UI-only state separate from session-file monitoring.'
+Assert-True ($contextBadgePayload.Contains('Composer Stop disappeared without the Like/Dislike feedback buttons appearing.')) 'Composer stop guard should raise an alert when feedback controls are missing.'
+Assert-True ($contextBadgePayload.Contains('startComposerStopGuard')) 'Composer stop guard should be installed as an event-driven observer.'
 Assert-True ($contextBadgePayload.Contains('setStatus(nextStatus)')) 'Context badge should expose a live status setter.'
 Assert-True ($contextBadgePayload.Contains('records.some(mutationTouchesBadgeSource)')) 'Context badge should ignore unrelated composer and conversation mutations.'
 $sharedPayload = Get-CodexPlusSharedPayload

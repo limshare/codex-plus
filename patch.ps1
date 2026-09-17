@@ -18,6 +18,8 @@ param(
     [switch]$DeveloperDiagnostics,
     [AllowEmptyString()]
     [string]$ReplyLanguage = '',
+    [AllowEmptyString()]
+    [string]$AgentTitle = '',
     [switch]$SkipMain
 )
 
@@ -88,7 +90,7 @@ if ($InstallCodexPlus) {
 }
 
 if ($LaunchByAgent) {
-    Launch-CodexAgentWindow -ReplyLanguage $ReplyLanguage | ConvertTo-Json -Depth 8 -Compress
+    Launch-CodexAgentWindow -ReplyLanguage $ReplyLanguage -AgentTitle $AgentTitle | ConvertTo-Json -Depth 8 -Compress
     return
 }
 

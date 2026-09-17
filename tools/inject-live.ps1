@@ -9,6 +9,8 @@ param(
 . 'C:\Users\Noam\AppData\Local\Codex Plus\runtime\src\codex\rtl-payload.ps1'
 . 'C:\Users\Noam\AppData\Local\Codex Plus\runtime\src\codex\context-badge.ps1'
 . 'C:\Users\Noam\AppData\Local\Codex Plus\runtime\src\codex\sidebar-paging.ps1'
+. 'C:\Users\Noam\AppData\Local\Codex Plus\runtime\src\codex\new-chat-button.ps1'
+. 'C:\Users\Noam\AppData\Local\Codex Plus\runtime\src\codex\payload-bundle.ps1'
 
 $resolvedPort = Get-CodexPlusDebugPort -Port $Port
 $list = Invoke-RestMethod -Uri "http://127.0.0.1:$resolvedPort/json/list" -UseBasicParsing

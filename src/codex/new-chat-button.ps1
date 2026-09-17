@@ -25,6 +25,7 @@ function Get-CodexNewChatButtonPayload {
   const NATIVE_UTILITY_BAR_SCOPE_ATTR = 'data-codex-plus-native-composer-geometry';
   const NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID = 'codex-plus-native-composer-bootstrap-style';
   const NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR = 'data-codex-plus-native-composer-bootstrap-ready';
+  const HOME_COMPOSER_DOCK_ATTR = 'data-codex-plus-home-composer-dock';
   const RESTORE_TIMEOUT_MS = 15000;
   const PROJECT_CONFIRMATION_STABLE_MS = 5000;
   const RESTORE_POLL_INTERVAL_MS = 120;
@@ -41,7 +42,12 @@ function Get-CodexNewChatButtonPayload {
     const style = document.createElement('style');
     style.id = NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID;
     style.textContent = [
-      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail] { visibility: hidden !important; margin: 0 !important; transition: none !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; border: 1px solid rgba(0, 0, 0, 0.12) !important; border-bottom: 0 !important; background: #f1f1f1 !important; border-radius: 32px 32px 0 0 !important; box-sizing: border-box !important; }',
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail]:has(' + UTILITY_BAR_SCROLL_SELECTOR + ') { visibility: hidden !important; margin: 0 !important; transition: none !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; border: 1px solid rgba(0, 0, 0, 0.12) !important; border-bottom: 0 !important; background: #f1f1f1 !important; border-radius: 32px 32px 0 0 !important; box-sizing: border-box !important; }',
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { visibility: hidden !important; margin: 0 !important; transition: none !important; height: auto !important; min-height: 0 !important; border: 0 !important; background: transparent !important; border-radius: 0 !important; box-sizing: border-box !important; }',
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) [data-composer-rail-item] { border: 0 !important; background: transparent !important; border-radius: 0 !important; }',
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) * { border-color: transparent !important; }',
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + '))::after { content: none !important; display: none !important; border: 0 !important; }',
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-above-composer-portal]:has([data-composer-rail][data-composer-rail-placement="above"]) { border: 0 !important; background: transparent !important; border-radius: 0 !important; box-shadow: none !important; }',
       'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [class*="_ComposerHomeUtilityBar_"] { padding: 0 !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
       'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-utility-bar-scroll-area] { margin: 0 !important; transition: none !important; }'
     ].join('\n');
@@ -287,6 +293,46 @@ function Get-CodexNewChatButtonPayload {
       || null;
   }
 
+  function findHomeComposerDock(root) {
+    if (!isElement(root) || root.getAttribute('data-composer-placement') !== 'home') return null;
+    const homePane = root.closest('[class*="home-main-content"]');
+    if (!isElement(homePane)) return null;
+
+    let current = root.parentElement;
+    while (current && current !== homePane) {
+      const style = getComputedStyle(current);
+      if (style.display === 'flex'
+        && style.flexDirection === 'column'
+        && style.justifyContent === 'flex-end'
+        && style.flexGrow !== '0') {
+        return { dock: current, homePane };
+      }
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  function ensureHomeComposerDock(root) {
+    const placement = findHomeComposerDock(root);
+    if (!placement) return null;
+    const { dock, homePane } = placement;
+    if (getComputedStyle(homePane).position === 'static') {
+      homePane.style.position = 'relative';
+    }
+    dock.setAttribute(HOME_COMPOSER_DOCK_ATTR, 'true');
+    Object.assign(dock.style, {
+      position: 'absolute',
+      left: '0',
+      right: '0',
+      bottom: '0',
+      width: '100%',
+      maxWidth: 'none',
+      marginInline: '0',
+      zIndex: '20'
+    });
+    return dock;
+  }
+
   function findComposerUtilityBarRow(root) {
     if (!isElement(root)) return null;
     const scrollArea = Array.from(root.querySelectorAll(UTILITY_BAR_SCROLL_SELECTOR))
@@ -417,11 +463,16 @@ function Get-CodexNewChatButtonPayload {
     style.id = NATIVE_UTILITY_BAR_STYLE_ID;
     style.textContent = [
       '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail] { margin: 0 !important; transition: none !important; }',
-      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail] { border: 1px solid rgba(0, 0, 0, 0.12) !important; border-bottom: 0 !important; background: #f1f1f1 !important; border-radius: 32px 32px 0 0 !important; box-sizing: border-box !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
-      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { border: 0 !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail]:has(' + UTILITY_BAR_SCROLL_SELECTOR + ') { border: 1px solid rgba(0, 0, 0, 0.12) !important; border-bottom: 0 !important; background: #f1f1f1 !important; border-radius: 32px 32px 0 0 !important; box-sizing: border-box !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
+      '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { border: 0 !important; }',
+      '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { height: auto !important; min-height: 0 !important; max-height: none !important; background: transparent !important; border-radius: 0 !important; }',
+      '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) [data-composer-rail-item] { border: 0 !important; background: transparent !important; border-radius: 0 !important; }',
+      '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) * { border-color: transparent !important; }',
+      '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + '))::after { content: none !important; display: none !important; border: 0 !important; }',
+      '[data-codex-composer-root] [data-above-composer-portal]:has([data-composer-rail][data-composer-rail-placement="above"]) { border: 0 !important; background: transparent !important; border-radius: 0 !important; box-shadow: none !important; }',
       '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [class*="_ComposerHomeUtilityBar_"] { padding: 0 !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
-      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [class*="_content_"] { height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
-      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [class*="_ComposerFooter_"] { height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; padding: 1.7px 0 !important; transition: none !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail]:has(' + UTILITY_BAR_SCROLL_SELECTOR + ') [class*="_content_"] { height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
+      '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail]:has(' + UTILITY_BAR_SCROLL_SELECTOR + ') [class*="_ComposerFooter_"] { height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; padding: 1.7px 0 !important; transition: none !important; }',
       '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] ' + UTILITY_BAR_SCROLL_SELECTOR + ' { margin: 0 !important; transition: none !important; }',
       '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] ' + UTILITY_BAR_SCROLL_SELECTOR + ' > * { gap: 4px !important; padding: 8px 16px !important; border: 0 !important; background: transparent !important; border-radius: 0 !important; box-sizing: border-box !important; transition: none !important; }'
     ].join('\n');
@@ -434,7 +485,9 @@ function Get-CodexNewChatButtonPayload {
     const rail = root.querySelector('[data-composer-rail]');
     const row = findComposerUtilityBarRow(root);
     if (isElement(rail)) {
-      styleComposerUtilityBarSurface(rail);
+      const isUtilityRail = Boolean(rail.querySelector(UTILITY_BAR_SCROLL_SELECTOR));
+      const isGoalRail = rail.getAttribute('data-composer-rail-placement') === 'above' && !isUtilityRail;
+      if (!isGoalRail) styleComposerUtilityBarSurface(rail);
 
       // The blank-chat home rail is rendered inside a grid item whose native
       // layout reserves an inline inset for the compact pill treatment. The
@@ -446,10 +499,28 @@ function Get-CodexNewChatButtonPayload {
       rail.style.transition = 'none';
       rail.style.setProperty('height', NATIVE_UTILITY_BAR_HEIGHT, 'important');
       rail.style.setProperty('min-height', NATIVE_UTILITY_BAR_HEIGHT, 'important');
-      const isUtilityRail = Boolean(rail.querySelector(UTILITY_BAR_SCROLL_SELECTOR));
-      const isGoalRail = rail.getAttribute('data-composer-rail-placement') === 'above' && !isUtilityRail;
       if (isGoalRail) {
+        rail.style.removeProperty('height');
+        rail.style.removeProperty('min-height');
+        rail.style.removeProperty('max-height');
+        rail.style.background = 'transparent';
+        rail.style.backgroundImage = 'none';
+        rail.style.borderRadius = '0px';
         rail.style.setProperty('border', '0px', 'important');
+        rail.style.boxShadow = 'none';
+        const goalPortal = rail.closest('[data-above-composer-portal]');
+        if (isElement(goalPortal)) {
+          goalPortal.style.setProperty('border', '0px', 'important');
+          goalPortal.style.background = 'transparent';
+          goalPortal.style.borderRadius = '0px';
+          goalPortal.style.boxShadow = 'none';
+        }
+        rail.querySelectorAll('[data-composer-rail-item]').forEach((item) => {
+          item.style.setProperty('border', '0px', 'important');
+          item.style.setProperty('border-radius', '0px', 'important');
+          item.style.setProperty('box-shadow', 'none', 'important');
+          item.style.background = 'transparent';
+        });
       } else {
         rail.style.removeProperty('border');
         rail.style.removeProperty('border-bottom');
@@ -1382,6 +1453,7 @@ function Get-CodexNewChatButtonPayload {
     const root = findComposerRoot();
     if (!root) return;
 
+    ensureHomeComposerDock(root);
     styleFlatComposerSurface(root);
 
     const accessRow = findComposerAccessRow();

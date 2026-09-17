@@ -426,7 +426,8 @@ function Register-CodexPlusManagerInstance {
         [AllowEmptyString()][string]$LauncherKey,
         [Parameter(Mandatory)][int]$Port,
         [Parameter(Mandatory)][string]$UserDataDirectory,
-        [AllowEmptyString()][string]$ManagerKey
+        [AllowEmptyString()][string]$ManagerKey,
+        [AllowEmptyString()][string]$AgentTitle = ''
     )
 
     $resolvedKey = if ([string]::IsNullOrWhiteSpace($ManagerKey)) {
@@ -448,6 +449,7 @@ function Register-CodexPlusManagerInstance {
                 launcher_key = $resolvedKey
                 port = $Port
                 user_data_dir = $UserDataDirectory
+                agent_title = $AgentTitle
             } -ManagerKey $resolvedKey
         } catch {
             $lastError = $_.Exception.Message
@@ -772,7 +774,14 @@ function Start-CodexPlusGlobalManager {
                 $Instance.WindowTitleOrdinals[$handleKey] = $ordinal
             }
 
-            $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $ordinal
+            $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $ordinal -AgentTitle ([string]$Instance.AgentTitle)
+            # All windows belonging to one registered agent share its stable
+            # launcher key, regardless of their individual thread titles.
+            $agentSeed = [string]$Instance.Key
+            Set-CodexNativeWindowTaskbarIcon `
+                -WindowHandle ([IntPtr]$WindowHandle) `
+                -AgentWindow:(Test-CodexPlusAgentLauncherKey -LauncherKey $Instance.Key) `
+                -AgentSeed $agentSeed | Out-Null
             $changed = Set-CodexNativeWindowTitle -WindowHandle ([IntPtr]$WindowHandle) -Title $desiredTitle
             if ($changed) {
                 Write-ManagerLog -Event 'native-window-title-assigned' -Fields @{
@@ -1258,7 +1267,7 @@ try {
             try {
                 # Open first so a single-window session is not left without a
                 # usable Codex surface if closing the broken target succeeds.
-                $replacementOpened = [bool](Open-CodexNativeNewWindow -Port $Instance.Port -Path '/' -StartMinimized)
+                $replacementOpened = [bool](Open-CodexNativeNewWindow -Port $Instance.Port -Path '/' -LauncherKey $Instance.Key -AgentTitle ([string]$Instance.AgentTitle) -StartMinimized)
             } catch {
                 Write-ManagerLog -Event 'snag-window-replacement-open-error' -Fields @{
                     launcher_key=$Instance.Key
@@ -1452,8 +1461,8 @@ try {
     # Page injection is owned by the persistent CDP worker. Ordinary refreshes
     # only reconcile native process/window state. A usage refresh also publishes
     # the new cached title to every live Codex page so the header is not stale.
-    Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key | Out-Null
-    Update-CodexWindowTitles -Port $Instance.Port -LauncherKey $Instance.Key | Out-Null
+    Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key -AgentTitle ([string]$Instance.AgentTitle) | Out-Null
+    Update-CodexWindowTitles -Port $Instance.Port -LauncherKey $Instance.Key -AgentTitle ([string]$Instance.AgentTitle) | Out-Null
 
     # Discovered target injection remains owned by the persistent browser CDP
     # session. It opens a bounded page socket only for the injection itself; the
@@ -2295,6 +2304,33 @@ try {
                     $script:CodexPlusPrematurePending.Remove($Path)
                     continue
                 }
+                $runtimeState = Get-CodexPlusSessionRuntimeState -Session ([string]$alert.session) -Instances $instances
+                if ($runtimeState -and [bool]$runtimeState.known -and [bool]$runtimeState.isResponseInProgress) {
+                    # React's isResponseInProgress is the live execution state;
+                    # the Stop button can remount independently of the turn.
+                    # Keep the file pending and retry after the state settles.
+                    foreach ($alertedKey in @($script:CodexPlusPrematureAlerted.Keys)) {
+                        if ([string]$alertedKey -like "$Path|*") {
+                            $script:CodexPlusPrematureAlerted.Remove($alertedKey)
+                        }
+                    }
+                    Set-ManagerTask -Key ("session-alert:$Path") -DelayMilliseconds 15000 -Kind 'session-alert' -Data $Path
+                    Write-ManagerLog -Event 'session-alert-deferred-active-runtime' -Fields @{
+                        session=[string]$alert.session
+                        path=$Path
+                        source=[string]$runtimeState.source
+                    }
+                    continue
+                }
+                if ($runtimeState -and [bool]$runtimeState.known) {
+                    $alert | Add-Member -NotePropertyName runtime_state -NotePropertyValue ([string]$runtimeState.source) -Force
+                    $alert | Add-Member -NotePropertyName is_response_in_progress -NotePropertyValue ([bool]$runtimeState.isResponseInProgress) -Force
+                    $alert | Add-Member -NotePropertyName active_flags -NotePropertyValue @($runtimeState.activeFlags) -Force
+                } else {
+                    $alert | Add-Member -NotePropertyName runtime_state -NotePropertyValue 'unavailable' -Force
+                    $alert | Add-Member -NotePropertyName is_response_in_progress -NotePropertyValue $null -Force
+                    $alert | Add-Member -NotePropertyName active_flags -NotePropertyValue @() -Force
+                }
                 Show-CodexPrematureSessionAlert -Alert $alert
                 $alertJson = $script:CodexPlusPrematureAlertPayload
                 $command = New-CodexCdpCommand -Id 91 -Method 'Runtime.evaluate' -Params @{
@@ -2331,6 +2367,7 @@ try {
             $instanceStatus = foreach ($instance in @($instances.Values)) {
                 [ordered]@{
                     launcher_key = $instance.Key
+                    agent_title = [string]$instance.AgentTitle
                     port = $instance.Port
                     user_data_dir = $instance.UserDataDirectory
                     cdp_connected = [bool]$instance.CdpConnected
@@ -2380,6 +2417,9 @@ try {
                     }
                     if ($instances.ContainsKey($key)) {
                         $existing = $instances[$key]
+                        if ($null -ne $Request.PSObject.Properties['agent_title']) {
+                            $existing.AgentTitle = ([string]$Request.agent_title).Trim()
+                        }
                         $sameProfile = [string]$existing.UserDataDirectory -ieq [string]$Request.user_data_dir
                         $samePort = [int]$existing.Port -eq [int]$Request.port
                         $existingProcessAlive = $false
@@ -2424,6 +2464,7 @@ try {
                     }
                     $instance = [pscustomobject]@{
                         Key = $key
+                        AgentTitle = ([string]$Request.agent_title).Trim()
                         Port = [int]$Request.port
                         UserDataDirectory = [string]$Request.user_data_dir
                         JobHandle = (New-CodexPlusJobObject)

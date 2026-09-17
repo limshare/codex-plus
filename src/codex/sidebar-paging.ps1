@@ -671,6 +671,84 @@ function Get-CodexSidebarPagingPayload {
     return workingThreadIds;
   }
 
+  function collectActiveFlags(...values) {
+    const flags = [];
+    const add = (value) => {
+      if (Array.isArray(value)) {
+        flags.push(...value);
+      } else if (value instanceof Set) {
+        flags.push(...Array.from(value));
+      }
+    };
+    const visit = (value, depth = 0) => {
+      if (!value || depth > 2 || typeof value !== 'object') return;
+      for (const key of ['activeFlags', 'active_flags', 'flags']) add(value[key]);
+      for (const key of ['threadRuntimeStatus', 'statusState', 'runtimeStatus', 'status', 'evidence']) {
+        if (value[key] && typeof value[key] === 'object') visit(value[key], depth + 1);
+      }
+    };
+    values.forEach((value) => {
+      if (Array.isArray(value) || value instanceof Set) add(value);
+      else visit(value);
+    });
+    return Array.from(new Set(flags.map(normalizeText).filter(Boolean)));
+  }
+
+  function getSessionMonitorState() {
+    const threadId = normalizeThreadId(getActiveThreadId());
+    const scope = getAppScopeFromSidebar();
+    const manager = getThreadHydrationManager(scope);
+    let activeFlags = [];
+    let conversationState = null;
+    let runtimeStatusEvidence = null;
+    try {
+      const liveCatalog = getLiveSidebarCatalog(true);
+      const liveRecord = getLiveThreadRecordById(liveCatalog, threadId);
+      const liveStatus = getLiveThreadStatus(liveRecord);
+      activeFlags.push(...collectActiveFlags(liveStatus));
+    } catch {
+    }
+    if (!threadId || !manager) {
+      return { known: false, threadId, conversationId: threadId, activeFlags, source: 'manager-state-unavailable' };
+    }
+
+    let executionState = null;
+    let isStreaming = null;
+    try {
+      executionState = manager.getThreadExecutionState?.(threadId) || null;
+      conversationState = manager.getConversation?.(threadId) || null;
+      runtimeStatusEvidence = manager.getThreadRuntimeStatusEvidence?.(threadId) || null;
+    } catch {
+    }
+    activeFlags.push(...collectActiveFlags(executionState, conversationState, runtimeStatusEvidence));
+    activeFlags = Array.from(new Set(activeFlags.map(normalizeText).filter(Boolean)));
+    try {
+      if (typeof manager.isConversationStreaming === 'function') {
+        isStreaming = manager.isConversationStreaming(threadId) === true;
+      }
+    } catch {
+    }
+
+    const executionKnown = typeof executionState?.inProgress === 'boolean';
+    const streamingKnown = typeof isStreaming === 'boolean';
+    if (!executionKnown && !streamingKnown) {
+      return { known: false, threadId, conversationId: threadId, activeFlags, source: 'manager-state-empty' };
+    }
+
+    return {
+      known: true,
+      threadId,
+      conversationId: threadId,
+      isResponseInProgress: executionKnown
+        ? executionState.inProgress
+        : isStreaming === true,
+      executionInProgress: executionKnown ? executionState.inProgress : null,
+      isStreaming: streamingKnown ? isStreaming : null,
+      activeFlags,
+      source: executionKnown ? 'manager:getThreadExecutionState' : 'manager:isConversationStreaming'
+    };
+  }
+
   function getProjectWindowContext() {
     try {
       const parseParams = (params) => {
@@ -3192,6 +3270,30 @@ function Get-CodexSidebarPagingPayload {
     window.setTimeout(() => window.__CODEX_PLUS_CONTEXT_BADGE?.clearStatus(), 2500);
   }
 
+  let syntheticNavigationReveal = null;
+  const nativeSidebarScrollIntoView = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = function (...args) {
+    const reveal = syntheticNavigationReveal;
+    // Codex's active-row effect also runs after direct router navigation and
+    // again when ResizeObserver sees history/layout changes. Suppress only
+    // its native duplicate of the task opened from Recents, before scrolling.
+    const nativeRow = this.closest('[data-app-action-sidebar-thread-id]');
+    if (
+      reveal && Date.now() < reveal.expiresAt
+      && this.closest(SIDEBAR_ROOT_SELECTOR)
+      && !this.closest('[' + SYNTHETIC_ROW_ATTR + ']')
+      && normalizeThreadId(nativeRow?.getAttribute('data-app-action-sidebar-thread-id')) === reveal.threadId
+    ) return;
+    return nativeSidebarScrollIntoView.apply(this, args);
+  };
+  for (const type of ['pointerdown', 'wheel', 'touchstart', 'keydown']) {
+    document.addEventListener(type, (event) => {
+      if (event.target instanceof Element && event.target.closest(SIDEBAR_ROOT_SELECTOR)) {
+        syntheticNavigationReveal = null;
+      }
+    }, { capture: true, passive: true });
+  }
+
   async function navigateThreadThroughCodex(threadRow) {
     const threadId = normalizeThreadId(threadRow?.getAttribute('data-codex-plus-thread-id'));
     if (!threadId) return false;
@@ -3224,6 +3326,7 @@ function Get-CodexSidebarPagingPayload {
 
     try {
       await hydrateThreadForNavigation(manager, threadId);
+      syntheticNavigationReveal = { threadId, expiresAt: Date.now() + THREAD_NAVIGATION_TIMEOUT_MS };
       routerNavigator.push('/local/' + threadId);
       syncSyntheticThreadActiveState();
       window.setTimeout(syncSyntheticThreadActiveState, 50);
@@ -3232,6 +3335,7 @@ function Get-CodexSidebarPagingPayload {
       stabilizeSuppressedProjectsSection(projectsSectionWasClosed);
       return true;
     } catch {
+      if (syntheticNavigationReveal?.threadId === threadId) syntheticNavigationReveal = null;
       return false;
     }
   }
@@ -5623,7 +5727,8 @@ function Get-CodexSidebarPagingPayload {
   window.__CODEX_PLUS_SIDEBAR_PAGING = {
     apply,
     observer,
-    preload: startupThreadPreloadState
+    preload: startupThreadPreloadState,
+    getSessionMonitorState
   };
   window.__CODEX_PLUS_THREAD_RENDER_RECOVERY = threadRenderRecoveryState;
 

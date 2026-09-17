@@ -5,8 +5,8 @@
                   {
                       "path":  "patch.ps1",
                       "target":  "patch.ps1",
-                      "size":  2605,
-                      "sha256":  "4fa3c5fb92adabee244142ba20f958d80610166c816549a5d8829bd388b65601"
+                      "size":  2684,
+                      "sha256":  "92dee404f99728068f211cd990840faff8a4013ee64fff90bbf75ff979eb5a34"
                   },
                   {
                       "path":  "src/runtime/ChatGPT Codex Plus Manager.exe",
@@ -35,8 +35,8 @@
                   {
                       "path":  "src/runtime/global-manager.ps1",
                       "target":  "src/runtime/global-manager.ps1",
-                      "size":  174196,
-                      "sha256":  "ebba42bdf4a49c11d1dd41fca30020941168cc6439c890be26780919d2d0a9a7"
+                      "size":  177309,
+                      "sha256":  "3a89809b382feac5d1289f0c28695dc6749384a76022eab0b33490b79b8433a9"
                   },
                   {
                       "path":  "src/shared/logging.ps1",
@@ -71,8 +71,8 @@
                   {
                       "path":  "src/codex/new-chat-button.ps1",
                       "target":  "src/codex/new-chat-button.ps1",
-                      "size":  67673,
-                      "sha256":  "873184e6dd73a0f4b6e1eb0319dbb654cb73b2772eb5ba8960ec9c7934d7371c"
+                      "size":  72916,
+                      "sha256":  "798e58e8f0b711f35c1c7126c3bd466f64a52f19967f815487ffc603ae0951ef"
                   },
                   {
                       "path":  "src/codex/new-window-button.ps1",
@@ -107,8 +107,8 @@
                   {
                       "path":  "src/codex/context-badge.ps1",
                       "target":  "src/codex/context-badge.ps1",
-                      "size":  13993,
-                      "sha256":  "0d64ad905a9edb239103f76d24398af26c73d34d29cbff073d327ca7d872fd63"
+                      "size":  30182,
+                      "sha256":  "19b4f3684b964069a67b122628bafc1d7022ab099d1c596aaf9df90649fcb77b"
                   },
                   {
                       "path":  "src/codex/split-model-effort-selector.ps1",
@@ -125,14 +125,14 @@
                   {
                       "path":  "src/codex/sidebar-paging.ps1",
                       "target":  "src/codex/sidebar-paging.ps1",
-                      "size":  217302,
-                      "sha256":  "3c09bdc85aaaafd6ca344f331718409c8a67ed308acd103b89ec6e49ba094a04"
+                      "size":  231656,
+                      "sha256":  "ec76bba08064796e4935546e00f51b55105192eadc9c8e701aac6aca8dbfc19c"
                   },
                   {
                       "path":  "src/codex/auto-continue.ps1",
                       "target":  "src/codex/auto-continue.ps1",
-                      "size":  5823,
-                      "sha256":  "7df1bcf6ed8256685638a49a3c38a8dc72a02fd844c98b80a3238f7599a7e3b7"
+                      "size":  10567,
+                      "sha256":  "577d2da8873a35a231da8885fba9a4978d73cc1ef7d48da75b40feeb29074156"
                   },
                   {
                       "path":  "src/runtime/state.ps1",
@@ -155,14 +155,14 @@
                   {
                       "path":  "src/runtime/launch.ps1",
                       "target":  "src/runtime/launch.ps1",
-                      "size":  141724,
-                      "sha256":  "d2f9ef1d34ce27bd5abdb30180af5877db31c4b0be953ed830b82b9bb32b43bc"
+                      "size":  158047,
+                      "sha256":  "45832b7a91531ef6e355e8d961c956047262eb2f9f540898ee8f598d91fc04be"
                   },
                   {
                       "path":  "src/runtime/patching.ps1",
                       "target":  "src/runtime/patching.ps1",
-                      "size":  16884,
-                      "sha256":  "73e6b9c70db24695b2f38f40312ad732f704c13067e22ffb44b5f90356f21a78"
+                      "size":  17053,
+                      "sha256":  "5b6cf272a0e32a22d5db4df22f4f3542a2e8d79844ec1d22f341ea0428bd95ae"
                   },
                   {
                       "path":  "src/runtime/updater.ps1",

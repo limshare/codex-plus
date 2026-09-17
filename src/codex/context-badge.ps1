@@ -12,6 +12,8 @@ function Get-CodexContextBadgePayload {
   }
 
   const BADGE_HOST_ID = 'data-codex-plus-context-badge-host';
+  const SESSION_MONITOR_ID = 'data-codex-plus-session-monitor-state';
+  const SESSION_MONITOR_INTERVAL_MS = 1000;
   const TITLE_SELECTOR = [
     '[data-thread-title="true"]',
     'span[data-thread-title="true"]',
@@ -22,10 +24,383 @@ function Get-CodexContextBadgePayload {
   const TOOLTIP_TRIGGER_SELECTOR = '[aria-label^="Context usage:"]';
   const CONVERSATION_SELECTOR = '[data-thread-find-target="conversation"]';
   const PLAN_PANEL_SELECTOR = '[role="tabpanel"][aria-label="Plan"][data-tab-id="plan"]';
+  const COMPOSER_ROOT_SELECTOR = '[data-codex-composer-root]';
+  const COMPOSER_EDITOR_SELECTOR = 'div.ProseMirror[data-codex-composer="true"], div.ProseMirror, textarea, [contenteditable="true"]';
+  const COMPOSER_STOP_BUTTON_SELECTOR = [
+    COMPOSER_ROOT_SELECTOR + ' button[aria-label*="stop" i]',
+    COMPOSER_ROOT_SELECTOR + ' button[aria-label*="cancel" i]',
+    COMPOSER_ROOT_SELECTOR + ' button[aria-label*="interrupt" i]',
+    COMPOSER_ROOT_SELECTOR + ' button[data-testid*="stop" i]'
+  ].join(',');
   let statusText = '';
+
+  const composerStopGuard = {
+    observer: null,
+    discoveryObserver: null,
+    observedRoot: null,
+    stopVisible: false,
+    alertRaised: false,
+    checkQueued: false
+  };
 
   function normalizeText(text) {
     return String(text || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function normalizeThreadId(value) {
+    return normalizeText(value).toLowerCase().replace(/^(?:local|remote):/, '');
+  }
+
+  function getReactFiberForElement(element) {
+    if (!element) return null;
+    const fiberKey = Object.keys(element).find((key) => key.startsWith('__reactFiber$'));
+    return fiberKey ? element[fiberKey] : null;
+  }
+
+  function isVisibleElement(element) {
+    if (!element) return false;
+    const style = getComputedStyle(element);
+    return style.display !== 'none'
+      && style.visibility !== 'hidden'
+      && element.getClientRects().length > 0;
+  }
+
+  function findLiveComposerRoot(scopeDoc = document) {
+    const roots = Array.from(scopeDoc.querySelectorAll(COMPOSER_ROOT_SELECTOR));
+    return roots.find((root) => isVisibleElement(root) && root.querySelector(COMPOSER_EDITOR_SELECTOR))
+      || roots.find((root) => isVisibleElement(root))
+      || null;
+  }
+
+  function readActiveThreadId(scopeDoc) {
+    const activeRow = Array.from(scopeDoc.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'))
+      .find((row) => !row.closest('[data-codex-plus-sidebar-synthetic-row="threads"]'));
+    return normalizeThreadId(activeRow?.getAttribute('data-app-action-sidebar-thread-id'));
+  }
+
+  function isComposerSubmitControl(button) {
+    if (!button) return false;
+    const label = normalizeText([
+      button.getAttribute('aria-label'),
+      button.getAttribute('title'),
+      button.getAttribute('data-testid')
+    ].filter(Boolean).join(' ')).toLowerCase();
+    return /(?:stop|send|submit|resume|continue|interrupt|cancel)/i.test(label);
+  }
+
+  function readComposerReactState(scopeDoc = document) {
+    const activeThreadId = readActiveThreadId(scopeDoc);
+    const root = findLiveComposerRoot(scopeDoc);
+    if (!root) return null;
+
+    // The Stop button is presentation. The authoritative value is the React
+    // prop that drives the composer mode: isResponseInProgress. Inspect the
+    // mounted component state behind the composer controls so a transient
+    // button remount cannot be mistaken for a completed turn.
+    const buttons = Array.from(root.querySelectorAll('button'));
+    // Start at the semantic submit/stop control. Walking from the generic
+    // composer root or an unrelated toolbar button can otherwise select a
+    // stale ancestor Fiber whose submitButtonMode remains "stop".
+    const candidates = [
+      ...buttons.filter(isComposerSubmitControl),
+      ...buttons.filter((button) => !isComposerSubmitControl(button)),
+      root
+    ];
+    const seenFibers = new Set();
+    let best = null;
+    for (const element of candidates) {
+      let fiber = getReactFiberForElement(element);
+      let depth = 0;
+      while (fiber && depth++ < 80 && !seenFibers.has(fiber)) {
+        seenFibers.add(fiber);
+        const props = fiber.memoizedProps || {};
+        if (typeof props.isResponseInProgress === 'boolean') {
+          const candidate = {
+            known: true,
+            threadId: activeThreadId,
+            conversationId: normalizeThreadId(props.conversationId),
+            isResponseInProgress: props.isResponseInProgress,
+            submitButtonMode: typeof props.submitButtonMode === 'string'
+              ? normalizeText(props.submitButtonMode)
+              : '',
+            activeFlags: Array.isArray(props.activeFlags)
+              ? Array.from(new Set(props.activeFlags.map(normalizeText).filter(Boolean)))
+              : [],
+            source: typeof props.submitButtonMode === 'string'
+              ? 'react:isResponseInProgress:submit'
+              : 'react:isResponseInProgress'
+          };
+          const score = typeof props.submitButtonMode === 'string' ? 2 : 1;
+          if (!best || score > best.score) best = { score, state: candidate };
+        }
+        fiber = fiber.return;
+      }
+    }
+
+    if (best) {
+      const state = best.state;
+      if (!state.threadId) state.threadId = state.conversationId;
+      return state;
+    }
+    return null;
+  }
+
+  function readSessionMonitorState(scopeDoc = document) {
+    const managerState = window.__CODEX_PLUS_SIDEBAR_PAGING?.getSessionMonitorState?.();
+    if (managerState?.known) return managerState;
+
+    const activeThreadId = readActiveThreadId(scopeDoc);
+    const composerState = readComposerReactState(scopeDoc);
+    if (composerState) return composerState;
+    if (!findLiveComposerRoot(scopeDoc)) {
+      return { known: false, threadId: activeThreadId, activeFlags: [], source: 'composer-missing' };
+    }
+    return { known: false, threadId: activeThreadId, activeFlags: [], source: 'react-state-unavailable' };
+  }
+
+  function readSessionMonitorDisplayState(scopeDoc = document) {
+    const managerState = window.__CODEX_PLUS_SIDEBAR_PAGING?.getSessionMonitorState?.() || null;
+    const composerState = readComposerReactState(scopeDoc);
+    const activeFlags = Array.isArray(managerState?.activeFlags)
+      ? managerState.activeFlags
+      : (Array.isArray(composerState?.activeFlags) ? composerState.activeFlags : []);
+    return {
+      isResponseInProgress: typeof composerState?.isResponseInProgress === 'boolean'
+        ? composerState.isResponseInProgress
+        : (typeof managerState?.isResponseInProgress === 'boolean' ? managerState.isResponseInProgress : null),
+      submitButtonMode: composerState?.submitButtonMode || '',
+      isConversationStreaming: typeof managerState?.isStreaming === 'boolean'
+        ? managerState.isStreaming
+        : (typeof managerState?.isConversationStreaming === 'boolean'
+          ? managerState.isConversationStreaming
+          : null),
+      activeFlags,
+      executionInProgress: typeof managerState?.executionInProgress === 'boolean'
+        ? managerState.executionInProgress
+        : null,
+      source: [
+        managerState?.source ? 'manager' : '',
+        composerState ? 'composer-react' : ''
+      ].filter(Boolean).join('+') || 'unavailable'
+    };
+  }
+
+  function formatSessionMonitorValue(value) {
+    if (typeof value === 'boolean') return String(value);
+    if (value === null || value === undefined || value === '') return 'unknown';
+    return String(value);
+  }
+
+  function findChatPane(root) {
+    if (!root) return null;
+    return root.closest('[class*="left-panel"]')
+      || root.closest('.thread-scroll-container')
+      || root.closest('[class*="home-main-content"]')
+      || root.parentElement;
+  }
+
+  function findComposerDock(root) {
+    if (!root) return null;
+    let current = root.parentElement;
+    while (current && current !== document.body && current !== document.documentElement) {
+      const style = getComputedStyle(current);
+      if (style.position === 'absolute'
+        && style.left === '0px'
+        && style.right === '0px'
+        && style.bottom === '0px'
+        && current.getBoundingClientRect().width >= root.getBoundingClientRect().width) {
+        return current;
+      }
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  function ensureSessionMonitor(scopeDoc) {
+    if (!scopeDoc) return;
+    const root = findLiveComposerRoot(scopeDoc);
+    const composerDock = findComposerDock(root);
+    const chatPane = composerDock || findChatPane(root);
+    let panel = scopeDoc.querySelector('[' + SESSION_MONITOR_ID + ']');
+    if (!root || !chatPane) {
+      panel?.remove();
+      return;
+    }
+    if (!composerDock && getComputedStyle(chatPane).position === 'static') {
+      chatPane.style.position = 'relative';
+    }
+    if (!panel) {
+      panel = scopeDoc.createElement('div');
+      panel.setAttribute(SESSION_MONITOR_ID, 'true');
+      panel.setAttribute('role', 'status');
+      panel.setAttribute('aria-label', 'Codex live session state');
+      Object.assign(panel.style, {
+        position: 'absolute',
+        left: '0',
+        right: '0',
+        bottom: '0',
+        boxSizing: 'border-box',
+        width: 'auto',
+        maxWidth: 'none',
+        margin: '0',
+        padding: '4px 8px',
+        borderTop: '0',
+        color: 'rgba(127, 127, 127, 0.9)',
+        background: 'rgba(127, 127, 127, 0.06)',
+        font: '11px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace',
+        direction: 'ltr',
+        textAlign: 'center',
+        whiteSpace: 'nowrap',
+        overflowX: 'auto',
+        pointerEvents: 'none',
+        userSelect: 'text'
+      });
+    }
+    if (composerDock) {
+      // Keep diagnostics inside the native bottom dock as a normal-flow sibling.
+      // This preserves the fixed composer while the conversation
+      // scrolls behind it and places the row directly below the composer.
+      Object.assign(panel.style, {
+        position: 'static',
+        left: 'auto',
+        right: 'auto',
+        bottom: 'auto',
+        width: '100%',
+        flex: '0 0 auto',
+        alignSelf: 'stretch',
+        zIndex: 'auto'
+      });
+    } else {
+      Object.assign(panel.style, {
+        position: 'absolute',
+        left: '0',
+        right: '0',
+        bottom: '0',
+        width: 'auto',
+        flex: 'none',
+        alignSelf: 'auto'
+      });
+    }
+    if (panel.parentElement !== chatPane) {
+      chatPane.appendChild(panel);
+    }
+
+    const state = readSessionMonitorDisplayState(scopeDoc);
+    const flags = Array.isArray(state.activeFlags) ? state.activeFlags : [];
+    const nextText = [
+      'isResponseInProgress: ' + formatSessionMonitorValue(state.isResponseInProgress),
+      'submitButtonMode: ' + JSON.stringify(state.submitButtonMode || 'unknown'),
+      'isConversationStreaming: ' + formatSessionMonitorValue(state.isConversationStreaming),
+      'activeFlags: ' + (flags.length ? JSON.stringify(flags) : '[]'),
+      'executionInProgress: ' + formatSessionMonitorValue(state.executionInProgress)
+    ].join('  |  ');
+    if (panel.textContent !== nextText) panel.textContent = nextText;
+  }
+
+  // UI-only completion guard. The session-file monitor below is deliberately
+  // kept intact for future reuse; this path only watches the composer Stop
+  // control and the Like/Dislike controls rendered under the latest reply.
+  function getComposerStopButton(scopeDoc = document) {
+    const root = findLiveComposerRoot(scopeDoc);
+    if (!root) return null;
+    return root.querySelector(COMPOSER_STOP_BUTTON_SELECTOR);
+  }
+
+  function classifyFeedbackButton(button) {
+    if (!button || button.closest('[data-codex-plus-session-alert]')) return '';
+    const label = normalizeText([
+      button.getAttribute('aria-label'),
+      button.getAttribute('title'),
+      button.getAttribute('data-testid')
+    ].filter(Boolean).join(' ')).toLowerCase();
+    if (/^(?:like|good response|thumbs?\s*up|helpful)(?:\b|\s)/i.test(label)) return 'like';
+    if (/^(?:dislike|bad response|thumbs?\s*down|not helpful)(?:\b|\s)/i.test(label)) return 'dislike';
+    return '';
+  }
+
+  function findLatestFeedbackPair(scopeDoc = document) {
+    const assistantMessages = Array.from(scopeDoc.querySelectorAll('[data-message-author-role="assistant"]'));
+    const message = assistantMessages[assistantMessages.length - 1] || scopeDoc;
+    const buttons = Array.from(message.querySelectorAll('button'));
+    let like = null;
+    let dislike = null;
+    for (const button of buttons) {
+      const kind = classifyFeedbackButton(button);
+      if (kind === 'like') like = button;
+      if (kind === 'dislike') dislike = button;
+    }
+    return like && dislike ? { like, dislike } : null;
+  }
+
+  function raiseComposerStopAlert() {
+    window.dispatchEvent(new CustomEvent('codex-plus-session-alert', {
+      detail: {
+        composerStopGuard: true,
+        message: 'The composer Stop button disappeared, but the latest assistant message has no Like/Dislike controls.',
+        trigger: 'Composer Stop disappeared without the Like/Dislike feedback buttons appearing.'
+      }
+    }));
+  }
+
+  function checkComposerStopGuard() {
+    composerStopGuard.checkQueued = false;
+    const stopButton = getComposerStopButton(document);
+    if (stopButton) {
+      composerStopGuard.stopVisible = true;
+      composerStopGuard.alertRaised = false;
+      return;
+    }
+    if (!composerStopGuard.stopVisible) return;
+    composerStopGuard.stopVisible = false;
+    if (!findLatestFeedbackPair(document) && !composerStopGuard.alertRaised) {
+      composerStopGuard.alertRaised = true;
+      raiseComposerStopAlert();
+    }
+  }
+
+  function queueComposerStopGuardCheck() {
+    if (composerStopGuard.checkQueued) return;
+    composerStopGuard.checkQueued = true;
+    const run = () => checkComposerStopGuard();
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    } else {
+      window.setTimeout(run, 0);
+    }
+  }
+
+  function bindComposerStopGuard() {
+    const root = findLiveComposerRoot(document);
+    if (!root || composerStopGuard.observedRoot === root) {
+      queueComposerStopGuardCheck();
+      return;
+    }
+    composerStopGuard.observer?.disconnect();
+    composerStopGuard.observedRoot = root;
+    composerStopGuard.observer = new MutationObserver((records) => {
+      if (records.some((record) => record.type === 'childList' || record.type === 'attributes')) {
+        queueComposerStopGuardCheck();
+      }
+    });
+    composerStopGuard.observer.observe(root, {
+      attributes: true,
+      attributeFilter: ['aria-label', 'data-state', 'disabled'],
+      childList: true,
+      subtree: true
+    });
+    queueComposerStopGuardCheck();
+  }
+
+  function startComposerStopGuard() {
+    bindComposerStopGuard();
+    if (composerStopGuard.discoveryObserver || !document.documentElement) return;
+    composerStopGuard.discoveryObserver = new MutationObserver((records) => {
+      if (records.some((record) => record.type === 'childList')) bindComposerStopGuard();
+    });
+    composerStopGuard.discoveryObserver.observe(document.documentElement, {
+      childList: true,
+      subtree: true
+    });
   }
 
   function stripBidiMarks(text) {
@@ -125,6 +500,14 @@ function Get-CodexContextBadgePayload {
   let pending = false;
   let observing = false;
   let applying = false;
+  let sessionMonitorTimer = null;
+  const updateSessionMonitor = () => {
+    for (const scopeDoc of [document, ...Array.from(document.querySelectorAll('iframe')).map((frame) => {
+      try { return frame.contentDocument; } catch { return null; }
+    }).filter(Boolean)]) {
+      ensureSessionMonitor(scopeDoc);
+    }
+  };
   const schedule = () => {
     if (pending || applying) return;
     pending = true;
@@ -181,6 +564,7 @@ function Get-CodexContextBadgePayload {
         try { return frame.contentDocument; } catch { return null; }
       }).filter(Boolean)]) {
         ensureBadge(scopeDoc);
+        ensureSessionMonitor(scopeDoc);
       }
     } finally {
       applying = false;
@@ -192,11 +576,15 @@ function Get-CodexContextBadgePayload {
     disconnect();
     apply();
     observe();
+    if (!sessionMonitorTimer) {
+      sessionMonitorTimer = window.setInterval(updateSessionMonitor, SESSION_MONITOR_INTERVAL_MS);
+    }
   };
 
   window.__CODEX_PLUS_CONTEXT_BADGE = {
     apply,
     observer,
+    composerStopGuard,
     setStatus(nextStatus) {
       statusText = normalizeText(nextStatus);
       apply();
@@ -206,6 +594,8 @@ function Get-CodexContextBadgePayload {
       apply();
     }
   };
+
+  window.__CODEX_PLUS_SESSION_MONITOR_STATE = () => readSessionMonitorState(document);
 
   window.addEventListener('codex-plus-usage-updated', apply);
   window.addEventListener('codex-plus-auto-continue-status', (event) => {
@@ -279,24 +669,39 @@ function Get-CodexContextBadgePayload {
     alert.setAttribute('role', 'alertdialog');
     alert.setAttribute('aria-label', 'Codex session monitor alert');
     const title = document.createElement('div');
-    title.textContent = detail.shell_error ? 'Shell error' : 'Session may have stopped early';
+    title.textContent = detail.composerStopGuard
+      ? 'Response may have stopped early'
+      : detail.shell_error ? 'Shell error' : 'Session may have stopped early';
     title.style.fontWeight = '700';
     const details = document.createElement('div');
-    details.textContent = [
-      detail.error_message ? 'Error: ' + String(detail.error_message) : '',
-      detail.error_code ? 'Code: ' + String(detail.error_code) : '',
-      'Project: ' + String(detail.project || 'unknown'),
-      'CWD: ' + String(detail.cwd || 'unknown'),
-      'Name: ' + String(detail.name || detail.session || 'unknown'),
-      'Session: ' + String(detail.session || 'unknown'),
-      'Turn: ' + String(detail.turn || 'unknown'),
-      'Path: ' + String(detail.path || 'unknown'),
-      'Last event: ' + String(detail.last_type || 'unknown'),
-      'Record: line ' + String(detail.record_line || '?') + ', ' + String(detail.record_type || 'unknown') + ', id ' + String(detail.record_id || 'unknown'),
-      'Record timestamp: ' + String(detail.record_timestamp || 'unknown'),
-      'Age: ' + String(detail.age_seconds || '?') + ' seconds',
-      'Triggered by: ' + String(detail.trigger || 'missing terminal event')
-    ].join('\n');
+    const responseInProgress = typeof detail.isResponseInProgress === 'boolean'
+      ? detail.isResponseInProgress
+      : detail.is_response_in_progress;
+    const activeFlags = Array.isArray(detail.activeFlags) ? detail.activeFlags : detail.active_flags;
+    details.textContent = detail.composerStopGuard
+      ? String(detail.message || 'The Stop button disappeared before Like/Dislike feedback controls appeared.')
+      : [
+        detail.error_message ? 'Error: ' + String(detail.error_message) : '',
+        detail.error_code ? 'Code: ' + String(detail.error_code) : '',
+        'Project: ' + String(detail.project || 'unknown'),
+        'CWD: ' + String(detail.cwd || 'unknown'),
+        'Name: ' + String(detail.name || detail.session || 'unknown'),
+        'Session: ' + String(detail.session || 'unknown'),
+        'Turn: ' + String(detail.turn || 'unknown'),
+        'Path: ' + String(detail.path || 'unknown'),
+        'Last event: ' + String(detail.last_type || 'unknown'),
+        'Record: line ' + String(detail.record_line || '?') + ', ' + String(detail.record_type || 'unknown') + ', id ' + String(detail.record_id || 'unknown'),
+        'Record timestamp: ' + String(detail.record_timestamp || 'unknown'),
+        'Age: ' + String(detail.age_seconds || '?') + ' seconds',
+        'Runtime state: ' + String(detail.runtime_state || 'unknown'),
+        'isResponseInProgress: ' + String(responseInProgress === true
+          ? true
+          : responseInProgress === false ? false : 'unknown'),
+        'Active flags: ' + (Array.isArray(activeFlags) && activeFlags.length
+          ? activeFlags.join(', ')
+          : 'none'),
+        'Triggered by: ' + String(detail.trigger || 'missing terminal event')
+      ].join('\n');
     details.style.whiteSpace = 'pre-wrap';
     details.style.marginTop = '6px';
     const dismiss = document.createElement('button');
@@ -336,9 +741,13 @@ function Get-CodexContextBadgePayload {
   });
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', start, { once: true });
+    document.addEventListener('DOMContentLoaded', () => {
+      start();
+      startComposerStopGuard();
+    }, { once: true });
   } else {
     start();
+    startComposerStopGuard();
   }
 })();
 '@

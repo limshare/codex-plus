@@ -25,7 +25,7 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
 - Track every agent-created window in a task-local cleanup record containing its `port`, matching `--user-data-dir`, manager key, and native window or renderer identity.
 - As soon as an agent-created window is no longer needed—and again during the final cleanup pass before completing the task—revalidate its recorded identity and close it gracefully. Close only windows created by the agent during the current task and absent from the pre-launch inventory.
 - Never close, restart, terminate, or replace a pre-existing or user-launched Codex window. If ownership or identity cannot be proven, leave the window open. If a fresh runtime load is required, launch another isolated agent window.
-- Close an eligible agent-created window through a graceful, identity-scoped window or renderer close request. If that request fails, leave the window open; do not escalate to `Stop-Process`, broad process termination, or manager termination.
+- Close an eligible agent-created window through a graceful, identity-scoped native close request. Record the browser PID, matching profile, port, and the real application HWND while the window is still visible; do not rely on a later `Get-CodexVisibleWindowHandles` call because a minimized window may return zero handles. Revalidate that the HWND belongs to the recorded browser PID/profile, restore it with `ShowWindow(hwnd, SW_RESTORE=9)`, then send `WM_SYSCOMMAND` with `SC_CLOSE=0xF060` (or `WM_CLOSE=0x0010`) to that exact HWND. If `MainWindowHandle` has become zero, use the recorded HWND; only fall back to a newly enumerated top-level handle when its process identity and application title are both verified. Wait for the profile-matching browser process and loopback port to disappear, and confirm no matching renderer remains. If the close request fails, retry once after restoring the window, then leave the window open and report it; never escalate to `Stop-Process`, broad process termination, or manager termination.
 - Never manually stop, kill, or replace any Codex Plus manager process. Do not use `Stop-Process`, task termination, service/process replacement, or an equivalent direct action against a shared or agent manager.
 - A normal launcher-triggered manager refresh is safe only with a runtime that does not use `KILL_ON_JOB_CLOSE` (diagnostic runtime `2026.09.10.2` or newer). The manager's Job Objects may terminate processes only after the manager has revalidated that the instance has no open window; closing a manager handle must leave live Plus windows running.
 - Before a safe refresh, record the active manager key/PID/generation, Plus browser PID, debug port, user-data-dir, and manager-specific health path (`manager-health.json` for shared or `manager-health.<manager-key>.json` for agent launches). Trigger the refresh through the normal Codex Plus launcher/registration path, never by terminating the manager directly.
@@ -44,7 +44,7 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
      ```
    - Launch through the repo-owned agent helper. It creates the new port/profile pair and returns JSON; do not scan the post-launch process list to guess the target:
      ```powershell
-     $launchJson = & powershell.exe -NoProfile -File (Join-Path $repoRoot 'tools\launch-codex-plus-agent.ps1')
+      $launchJson = & powershell.exe -NoProfile -File (Join-Path $repoRoot 'tools\launch-codex-plus-agent.ps1') -AgentTitle 'Thread title under test'
      $launch = ($launchJson | Select-Object -Last 1) | ConvertFrom-Json
      $requestedPort = [int]$launch.port
      $requestedProfile = [string]$launch.user_data_dir
@@ -54,12 +54,13 @@ This repo-local copy includes a Codex Plus method for attaching to an already-ru
      ```
    - After launching a fresh Plus window, wait 60 seconds before attaching to its debugger or inspecting its UI. This gives the isolated profile, manager registration, splash flow, and new renderer time to settle.
    - Do not launch raw ChatGPT.exe when the goal is to reproduce Codex Plus runtime behavior.
-   - The agent helper sets up the dedicated manager process, isolated profile, fresh debug port, manager registration, minimized startup, and watchdog flow used by Codex. User-launched windows remain on the shared manager/profile/port.
+    - The agent helper sets up the dedicated manager process, isolated profile, fresh debug port, manager registration, minimized startup, and watchdog flow used by Codex. User-launched windows remain on the shared manager/profile/port.
+    - Pass the originating thread title with `-AgentTitle`; the native window title uses it instead of generic `Codex`, and the taskbar icon keeps the user icon while adding a stable per-agent color dot shared by every window that agent opens. `CODEX_THREAD_TITLE` (then `CODEX_AGENT_TITLE`) is accepted as the helper fallback when the parameter is omitted.
    - Before launching, record the existing Codex Plus --remote-debugging-port and --user-data-dir pairs.
    - After launch, use only the returned port and profile. Never attach to a pre-existing window merely because it has a matching title or is reachable on another port.
    - If you updated a Codex payload or injected renderer behavior, do not inject the script into an already-open page; launch a fresh Plus window and verify the change there.
    - For installer, launcher, session-monitor, or other non-renderer runtime changes, do not launch another Plus window unless the user explicitly requests live verification. Never restart an existing window; record that existing windows retain the old loaded code and that the change will apply to the next fresh launch.
-   - When verification no longer needs an agent-isolated window, immediately revalidate its recorded identity and close it gracefully. Before reporting completion, perform a final cleanup pass for every agent-created window and leave every pre-existing or user-launched window open.
+   - When verification no longer needs an agent-isolated window, immediately revalidate its recorded identity and close it with the exact-HWND restore/`SC_CLOSE` procedure above. Before reporting completion, perform a final cleanup pass for every agent-created window and leave every pre-existing or user-launched window open.
    - A manager-only refresh does not require a new Plus window. Use the safe refresh procedure above, then verify manager health and process continuity without touching the existing renderer.
 3. Resolve the debug port only for the fresh agent-launched Codex instance.
    - Check the running `ChatGPT.exe` command line for `--remote-debugging-port=...`.
