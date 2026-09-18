@@ -680,10 +680,33 @@ function Get-CodexSidebarPagingPayload {
         flags.push(...Array.from(value));
       }
     };
+    const addDerived = (value) => {
+      if (!value || typeof value !== 'object') return;
+      // Newer Codex builds expose the facts below as booleans rather than as
+      // an activeFlags array. Derive flags only from explicit `true` values;
+      // unknown/null/false must never be presented as active.
+      if (value.inProgress === true || value.isResponseInProgress === true) {
+        flags.push('responseInProgress');
+      }
+      if (value.isStreaming === true || value.isConversationStreaming === true
+        || value.streaming === true) {
+        flags.push('streaming');
+      }
+      if (value.waitingOnUserInput === true || value.waitingForInput === true
+        || value.waitingForUserInput === true || value.needsInput === true
+        || value.requiresInput === true || value.requiresUserInput === true) {
+        flags.push('waitingOnUserInput');
+      }
+      if (value.hasUnreadTurn === true || value.unread === true
+        || Number(value.unreadCount) > 0) {
+        flags.push('unreadTurn');
+      }
+    };
     const visit = (value, depth = 0) => {
       if (!value || depth > 2 || typeof value !== 'object') return;
+      addDerived(value);
       for (const key of ['activeFlags', 'active_flags', 'flags']) add(value[key]);
-      for (const key of ['threadRuntimeStatus', 'statusState', 'runtimeStatus', 'status', 'evidence']) {
+      for (const key of ['threadRuntimeStatus', 'statusState', 'runtimeStatus', 'status', 'evidence', 'executionState', 'conversationState']) {
         if (value[key] && typeof value[key] === 'object') visit(value[key], depth + 1);
       }
     };

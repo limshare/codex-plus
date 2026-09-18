@@ -12,6 +12,7 @@ function Get-CodexContextBadgePayload {
   }
 
   const BADGE_HOST_ID = 'data-codex-plus-context-badge-host';
+  // User-facing shorthand: "sessionStateRow" means this live diagnostics row.
   const SESSION_MONITOR_ID = 'data-codex-plus-session-monitor-state';
   const SESSION_MONITOR_INTERVAL_MS = 1000;
   const TITLE_SELECTOR = [
@@ -161,19 +162,35 @@ function Get-CodexContextBadgePayload {
   function readSessionMonitorDisplayState(scopeDoc = document) {
     const managerState = window.__CODEX_PLUS_SIDEBAR_PAGING?.getSessionMonitorState?.() || null;
     const composerState = readComposerReactState(scopeDoc);
-    const activeFlags = Array.isArray(managerState?.activeFlags)
-      ? managerState.activeFlags
-      : (Array.isArray(composerState?.activeFlags) ? composerState.activeFlags : []);
+    const composerProgressKnown = typeof composerState?.isResponseInProgress === 'boolean';
+    const managerProgressKnown = typeof managerState?.executionInProgress === 'boolean'
+      || typeof managerState?.isResponseInProgress === 'boolean';
+    const managerProgress = managerState?.executionInProgress === true
+      || managerState?.isResponseInProgress === true;
+    const managerFlags = Array.isArray(managerState?.activeFlags) ? managerState.activeFlags : [];
+    const activeFlags = Array.from(new Set([
+      ...managerFlags.filter((flag) => !(composerProgressKnown
+        && normalizeText(flag).toLowerCase() === 'streaming'
+        && composerState.isResponseInProgress !== true)),
+      ...(Array.isArray(composerState?.activeFlags) ? composerState.activeFlags : []),
+      ...(composerState?.isResponseInProgress === true || (!composerProgressKnown && managerProgress)
+        ? ['responseInProgress'] : []),
+      ...(!composerProgressKnown && (managerState?.isStreaming === true || managerState?.isConversationStreaming === true)
+        ? ['streaming'] : [])
+    ].map(normalizeText).filter(Boolean)));
     return {
       isResponseInProgress: typeof composerState?.isResponseInProgress === 'boolean'
         ? composerState.isResponseInProgress
-        : (typeof managerState?.isResponseInProgress === 'boolean' ? managerState.isResponseInProgress : null),
+        : managerProgressKnown ? managerProgress : null,
       submitButtonMode: composerState?.submitButtonMode || '',
-      isConversationStreaming: typeof managerState?.isStreaming === 'boolean'
-        ? managerState.isStreaming
-        : (typeof managerState?.isConversationStreaming === 'boolean'
-          ? managerState.isConversationStreaming
-          : null),
+      isConversationStreaming: composerProgressKnown
+        ? (composerState.isResponseInProgress === true
+          && (managerState?.isStreaming === true || managerState?.isConversationStreaming === true))
+        : (typeof managerState?.isStreaming === 'boolean'
+          ? managerState.isStreaming
+          : (typeof managerState?.isConversationStreaming === 'boolean'
+            ? managerState.isConversationStreaming
+            : null)),
       activeFlags,
       executionInProgress: typeof managerState?.executionInProgress === 'boolean'
         ? managerState.executionInProgress
@@ -220,10 +237,15 @@ function Get-CodexContextBadgePayload {
     if (!scopeDoc) return;
     const root = findLiveComposerRoot(scopeDoc);
     const composerDock = findComposerDock(root);
-    const chatPane = composerDock || findChatPane(root);
+    const chatPane = composerDock || findChatPane(root)
+      || scopeDoc.querySelector('[class*="left-panel"]')
+      || scopeDoc.querySelector('.thread-scroll-container')
+      || scopeDoc.querySelector('[class*="home-main-content"]');
     let panel = scopeDoc.querySelector('[' + SESSION_MONITOR_ID + ']');
-    if (!root || !chatPane) {
-      panel?.remove();
+    if (!chatPane) {
+      // Composer remounts briefly during navigation and while a turn starts.
+      // Keep the last live row visible instead of deleting the diagnostic
+      // surface and making active flags appear to vanish.
       return;
     }
     if (!composerDock && getComputedStyle(chatPane).position === 'static') {
