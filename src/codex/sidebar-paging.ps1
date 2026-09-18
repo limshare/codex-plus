@@ -902,7 +902,12 @@ function Get-CodexSidebarPagingPayload {
   function getAppScopeFromSidebar() {
     const candidates = [
       ...Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-id]')),
-      ...Array.from(document.querySelectorAll('[data-app-action-sidebar-project-row]'))
+      ...Array.from(document.querySelectorAll('[data-app-action-sidebar-project-row]')),
+      // Collapsed sections unmount all rows, including on a new window's
+      // first render. The sidebar and its section controls still retain the
+      // app scope, so Recents must be able to discover it through them too.
+      ...Array.from(document.querySelectorAll(SIDEBAR_ROOT_SELECTOR)),
+      ...Array.from(document.querySelectorAll('[data-app-action-sidebar-section-toggle]'))
     ];
 
     for (const candidate of candidates) {
@@ -3294,6 +3299,48 @@ function Get-CodexSidebarPagingPayload {
     }, { capture: true, passive: true });
   }
 
+  let releaseRecentTasksGuard = null;
+  function preserveCollapsedTasksForNavigation() {
+    releaseRecentTasksGuard?.();
+    const toggle = findSidebarSectionToggle('tasks');
+    if (getSidebarSectionToggleExpanded(toggle) !== false) return;
+
+    let observer = null;
+    let timer = 0;
+    let lastClickedToggle = null;
+    const release = () => {
+      observer?.disconnect();
+      window.clearTimeout(timer);
+      document.removeEventListener('pointerdown', onIntent, true);
+      document.removeEventListener('keydown', onIntent, true);
+      if (releaseRecentTasksGuard === release) releaseRecentTasksGuard = null;
+    };
+    const onIntent = (event) => {
+      if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
+      const targetToggle = event.target?.closest?.('[data-app-action-sidebar-section-toggle]');
+      if (targetToggle && getSidebarSectionKeyForToggle(targetToggle) === 'tasks') release();
+    };
+    const keepCollapsed = () => {
+      const currentToggle = findSidebarSectionToggle('tasks');
+      if (getSidebarSectionToggleExpanded(currentToggle) !== true) {
+        lastClickedToggle = null;
+        return;
+      }
+      if (lastClickedToggle === currentToggle) return;
+      lastClickedToggle = currentToggle;
+      currentToggle.click();
+    };
+    observer = new MutationObserver(keepCollapsed);
+    observer.observe(document.querySelector(SIDEBAR_ROOT_SELECTOR) || document.body, {
+      subtree: true, childList: true, attributes: true,
+      attributeFilter: ['aria-expanded', 'data-app-action-sidebar-section-collapsed']
+    });
+    document.addEventListener('pointerdown', onIntent, true);
+    document.addEventListener('keydown', onIntent, true);
+    timer = window.setTimeout(release, THREAD_NAVIGATION_TIMEOUT_MS);
+    releaseRecentTasksGuard = release;
+  }
+
   async function navigateThreadThroughCodex(threadRow) {
     const threadId = normalizeThreadId(threadRow?.getAttribute('data-codex-plus-thread-id'));
     if (!threadId) return false;
@@ -3307,9 +3354,14 @@ function Get-CodexSidebarPagingPayload {
     const sourceProjectId = threadRow.getAttribute(SOURCE_PROJECT_ID_ATTR) || '';
     const sourceProjectRow = findProjectRowById(sourceProjectId);
     const sourceProjectWasClosed = Boolean(
-      sourceProjectRow
-      && sourceProjectRow.getAttribute('aria-expanded') !== 'true'
-      && sourceProjectRow.getAttribute('data-app-action-sidebar-project-collapsed') !== 'false'
+      sourceProjectId
+      && (
+        !sourceProjectRow
+        || (
+          sourceProjectRow.getAttribute('aria-expanded') !== 'true'
+          && sourceProjectRow.getAttribute('data-app-action-sidebar-project-collapsed') !== 'false'
+        )
+      )
     );
     const projectsToggle = getProjectsSectionToggle();
     const projectsSectionWasClosed = Boolean(
@@ -3325,6 +3377,9 @@ function Get-CodexSidebarPagingPayload {
     if (!manager) return false;
 
     try {
+      // Native active-task effects can expand Tasks during hydration as well
+      // as routing. Keep the user's collapsed state throughout both phases.
+      preserveCollapsedTasksForNavigation();
       await hydrateThreadForNavigation(manager, threadId);
       syntheticNavigationReveal = { threadId, expiresAt: Date.now() + THREAD_NAVIGATION_TIMEOUT_MS };
       routerNavigator.push('/local/' + threadId);
@@ -3800,8 +3855,13 @@ function Get-CodexSidebarPagingPayload {
     let collapseClicks = 0;
     let previousExpanded = false;
     let lastClickedProjectRow = null;
-    const stabilize = () => {
-      if (!projectClosedSuppressedThreadIds.has(normalizedProjectId)) return;
+    let observer = null;
+
+    const checkAndCollapse = () => {
+      if (!projectClosedSuppressedThreadIds.has(normalizedProjectId)) {
+        observer?.disconnect();
+        return;
+      }
       syncProjectThreadVisibility();
       const projectRow = findProjectRowById(normalizedProjectId);
       if (projectRow) {
@@ -3819,9 +3879,34 @@ function Get-CodexSidebarPagingPayload {
         }
         previousExpanded = expanded;
       }
-      attempts += 1;
-      if (attempts < 800) window.setTimeout(stabilize, 50);
     };
+
+    const stabilize = () => {
+      if (!projectClosedSuppressedThreadIds.has(normalizedProjectId)) return;
+      checkAndCollapse();
+      attempts += 1;
+      if (attempts < 800) {
+        window.setTimeout(stabilize, 50);
+      } else {
+        observer?.disconnect();
+      }
+    };
+
+    try {
+      observer = new MutationObserver(() => {
+        checkAndCollapse();
+      });
+      const sidebarRoot = document.querySelector(SIDEBAR_ROOT_SELECTOR) || document.body;
+      if (sidebarRoot) {
+        observer.observe(sidebarRoot, {
+          attributes: true,
+          attributeFilter: ['aria-expanded', 'data-app-action-sidebar-project-collapsed', 'data-app-action-sidebar-project-id'],
+          subtree: true
+        });
+      }
+    } catch {}
+
+    checkAndCollapse();
     window.setTimeout(stabilize, 0);
   }
 
@@ -3832,8 +3917,16 @@ function Get-CodexSidebarPagingPayload {
     let collapseClicks = 0;
     let previousExpanded = false;
     let lastClickedToggle = null;
-    const stabilize = () => {
-      if (!projectsSectionExpansionSuppressed) return;
+    let observer = null;
+
+    const checkAndCollapse = () => {
+      if (!projectsSectionExpansionSuppressed) {
+        if (observer) {
+          observer.disconnect();
+          observer = null;
+        }
+        return;
+      }
       syncProjectThreadVisibility();
       const projectsToggle = getProjectsSectionToggle();
       if (projectsToggle) {
@@ -3850,9 +3943,41 @@ function Get-CodexSidebarPagingPayload {
         }
         previousExpanded = expanded;
       }
-      attempts += 1;
-      if (attempts < 800) window.setTimeout(stabilize, 50);
     };
+
+    const stabilize = () => {
+      if (!projectsSectionExpansionSuppressed) {
+        if (observer) {
+          observer.disconnect();
+          observer = null;
+        }
+        return;
+      }
+      checkAndCollapse();
+      attempts += 1;
+      if (attempts < 800) {
+        window.setTimeout(stabilize, 50);
+      } else if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+    };
+
+    try {
+      observer = new MutationObserver(() => {
+        checkAndCollapse();
+      });
+      const sidebarRoot = document.querySelector(SIDEBAR_ROOT_SELECTOR) || document.body;
+      if (sidebarRoot) {
+        observer.observe(sidebarRoot, {
+          attributes: true,
+          attributeFilter: ['aria-expanded', 'data-app-action-sidebar-section-collapsed'],
+          subtree: true
+        });
+      }
+    } catch {}
+
+    checkAndCollapse();
     window.setTimeout(stabilize, 0);
   }
 
@@ -3862,12 +3987,38 @@ function Get-CodexSidebarPagingPayload {
       const style = document.createElement('style');
       style.id = styleId;
       style.textContent = [
+        // Paging can retain native rows after React collapses a section.
+        // Its persisted collapsed state must still hide those mounted lists.
+        '[data-app-action-sidebar-section][data-app-action-sidebar-section-collapsed="true"] [role="list"],',
         '[' + PROJECT_THREADS_HIDDEN_ATTR + '] [data-app-action-sidebar-project-list-id],',
         '[' + PROJECT_THREADS_HIDDEN_ATTR + '] > div:has([data-app-action-sidebar-project-list-id]),',
+        '[' + PROJECT_THREADS_HIDDEN_ATTR + '] > div:not(:has([data-app-action-sidebar-project-row])),',
+        '[' + PROJECT_THREADS_HIDDEN_ATTR + '] > div.contents:not(:has([data-app-action-sidebar-project-row])),',
+        '[' + PROJECT_THREADS_HIDDEN_ATTR + '] [role="list"],',
+        '[' + PROJECT_THREADS_HIDDEN_ATTR + '] [data-app-action-sidebar-thread-id],',
         'html[' + PROJECTS_SECTION_COLLAPSED_ATTR + '] [data-app-action-sidebar-project-list-id],',
+        'html[' + PROJECTS_SECTION_COLLAPSED_ATTR + '] section[data-app-action-sidebar-section-heading="Projects"] > div > div:not(.group\\/nav-section-title):not(:first-child),',
+        'html[' + PROJECTS_SECTION_COLLAPSED_ATTR + '] section[data-app-action-sidebar-section-heading="Projects"] [data-sidebar-project-container-id],',
+        'html[' + PROJECTS_SECTION_COLLAPSED_ATTR + '] section[data-app-action-sidebar-section-heading="Projects"] [data-app-action-sidebar-project-row],',
+        'html[' + PROJECTS_SECTION_COLLAPSED_ATTR + '] section[data-app-action-sidebar-section-heading="Projects"] [role="list"],',
         '[' + PROJECTS_LIST_HIDDEN_ATTR + '] {',
         '  display: none !important;',
         '  visibility: hidden !important;',
+        '  height: 0 !important;',
+        '  max-height: 0 !important;',
+        '  overflow: hidden !important;',
+        '  opacity: 0 !important;',
+        '  pointer-events: none !important;',
+        '}',
+        'html[' + PROJECTS_SECTION_COLLAPSED_ATTR + '] section[data-app-action-sidebar-section-heading="Projects"] .icon-disclosure,',
+        'html[' + PROJECTS_SECTION_COLLAPSED_ATTR + '] section[data-app-action-sidebar-section-heading="Projects"] * {',
+        '  transition: none !important;',
+        '  animation: none !important;',
+        '}',
+        '[' + PROJECT_THREADS_HIDDEN_ATTR + '],',
+        '[' + PROJECT_THREADS_HIDDEN_ATTR + '] * {',
+        '  transition: none !important;',
+        '  animation: none !important;',
         '}'
       ].join('\n');
       (document.head || document.documentElement).appendChild(style);
