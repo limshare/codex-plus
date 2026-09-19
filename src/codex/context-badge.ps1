@@ -27,21 +27,18 @@ function Get-CodexContextBadgePayload {
   const PLAN_PANEL_SELECTOR = '[role="tabpanel"][aria-label="Plan"][data-tab-id="plan"]';
   const COMPOSER_ROOT_SELECTOR = '[data-codex-composer-root]';
   const COMPOSER_EDITOR_SELECTOR = 'div.ProseMirror[data-codex-composer="true"], div.ProseMirror, textarea, [contenteditable="true"]';
-  const COMPOSER_STOP_BUTTON_SELECTOR = [
-    COMPOSER_ROOT_SELECTOR + ' button[aria-label*="stop" i]',
-    COMPOSER_ROOT_SELECTOR + ' button[aria-label*="cancel" i]',
-    COMPOSER_ROOT_SELECTOR + ' button[aria-label*="interrupt" i]',
-    COMPOSER_ROOT_SELECTOR + ' button[data-testid*="stop" i]'
-  ].join(',');
+  const COMPOSER_FEEDBACK_GRACE_MS = 3000;
   let statusText = '';
 
-  const composerStopGuard = {
+  const composerResponseGuard = {
     observer: null,
     discoveryObserver: null,
     observedRoot: null,
-    stopVisible: false,
+    threadId: '',
+    responseInProgress: false,
     alertRaised: false,
-    checkQueued: false
+    checkQueued: false,
+    feedbackTimer: null
   };
 
   function normalizeText(text) {
@@ -319,15 +316,6 @@ function Get-CodexContextBadgePayload {
     if (panel.textContent !== nextText) panel.textContent = nextText;
   }
 
-  // UI-only completion guard. The session-file monitor below is deliberately
-  // kept intact for future reuse; this path only watches the composer Stop
-  // control and the Like/Dislike controls rendered under the latest reply.
-  function getComposerStopButton(scopeDoc = document) {
-    const root = findLiveComposerRoot(scopeDoc);
-    if (!root) return null;
-    return root.querySelector(COMPOSER_STOP_BUTTON_SELECTOR);
-  }
-
   function classifyFeedbackButton(button) {
     if (!button || button.closest('[data-codex-plus-session-alert]')) return '';
     const label = normalizeText([
@@ -354,36 +342,64 @@ function Get-CodexContextBadgePayload {
     return like && dislike ? { like, dislike } : null;
   }
 
-  function raiseComposerStopAlert() {
+  function raiseComposerResponseAlert() {
     window.dispatchEvent(new CustomEvent('codex-plus-session-alert', {
       detail: {
-        composerStopGuard: true,
-        message: 'The composer Stop button disappeared, but the latest assistant message has no Like/Dislike controls.',
-        trigger: 'Composer Stop disappeared without the Like/Dislike feedback buttons appearing.'
+        composerResponseGuard: true,
+        message: 'isResponseInProgress became false, but the latest assistant message has no Like/Dislike controls.',
+        trigger: 'isResponseInProgress changed from true to false without the Like/Dislike feedback controls appearing.'
       }
     }));
   }
 
-  function checkComposerStopGuard() {
-    composerStopGuard.checkQueued = false;
-    const stopButton = getComposerStopButton(document);
-    if (stopButton) {
-      composerStopGuard.stopVisible = true;
-      composerStopGuard.alertRaised = false;
+  function checkComposerResponseGuard() {
+    composerResponseGuard.checkQueued = false;
+    const composerState = readComposerReactState(document);
+    if (!composerState?.known) return;
+    const currentThreadId = normalizeThreadId(composerState.threadId || composerState.conversationId);
+    if (composerResponseGuard.threadId && currentThreadId
+      && composerResponseGuard.threadId !== currentThreadId) {
+      if (composerResponseGuard.feedbackTimer) {
+        window.clearTimeout(composerResponseGuard.feedbackTimer);
+        composerResponseGuard.feedbackTimer = null;
+      }
+      composerResponseGuard.threadId = currentThreadId;
+      composerResponseGuard.responseInProgress = false;
+      composerResponseGuard.alertRaised = false;
       return;
     }
-    if (!composerStopGuard.stopVisible) return;
-    composerStopGuard.stopVisible = false;
-    if (!findLatestFeedbackPair(document) && !composerStopGuard.alertRaised) {
-      composerStopGuard.alertRaised = true;
-      raiseComposerStopAlert();
+    if (currentThreadId) composerResponseGuard.threadId = currentThreadId;
+    if (composerState.isResponseInProgress === true) {
+      if (composerResponseGuard.feedbackTimer) {
+        window.clearTimeout(composerResponseGuard.feedbackTimer);
+        composerResponseGuard.feedbackTimer = null;
+      }
+      composerResponseGuard.responseInProgress = true;
+      composerResponseGuard.alertRaised = false;
+      return;
     }
+    if (composerState.isResponseInProgress !== false || !composerResponseGuard.responseInProgress) return;
+    composerResponseGuard.responseInProgress = false;
+    if (composerResponseGuard.feedbackTimer || composerResponseGuard.alertRaised) return;
+    // The response state settles before the assistant message's feedback
+    // controls mount. Give the latest reply time to render before alerting.
+    composerResponseGuard.feedbackTimer = window.setTimeout(() => {
+      composerResponseGuard.feedbackTimer = null;
+      const settledState = readComposerReactState(document);
+      if (settledState?.isResponseInProgress !== false) return;
+      const settledThreadId = normalizeThreadId(settledState.threadId || settledState.conversationId);
+      if (!settledThreadId || settledThreadId !== composerResponseGuard.threadId) return;
+      if (!findLatestFeedbackPair(document) && !composerResponseGuard.alertRaised) {
+        composerResponseGuard.alertRaised = true;
+        raiseComposerResponseAlert();
+      }
+    }, COMPOSER_FEEDBACK_GRACE_MS);
   }
 
-  function queueComposerStopGuardCheck() {
-    if (composerStopGuard.checkQueued) return;
-    composerStopGuard.checkQueued = true;
-    const run = () => checkComposerStopGuard();
+  function queueComposerResponseGuardCheck() {
+    if (composerResponseGuard.checkQueued) return;
+    composerResponseGuard.checkQueued = true;
+    const run = () => checkComposerResponseGuard();
     if (typeof window.requestAnimationFrame === 'function') {
       window.requestAnimationFrame(run);
     } else {
@@ -391,35 +407,35 @@ function Get-CodexContextBadgePayload {
     }
   }
 
-  function bindComposerStopGuard() {
+  function bindComposerResponseGuard() {
     const root = findLiveComposerRoot(document);
-    if (!root || composerStopGuard.observedRoot === root) {
-      queueComposerStopGuardCheck();
+    if (!root || composerResponseGuard.observedRoot === root) {
+      queueComposerResponseGuardCheck();
       return;
     }
-    composerStopGuard.observer?.disconnect();
-    composerStopGuard.observedRoot = root;
-    composerStopGuard.observer = new MutationObserver((records) => {
+    composerResponseGuard.observer?.disconnect();
+    composerResponseGuard.observedRoot = root;
+    composerResponseGuard.observer = new MutationObserver((records) => {
       if (records.some((record) => record.type === 'childList' || record.type === 'attributes')) {
-        queueComposerStopGuardCheck();
+        queueComposerResponseGuardCheck();
       }
     });
-    composerStopGuard.observer.observe(root, {
+    composerResponseGuard.observer.observe(root, {
       attributes: true,
       attributeFilter: ['aria-label', 'data-state', 'disabled'],
       childList: true,
       subtree: true
     });
-    queueComposerStopGuardCheck();
+    queueComposerResponseGuardCheck();
   }
 
-  function startComposerStopGuard() {
-    bindComposerStopGuard();
-    if (composerStopGuard.discoveryObserver || !document.documentElement) return;
-    composerStopGuard.discoveryObserver = new MutationObserver((records) => {
-      if (records.some((record) => record.type === 'childList')) bindComposerStopGuard();
+  function startComposerResponseGuard() {
+    bindComposerResponseGuard();
+    if (composerResponseGuard.discoveryObserver || !document.documentElement) return;
+    composerResponseGuard.discoveryObserver = new MutationObserver((records) => {
+      if (records.some((record) => record.type === 'childList')) bindComposerResponseGuard();
     });
-    composerStopGuard.discoveryObserver.observe(document.documentElement, {
+    composerResponseGuard.discoveryObserver.observe(document.documentElement, {
       childList: true,
       subtree: true
     });
@@ -529,6 +545,7 @@ function Get-CodexContextBadgePayload {
     }).filter(Boolean)]) {
       ensureSessionMonitor(scopeDoc);
     }
+    checkComposerResponseGuard();
   };
   const schedule = () => {
     if (pending || applying) return;
@@ -606,7 +623,7 @@ function Get-CodexContextBadgePayload {
   window.__CODEX_PLUS_CONTEXT_BADGE = {
     apply,
     observer,
-    composerStopGuard,
+    composerResponseGuard,
     setStatus(nextStatus) {
       statusText = normalizeText(nextStatus);
       apply();
@@ -691,7 +708,7 @@ function Get-CodexContextBadgePayload {
     alert.setAttribute('role', 'alertdialog');
     alert.setAttribute('aria-label', 'Codex session monitor alert');
     const title = document.createElement('div');
-    title.textContent = detail.composerStopGuard
+    title.textContent = detail.composerResponseGuard
       ? 'Response may have stopped early'
       : detail.shell_error ? 'Shell error' : 'Session may have stopped early';
     title.style.fontWeight = '700';
@@ -700,8 +717,8 @@ function Get-CodexContextBadgePayload {
       ? detail.isResponseInProgress
       : detail.is_response_in_progress;
     const activeFlags = Array.isArray(detail.activeFlags) ? detail.activeFlags : detail.active_flags;
-    details.textContent = detail.composerStopGuard
-      ? String(detail.message || 'The Stop button disappeared before Like/Dislike feedback controls appeared.')
+    details.textContent = detail.composerResponseGuard
+      ? String(detail.message || 'isResponseInProgress became false before Like/Dislike feedback controls appeared.')
       : [
         detail.error_message ? 'Error: ' + String(detail.error_message) : '',
         detail.error_code ? 'Code: ' + String(detail.error_code) : '',
@@ -765,11 +782,9 @@ function Get-CodexContextBadgePayload {
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
       start();
-      startComposerStopGuard();
     }, { once: true });
   } else {
     start();
-    startComposerStopGuard();
   }
 })();
 '@

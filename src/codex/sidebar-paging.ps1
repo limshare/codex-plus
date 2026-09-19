@@ -51,6 +51,7 @@ function Get-CodexSidebarPagingPayload {
   const NATIVE_TIMESTAMP_ELEMENT_ATTR = 'data-codex-plus-native-timestamp';
   const PROJECT_WINDOW_MARKER = 'data-codex-plus-project-window';
   const THREAD_UNREAD_INDICATOR_ATTR = 'data-codex-plus-thread-unread-indicator';
+  const TASKBAR_BADGE_UPDATE_ATTR = 'data-codex-plus-taskbar-badge-update';
   const THREAD_NEEDS_INPUT_INDICATOR_ATTR = 'data-codex-plus-thread-needs-input-indicator';
   const THREAD_NEEDS_INPUT_ATTR = 'data-codex-plus-thread-needs-input';
   const THREAD_UPDATED_ATTR = 'data-codex-plus-thread-updated-ms';
@@ -101,6 +102,25 @@ function Get-CodexSidebarPagingPayload {
   const LIVE_CATALOG_FORCE_REFRESH_MS = 5000;
   const PAGE_START_TIME = Number(window.performance?.timeOrigin || Date.now());
   const nativeThreadUnreadStateCache = new Set();
+  let taskbarBadgeUpdateScheduled = false;
+
+  function updateCodexTaskbarBadge() {
+    taskbarBadgeUpdateScheduled = false;
+    const badgeApi = navigator;
+    if (!badgeApi || typeof badgeApi.setAppBadge !== 'function') return;
+    const unreadRows = document.querySelectorAll('[data-codex-plus-thread-unread="true"]');
+    const unreadCount = unreadRows.length;
+    const promise = unreadCount > 0
+      ? badgeApi.setAppBadge(Math.min(unreadCount, 99))
+      : (typeof badgeApi.clearAppBadge === 'function' ? badgeApi.clearAppBadge() : null);
+    if (promise?.catch) promise.catch(() => {});
+  }
+
+  function scheduleCodexTaskbarBadgeUpdate() {
+    if (taskbarBadgeUpdateScheduled) return;
+    taskbarBadgeUpdateScheduled = true;
+    window.requestAnimationFrame?.(updateCodexTaskbarBadge) || window.setTimeout(updateCodexTaskbarBadge, 0);
+  }
   const nativeThreadWorkingCache = new Set();
   const projectClosedSuppressedThreadIds = new Set();
   const projectsSectionSuppressedThreadIds = new Set();
@@ -427,10 +447,13 @@ function Get-CodexSidebarPagingPayload {
     if (spec.key === 'tasks') {
       const nativeTasksList = Array.from(document.querySelectorAll('[role="list"]')).find((list) => {
         if (list.hasAttribute(SYNTHETIC_LIST_ATTR)) return false;
-        const rows = getSidebarRows(list);
-        if (!normalizeText(list.getAttribute('aria-label'))
-          && rows.length > 0
-          && !rows.some((row) => getProjectIdForRow(row))) return true;
+        const parentSection = list.closest('[data-app-action-sidebar-section]');
+        if (parentSection) {
+          const toggle = parentSection.querySelector('[data-app-action-sidebar-section-toggle]');
+          const sectionKey = getSidebarSectionKeyForToggle(toggle);
+          if (sectionKey === 'tasks') return true;
+          if (sectionKey === 'pinned' || sectionKey === 'projects') return false;
+        }
         const shellText = normalizeText(list.parentElement?.parentElement?.innerText || '');
         return shellText.startsWith('Tasks ')
           || shellText.startsWith('Tasks\n');
@@ -2617,7 +2640,10 @@ function Get-CodexSidebarPagingPayload {
     if (unreadIndicator) unreadIndicator.remove();
 
     const button = getSyntheticThreadButton(row);
-    if (!button) return;
+    if (!button) {
+      scheduleCodexTaskbarBadgeUpdate();
+      return;
+    }
     removeSyntheticWorkingIndicatorsForNeedsInput(row);
     const next = positionSyntheticNeedsInputIndicator(createThreadNeedsInputIndicator());
     if (existing) {
@@ -2673,6 +2699,7 @@ function Get-CodexSidebarPagingPayload {
         nativeThreadUnreadStateCache.delete(threadId);
       }
       syncThreadTimestampVisibility(row);
+      scheduleCodexTaskbarBadgeUpdate();
       return;
     }
     const cachedUnread = Boolean(threadId && nativeThreadUnreadStateCache.has(threadId));
@@ -2681,6 +2708,7 @@ function Get-CodexSidebarPagingPayload {
     if (!hasUnread) {
       if (existing) existing.remove();
       syncThreadTimestampVisibility(row);
+      scheduleCodexTaskbarBadgeUpdate();
       return;
     }
 
@@ -2689,6 +2717,7 @@ function Get-CodexSidebarPagingPayload {
     // replacing it on every refresh causes the dot to visibly flicker.
     if (existing && hasUnread) {
       syncThreadTimestampVisibility(row);
+      scheduleCodexTaskbarBadgeUpdate();
       return;
     }
 
@@ -2716,6 +2745,7 @@ function Get-CodexSidebarPagingPayload {
       button.appendChild(next);
     }
     syncThreadTimestampVisibility(row);
+    scheduleCodexTaskbarBadgeUpdate();
   }
 
   function syncThreadTimestampVisibility(row) {
