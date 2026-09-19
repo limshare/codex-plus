@@ -101,14 +101,14 @@
                   {
                       "path":  "src/codex/activity-onboarding-hider.ps1",
                       "target":  "src/codex/activity-onboarding-hider.ps1",
-                      "size":  945,
-                      "sha256":  "455aa8a734ac488c1d3a51a22c6f9147785951272a654b18965969a43d844b8f"
+                      "size":  4884,
+                      "sha256":  "37eb0439606ef9a0b38b3deec19593c3f522cad7671fc149e938071b8361cf8e"
                   },
                   {
                       "path":  "src/codex/context-badge.ps1",
                       "target":  "src/codex/context-badge.ps1",
-                      "size":  30182,
-                      "sha256":  "19b4f3684b964069a67b122628bafc1d7022ab099d1c596aaf9df90649fcb77b"
+                      "size":  31704,
+                      "sha256":  "11b33ec9113e650cebdcfd5fe57f6468b676c88ad7b43ad62d0902fb8d9b4f4a"
                   },
                   {
                       "path":  "src/codex/split-model-effort-selector.ps1",
@@ -125,8 +125,8 @@
                   {
                       "path":  "src/codex/sidebar-paging.ps1",
                       "target":  "src/codex/sidebar-paging.ps1",
-                      "size":  231656,
-                      "sha256":  "ec76bba08064796e4935546e00f51b55105192eadc9c8e701aac6aca8dbfc19c"
+                      "size":  238964,
+                      "sha256":  "482c6edd6354e47067ff55967c556c84566a1e2abd5ee0a2bd46dd2869b4b882"
                   },
                   {
                       "path":  "src/codex/auto-continue.ps1",
