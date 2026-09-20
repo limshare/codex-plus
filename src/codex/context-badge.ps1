@@ -364,7 +364,10 @@ function Get-CodexContextBadgePayload {
         turn: composerState?.turnId || composerState?.turn_id || '',
         runtime_state: displayState.source,
         isResponseInProgress: displayState.isResponseInProgress,
-        activeFlags
+        activeFlags,
+        executionInProgress: displayState.executionInProgress,
+        isConversationStreaming: displayState.isConversationStreaming,
+        submitButtonMode: displayState.submitButtonMode
       }
     }));
   }
@@ -831,11 +834,29 @@ function Get-CodexContextBadgePayload {
           : 'none'),
         'Triggered by: ' + String(detail.trigger || 'missing terminal event')
       ].filter(Boolean);
+    const composerStatusRows = [
+      'Project: ' + String(detail.project || 'unknown'),
+      'Name: ' + String(detail.name || detail.session || 'unknown'),
+      'Session: ' + String(detail.session || 'unknown'),
+      'Runtime state: ' + String(detail.runtime_state || 'unknown'),
+      'isResponseInProgress: ' + String(responseInProgress === true
+        ? true
+        : responseInProgress === false ? false : 'unknown'),
+      'submitButtonMode: ' + JSON.stringify(detail.submitButtonMode || 'unknown'),
+      'isConversationStreaming: ' + String(typeof detail.isConversationStreaming === 'boolean'
+        ? detail.isConversationStreaming : 'unknown'),
+      'executionInProgress: ' + String(typeof detail.executionInProgress === 'boolean'
+        ? detail.executionInProgress : 'unknown'),
+      'Active flags: ' + (Array.isArray(activeFlags) && activeFlags.length
+        ? activeFlags.join(', ')
+        : 'none'),
+      'Triggered by: ' + String(detail.trigger || 'missing terminal event')
+    ];
     details.textContent = detail.composerResponseGuard
       ? [
         String(detail.message || 'isResponseInProgress became false before Like/Dislike feedback controls appeared.'),
         '',
-        ...statusRows
+        ...composerStatusRows
       ].join('\n')
       : statusRows.join('\n');
     details.style.whiteSpace = 'pre-wrap';
