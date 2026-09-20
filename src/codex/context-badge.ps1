@@ -2,10 +2,18 @@ function Get-CodexContextBadgePayload {
     @'
 (function () {
   const usageStatusStyle = document.createElement('style');
-  usageStatusStyle.textContent = 'section[role="status"]:has(button[aria-label="Usage details"]){display:none!important}';
+  usageStatusStyle.textContent = 'section[role="status"]:has(button[aria-label="Usage details"]){display:none!important}@keyframes codex-plus-preload-spin{to{transform:rotate(360deg)}}';
   (document.head || document.documentElement).appendChild(usageStatusStyle);
 
   const BADGE_ID = 'data-codex-plus-context-badge';
+  const NEW_WINDOW_BUTTON_SELECTOR = '[data-codex-plus-shared-window-button]';
+  const WINDOW_CONTROL_SELECTOR = [
+    'button[aria-label="Minimize"]',
+    'button[aria-label="Maximize"]',
+    'button[aria-label="Restore"]',
+    'button[aria-label="Close"]',
+    '[data-window-control]'
+  ].join(',');
 
   if (window.__CODEX_PLUS_CONTEXT_BADGE && window.__CODEX_PLUS_CONTEXT_BADGE.observer) {
     return;
@@ -343,11 +351,20 @@ function Get-CodexContextBadgePayload {
   }
 
   function raiseComposerResponseAlert() {
+    const displayState = readSessionMonitorDisplayState(document);
+    const composerState = readComposerReactState(document);
+    const activeFlags = Array.isArray(displayState.activeFlags) ? displayState.activeFlags : [];
     window.dispatchEvent(new CustomEvent('codex-plus-session-alert', {
       detail: {
         composerResponseGuard: true,
         message: 'isResponseInProgress became false, but the latest assistant message has no Like/Dislike controls.',
-        trigger: 'isResponseInProgress changed from true to false without the Like/Dislike feedback controls appearing.'
+        trigger: 'isResponseInProgress changed from true to false without the Like/Dislike feedback controls appearing.',
+        project: normalizeText(document.querySelector(TITLE_SELECTOR)?.textContent || ''),
+        session: composerState?.threadId || composerState?.conversationId || '',
+        turn: composerState?.turnId || composerState?.turn_id || '',
+        runtime_state: displayState.source,
+        isResponseInProgress: displayState.isResponseInProgress,
+        activeFlags
       }
     }));
   }
@@ -481,6 +498,42 @@ function Get-CodexContextBadgePayload {
     return '';
   }
 
+  function positionBadge(scopeDoc, badge) {
+    if (!badge) return;
+    const newWindow = scopeDoc.querySelector(NEW_WINDOW_BUTTON_SELECTOR);
+    const newWindowRect = newWindow?.getBoundingClientRect();
+    // Native window buttons are outside the renderer DOM. Use the actual
+    // New window position and reserve only their narrow right-side area.
+    badge.style.position = 'fixed';
+    const viewportWidth = Math.max(scopeDoc.defaultView?.innerWidth || 0, scopeDoc.documentElement?.clientWidth || 1);
+    const controlsLeft = viewportWidth - 100;
+    const gapStart = Number.isFinite(newWindowRect?.right) ? newWindowRect.right : viewportWidth * 0.3;
+    const center = gapStart + Math.max(0, controlsLeft - gapStart) / 2;
+    badge.style.setProperty('inset', '12px auto auto auto', 'important');
+    badge.style.setProperty('inset-inline-start', center + 'px', 'important');
+    badge.style.setProperty('inset-inline-end', 'auto', 'important');
+    badge.style.setProperty('transform', 'translateX(-50%)', 'important');
+  }
+
+  function getBadgeAvailableWidth(scopeDoc) {
+    const viewportWidth = Math.max(scopeDoc.defaultView?.innerWidth || 0, scopeDoc.documentElement?.clientWidth || 1);
+    const newWindow = scopeDoc.querySelector(NEW_WINDOW_BUTTON_SELECTOR);
+    const newWindowRight = newWindow?.getBoundingClientRect().right;
+    const gapStart = Number.isFinite(newWindowRight) ? newWindowRight : viewportWidth * 0.3;
+    return Math.max(0, viewportWidth - 100 - gapStart - 24);
+  }
+
+  function fitBadgeText(scopeDoc, badge, fullText) {
+    const withoutPassed = fullText.replace(/,\s*\d{1,3}% passed/gi, '');
+    const withoutResets = withoutPassed.replace(/\s*(?:[·-]|,)+\s*resets\s+(?:in|now)[^|]*/gi, '');
+    const candidates = [fullText, withoutPassed, withoutResets];
+    const availableWidth = getBadgeAvailableWidth(scopeDoc);
+    for (const candidate of candidates) {
+      badge.textContent = candidate;
+      if (badge.scrollWidth <= availableWidth || candidate === withoutResets) return;
+    }
+  }
+
   function ensureBadge(scopeDoc) {
     if (!scopeDoc) return;
 
@@ -506,8 +559,9 @@ function Get-CodexContextBadgePayload {
       badge.style.whiteSpace = 'nowrap';
       badge.style.display = 'inline-flex';
       badge.style.width = 'max-content';
-      badge.style.maxWidth = 'calc(100vw - 240px)';
+      badge.style.maxWidth = 'none';
       badge.style.overflow = 'visible';
+      badge.style.textOverflow = 'clip';
       badge.style.font = '600 13px/1.2 system-ui, sans-serif';
       badge.style.color = '#9ca3af';
     }
@@ -530,9 +584,44 @@ function Get-CodexContextBadgePayload {
       statusText,
       usage || percent
     ].filter(Boolean).join(' '));
-    if (badge.textContent !== nextText) {
-      badge.textContent = nextText;
+    if (/^-\s*Preloading\b/i.test(statusText)) {
+      badge.replaceChildren();
+      const spinner = scopeDoc.createElement('span');
+      spinner.setAttribute('aria-hidden', 'true');
+      const preloadCount = statusText.match(/\b(\d+)\s+threads?\b/i)?.[1] || '';
+      spinner.style.display = 'inline-block';
+      spinner.style.width = '16px';
+      spinner.style.height = '16px';
+      spinner.style.lineHeight = '16px';
+      spinner.style.textAlign = 'center';
+      spinner.style.border = '2px solid currentColor';
+      spinner.style.borderTopColor = 'transparent';
+      spinner.style.borderRadius = '50%';
+      spinner.style.animation = 'codex-plus-preload-spin .8s linear infinite';
+      spinner.style.marginInlineEnd = '6px';
+      const count = scopeDoc.createElement('span');
+      count.textContent = preloadCount;
+      count.setAttribute('aria-hidden', 'true');
+      count.style.marginInlineEnd = '8px';
+      const restText = stripBidiMarks([
+        title ? 'Plus (' + title + ')' : 'Plus',
+        usage || percent
+      ].filter(Boolean).join(' '));
+      const rest = scopeDoc.createElement('span');
+      rest.textContent = restText;
+      badge.append(spinner, count, rest);
+      badge.setAttribute('role', 'status');
+      badge.setAttribute('aria-label', [statusText, restText].filter(Boolean).join(' '));
+    } else {
+      fitBadgeText(scopeDoc, badge, nextText);
+      badge.removeAttribute('role');
+      badge.removeAttribute('aria-label');
     }
+    positionBadge(scopeDoc, badge);
+    // The application menubar and the Plus New window control are mounted by
+    // separate render passes. Re-measure once after both have settled so the
+    // fallback position cannot become the persistent position.
+    window.setTimeout(() => positionBadge(scopeDoc, badge), 250);
   }
 
   let pending = false;
@@ -560,6 +649,8 @@ function Get-CodexContextBadgePayload {
     TOOLTIP_TRIGGER_SELECTOR,
     TITLE_SELECTOR,
     '.app-header-tint',
+    NEW_WINDOW_BUTTON_SELECTOR,
+    WINDOW_CONTROL_SELECTOR,
     'iframe'
   ].join(',');
 
@@ -579,6 +670,7 @@ function Get-CodexContextBadgePayload {
   const observer = new MutationObserver((records) => {
     if (records.some(mutationTouchesBadgeSource)) schedule();
   });
+  window.addEventListener('resize', schedule, { passive: true });
   const observe = () => {
     if (observing || !document.documentElement) return;
     observer.observe(document.documentElement, {
@@ -717,9 +809,7 @@ function Get-CodexContextBadgePayload {
       ? detail.isResponseInProgress
       : detail.is_response_in_progress;
     const activeFlags = Array.isArray(detail.activeFlags) ? detail.activeFlags : detail.active_flags;
-    details.textContent = detail.composerResponseGuard
-      ? String(detail.message || 'isResponseInProgress became false before Like/Dislike feedback controls appeared.')
-      : [
+    const statusRows = [
         detail.error_message ? 'Error: ' + String(detail.error_message) : '',
         detail.error_code ? 'Code: ' + String(detail.error_code) : '',
         'Project: ' + String(detail.project || 'unknown'),
@@ -740,7 +830,14 @@ function Get-CodexContextBadgePayload {
           ? activeFlags.join(', ')
           : 'none'),
         'Triggered by: ' + String(detail.trigger || 'missing terminal event')
-      ].join('\n');
+      ].filter(Boolean);
+    details.textContent = detail.composerResponseGuard
+      ? [
+        String(detail.message || 'isResponseInProgress became false before Like/Dislike feedback controls appeared.'),
+        '',
+        ...statusRows
+      ].join('\n')
+      : statusRows.join('\n');
     details.style.whiteSpace = 'pre-wrap';
     details.style.marginTop = '6px';
     const dismiss = document.createElement('button');

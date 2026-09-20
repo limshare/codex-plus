@@ -2518,9 +2518,16 @@ function Get-CodexSidebarPagingPayload {
 
   function getNativeThreadUnreadState(row) {
     const statusState = getReactThreadStatusState(row);
-    if (!statusState || typeof statusState.type !== 'string') return null;
-    if (statusState.unread === undefined && statusState.unreadCount === undefined) return null;
-    return Boolean(statusState.unread || Number(statusState.unreadCount || 0) > 0);
+    if (statusState && typeof statusState.type === 'string'
+      && (statusState.unread !== undefined || statusState.unreadCount !== undefined)) {
+      return Boolean(statusState.unread || Number(statusState.unreadCount || 0) > 0);
+    }
+
+    // Projects can render the unread dot before (or without) exposing the
+    // matching React status props. The rendered native row is still the
+    // source of truth in that case, and Recents must mirror what the user
+    // can already see there.
+    return getThreadUnreadIndicator(row) ? true : null;
   }
 
   function createThreadUnreadIndicator() {
@@ -2537,7 +2544,10 @@ function Get-CodexSidebarPagingPayload {
     icon.className = 'icon-xs relative scale-50';
     const dot = document.createElement('span');
     dot.className = 'absolute inset-0 rounded-full';
-    dot.style.backgroundColor = 'var(--vscode-textLink-foreground)';
+    // The native project row provides this token in some Codex surfaces, but
+    // synthetic Recents can render outside that theme scope. Keep the dot
+    // visible even when the custom property is unavailable.
+    dot.style.backgroundColor = 'var(--vscode-textLink-foreground, #3794ff)';
     icon.appendChild(dot);
     status.appendChild(icon);
     slot.appendChild(status);
@@ -2664,7 +2674,7 @@ function Get-CodexSidebarPagingPayload {
     syncThreadTimestampVisibility(row);
   }
 
-  function syncThreadUnreadIndicator(row, nativeRow, liveRecord) {
+  function syncThreadUnreadIndicator(row, nativeRow, liveRecord, entryUnread) {
     if (!row) return;
 
     const existing = row.querySelector('[' + THREAD_UNREAD_INDICATOR_ATTR + ']');
@@ -2674,10 +2684,15 @@ function Get-CodexSidebarPagingPayload {
     const liveUnread = liveUnreadKnown
       ? Boolean(liveRecord?.hasUnreadTurn || Number(liveRecord?.unreadCount || 0) > 0)
       : null;
+    const catalogUnread = typeof entryUnread === 'boolean' ? entryUnread : null;
     // The live conversation catalog is the current source of truth. The native
     // sidebar row can briefly retain an old unread flag while Codex reconciles
     // the opened thread, which otherwise makes the dot flicker back on.
-    const authoritativeUnread = liveUnread !== null ? liveUnread : nativeUnread;
+    const authoritativeUnread = catalogUnread !== null
+      ? catalogUnread
+      : liveUnread !== null
+        ? liveUnread
+        : nativeUnread;
     if (threadId && nativeUnread !== null) {
       if (nativeUnread) {
         nativeThreadUnreadStateCache.add(threadId);
@@ -3309,6 +3324,10 @@ function Get-CodexSidebarPagingPayload {
       }).finally(() => {
         startupThreadPreloadActiveIds.delete(threadId);
         syncStartupThreadPreloadIndicators();
+        const remainingToLoad = startupThreadPreloadActiveIds.size;
+        if (remainingToLoad > 0) {
+          window.__CODEX_PLUS_CONTEXT_BADGE?.setStatus('- Preloading ' + remainingToLoad + ' threads');
+        }
       });
       startupThreadPreloadPromises.set(threadId, preload);
       await preload;
@@ -5302,7 +5321,8 @@ function Get-CodexSidebarPagingPayload {
       syncThreadUnreadIndicator(
         row,
         nativeRowsByThreadId.get(threadId) || null,
-        getLiveThreadRecordById(catalog, threadId)
+        getLiveThreadRecordById(catalog, threadId),
+        entry.unread
       );
       syncThreadNeedsInputIndicator(
         row,
@@ -5418,6 +5438,7 @@ function Get-CodexSidebarPagingPayload {
         projectId: normalizeText(projectGroup?.projectId),
         branch: normalizeText(record.branch || record.branchName || record.gitBranch || projectGroup?.branch || projectGroup?.branchName),
         needsInput,
+        unread: isUnread,
         kind,
         lastModifiedMs,
         sourceListLabel: kind === 'project' ? ('Scheduled tasks in ' + projectTitle) : 'Tasks',

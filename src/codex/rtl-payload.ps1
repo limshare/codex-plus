@@ -233,6 +233,17 @@ function Get-CodexPlusPayload {
       '  padding-inline-start: 1.5rem !important;',
       '  padding-inline-end: 0 !important;',
       '}',
+      '[data-codex-rtl-fix="rtl"] ol,',
+      '[data-codex-rtl-fix="rtl"] ul {',
+      '  direction: rtl !important;',
+      '  text-align: right !important;',
+      '  list-style-position: outside !important;',
+      '}',
+      '[data-codex-rtl-fix="rtl"] li {',
+      '  direction: rtl !important;',
+      '  text-align: right !important;',
+      '  unicode-bidi: plaintext !important;',
+      '}',
       '[' + REQUEST_CARD_DIRECTION_ATTRIBUTE + '="rtl"] {',
       '  direction: rtl !important;',
       '  text-align: start !important;',
@@ -246,6 +257,12 @@ function Get-CodexPlusPayload {
       '}',
       '[class*="bg-token-input-validation-error-background"]:has(.text-xs.font-semibold) {',
       '  display: none !important;',
+      '}',
+      '[data-markdown-image-preview-trigger="true"],',
+      '[data-markdown-image-preview-trigger="true"] img,',
+      '[role="dialog"][aria-label="Image preview"] [data-testid="image-preview-dismiss-area"],',
+      '[role="dialog"][aria-label="Image preview"] img {',
+      '  background-color: #fff !important;',
       '}'
     ].join('\n');
     if (!style.isConnected) document.head.appendChild(style);
@@ -507,14 +524,22 @@ function Get-CodexPlusPayload {
     for (const composer of document.querySelectorAll(COMPOSER_SELECTOR)) {
       const isDirectComposer = composer.matches('div.ProseMirror') || composer.matches('textarea') || composer.hasAttribute('contenteditable');
       if (!isDirectComposer && shouldSkipElement(composer)) continue;
-      if (composer.getAttribute('dir') !== 'auto') {
-        composer.setAttribute('dir', 'auto');
+      const composerText = composer.matches('textarea') || composer.matches('input')
+        ? composer.value || ''
+        : composer.innerText || composer.textContent || '';
+      const composerDirection = classifyDirection(composerText);
+      const direction = composerDirection === 'rtl' || composerDirection === 'ltr'
+        ? composerDirection
+        : 'auto';
+      if (composer.getAttribute('dir') !== direction) {
+        composer.setAttribute('dir', direction);
       }
       if (composer.getAttribute('data-codex-rtl-fix') !== 'composer') {
         composer.setAttribute('data-codex-rtl-fix', 'composer');
       }
-      if (composer.style.textAlign !== 'start') {
-        composer.style.textAlign = 'start';
+      const textAlign = direction === 'rtl' ? 'right' : direction === 'ltr' ? 'left' : 'start';
+      if (composer.style.textAlign !== textAlign) {
+        composer.style.textAlign = textAlign;
       }
       if (composer.style.unicodeBidi !== 'plaintext') {
         composer.style.unicodeBidi = 'plaintext';

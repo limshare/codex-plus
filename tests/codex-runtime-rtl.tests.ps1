@@ -257,6 +257,7 @@ Assert-True ($sidebarPayload.Contains('THREAD_UNREAD_INDICATOR_ATTR')) 'Sidebar 
 Assert-True ($sidebarPayload.Contains('syncThreadUnreadIndicator')) 'Sidebar payload should mirror unread indicators from matching native thread rows.'
 Assert-True ($sidebarPayload.Contains('positionSyntheticStatusIndicator')) 'Synthetic status indicators should stay out of the title flex row so timestamps keep a shared edge.'
 Assert-True ($sidebarPayload.Contains("indicator.style.position = 'absolute'")) 'Synthetic unread indicators should be absolutely positioned at the row edge.'
+Assert-True ($sidebarPayload.Contains("var(--vscode-textLink-foreground, #3794ff)")) 'Synthetic unread dots should remain visible when the Codex theme token is unavailable.'
 Assert-True ($sidebarPayload.Contains('positionNativeThreadStatusSlot')) 'Native status slots should not reserve flex width beside thread timestamps.'
 Assert-True ($sidebarPayload.Contains('conversation.hasUnreadTurn !== undefined')) 'Synthetic unread state should honor an explicit live read state.'
 Assert-True ($sidebarPayload.Contains('conversation.unreadCount !== undefined')) 'Synthetic unread state should honor an explicit live unread count.'
@@ -662,24 +663,25 @@ Assert-Equal '1.Codex' (Get-CodexDesiredWindowTitle -Ordinal 1) 'Desired taskbar
 Assert-Equal 'codex-plus' (Get-CodexDesiredWindowTitle -ProjectName 'codex-plus') 'The first project window should initially use only the project name.'
 Assert-Equal '2.codex-plus' (Get-CodexDesiredWindowTitle -Ordinal 2 -ProjectName 'codex-plus') 'Project windows should use the project name after the unique ordinal.'
 Assert-Equal '1.Agent thread' (Get-CodexDesiredWindowTitle -Ordinal 1 -AgentTitle 'Agent thread') 'Agent windows should use the originating thread title instead of generic Codex text.'
-Assert-Equal '2.Agent thread · codex-plus' (Get-CodexDesiredWindowTitle -Ordinal 2 -ProjectName 'codex-plus' -AgentTitle 'Agent thread') 'Agent project windows should retain both the thread and project labels.'
+$middleDot = [char]0x00B7
+Assert-Equal ('2.Agent thread {0} codex-plus' -f $middleDot) (Get-CodexDesiredWindowTitle -Ordinal 2 -ProjectName 'codex-plus' -AgentTitle 'Agent thread') 'Agent project windows should retain both the thread and project labels.'
 $fixedNow = [DateTimeOffset]::Parse('2026-07-31T00:00:00Z')
 $sixDayReset = $fixedNow.AddDays(6).ToUnixTimeSeconds()
 $hourReset = $fixedNow.AddHours(3).AddMinutes(20).ToUnixTimeSeconds()
 $minuteReset = $fixedNow.AddMinutes(12).AddSeconds(10).ToUnixTimeSeconds()
 $sevenDayReset = $fixedNow.AddDays(7).ToUnixTimeSeconds()
-Assert-Equal 'Plus Codex - 67% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $sevenDayReset -Now $fixedNow) 'Primary title should show usage, reset countdown, and elapsed time after the reset countdown.'
-Assert-Equal 'Plus Codex - 67% used · resets in 4 days, 50% passed' (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $sevenDayReset -Now $fixedNow.AddDays(3.5)) 'Primary title should show elapsed time at the midpoint of the seven-day window.'
-Assert-Equal 'Plus Codex - 67% used · resets in 6 days, 14% passed' (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $sixDayReset -Now $fixedNow) 'Primary title should calculate elapsed time from a seven-day window start.'
-Assert-Equal 'Plus Codex - 67% used · resets in 4 hours, 98% passed' (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $hourReset -Now $fixedNow) 'Primary title should show hours when the reset is less than a day away.'
-Assert-Equal 'Plus Codex - 67% used · resets in 13 minutes, 99% passed' (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $minuteReset -Now $fixedNow) 'Primary title should round elapsed time down before the reset boundary.'
-Assert-Equal 'Plus Codex - 67% used · resets now, 100% passed' (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $minuteReset -Now $fixedNow.AddMinutes(13.5)) 'Primary title should clamp elapsed time at the reset boundary.'
+Assert-Equal ('Plus Codex - 67% used {0} resets in 7 days, 0% passed' -f $middleDot) (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $sevenDayReset -Now $fixedNow) 'Primary title should show usage, reset countdown, and elapsed time after the reset countdown.'
+Assert-Equal ('Plus Codex - 67% used {0} resets in 4 days, 50% passed' -f $middleDot) (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $sevenDayReset -Now $fixedNow.AddDays(3.5)) 'Primary title should show elapsed time at the midpoint of the seven-day window.'
+Assert-Equal ('Plus Codex - 67% used {0} resets in 6 days, 14% passed' -f $middleDot) (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $sixDayReset -Now $fixedNow) 'Primary title should calculate elapsed time from a seven-day window start.'
+Assert-Equal ('Plus Codex - 67% used {0} resets in 4 hours, 98% passed' -f $middleDot) (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $hourReset -Now $fixedNow) 'Primary title should show hours when the reset is less than a day away.'
+Assert-Equal ('Plus Codex - 67% used {0} resets in 13 minutes, 99% passed' -f $middleDot) (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $minuteReset -Now $fixedNow) 'Primary title should round elapsed time down before the reset boundary.'
+Assert-Equal ('Plus Codex - 67% used {0} resets now, 100% passed' -f $middleDot) (Format-CodexUsageWindowTitle -UsedPercent 67 -ResetsAt $minuteReset -Now $fixedNow.AddMinutes(13.5)) 'Primary title should clamp elapsed time at the reset boundary.'
 $fiveHourReset = $fixedNow.AddHours(5).ToUnixTimeSeconds()
-Assert-Equal 'Plus Codex - 20% used · resets in 3 hours, 50% passed' (Format-CodexUsageWindowTitle -UsedPercent 20 -ResetsAt $fiveHourReset -WindowMinutes 300 -Now $fixedNow.AddHours(2.5)) 'Five-hour title should calculate elapsed time from its actual window duration.'
+Assert-Equal ('Plus Codex - 20% used {0} resets in 3 hours, 50% passed' -f $middleDot) (Format-CodexUsageWindowTitle -UsedPercent 20 -ResetsAt $fiveHourReset -WindowMinutes 300 -Now $fixedNow.AddHours(2.5)) 'Five-hour title should calculate elapsed time from its actual window duration.'
 $weeklyWindow = [pscustomobject]@{ used_percent = 32; window_minutes = 10080; resets_at = $sevenDayReset }
 $fiveHourWindow = [pscustomobject]@{ used_percent = 5; window_minutes = 300; resets_at = $fiveHourReset }
-Assert-Equal 'Plus Codex - 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -Now $fixedNow) 'Weekly-only mode should preserve the original single-window title.'
-Assert-Equal 'Plus Codex - 5h: 5% used · resets in 5 hours, 0% passed | Weekly: 32% used · resets in 7 days, 0% passed' (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -SecondaryWindow $fiveHourWindow -Now $fixedNow) 'Five-hour mode should show both windows in duration order even when the API order is reversed.'
+Assert-Equal ('Plus Codex - 32% used {0} resets in 7 days, 0% passed' -f $middleDot) (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -Now $fixedNow) 'Weekly-only mode should preserve the original single-window title.'
+Assert-Equal ('Plus Codex - 5h: 5% used {0} resets in 5 hours, 0% passed | Weekly: 32% used {0} resets in 7 days, 0% passed' -f $middleDot, $middleDot) (Format-CodexUsageWindowsTitle -PrimaryWindow $weeklyWindow -SecondaryWindow $fiveHourWindow -Now $fixedNow) 'Five-hour mode should show both windows in duration order even when the API order is reversed.'
 
 $script:MockCodexProcesses = @(
     [pscustomobject]@{
@@ -1313,6 +1315,11 @@ Assert-True ($sidebarPagingPayload.Contains('activityAge < USER_ACTIVITY_SETTLE_
 Assert-True ($sidebarPagingPayload.Contains('if (threadNavigationState)')) 'Sidebar reconciliation should wait until an in-progress thread navigation has rendered.'
 Assert-True ($sidebarPagingPayload.Contains('SIDEBAR_NAVIGATION_REFRESH_RETRY_MS')) 'Deferred sidebar reconciliation should retry after navigation without blocking the conversation render.'
 Assert-True ($sidebarPagingPayload.Contains('authoritativeUnread')) 'Synthetic unread state should prefer the current native or live read state over stale indicators.'
+Assert-True ($sidebarPagingPayload.Contains('const catalogUnread = typeof entryUnread === ''boolean'' ? entryUnread : null;')) 'Synthetic Recents should retain the unread decision made while building each live catalog entry.'
+Assert-True ($sidebarPagingPayload.Contains('catalogUnread !== null')) 'Synthetic Recents should prefer the entry unread decision when syncing its indicator.'
+Assert-True ($sidebarPagingPayload.Contains('unread: isUnread')) 'Recent thread entries should carry unread state into row synchronization.'
+Assert-True ($sidebarPagingPayload.Contains('getLiveThreadRecordById(catalog, threadId),')) 'Synthetic Recents should resolve the live record before passing entry state to its indicator synchronizer.'
+Assert-True ($sidebarPagingPayload.Contains('entry.unread')) 'Synthetic Recents should pass the entry unread state to its indicator synchronizer.'
 Assert-True ($sidebarPagingPayload.Contains('unreadStateKnown')) 'Live thread records should preserve whether unread state was explicitly reported.'
 Assert-True ($sidebarPagingPayload.Contains('if (authoritativeUnread === false)')) 'Synthetic unread indicators should be removed when the source thread is explicitly read.'
 Assert-True ($sidebarPagingPayload.Contains('getWorkingThreadIds')) 'Synthetic Threads should collect working native thread ids from React state.'
@@ -1374,7 +1381,7 @@ Assert-True ($sidebarPagingPayload.Contains('stale hasUnreadTurn=true')) 'Synthe
 Assert-True ($sidebarPagingPayload.Contains('subscribeToLiveThreadBindings')) 'Synthetic unread state should subscribe to Codex live thread binding changes.'
 Assert-True ($sidebarPagingPayload.Contains('store.sub')) 'Synthetic unread state should use Codex store subscriptions for cross-view updates.'
 Assert-True ($sidebarPagingPayload.Contains('requestSidebarRefresh = schedule')) 'Codex live thread changes should schedule a synthetic sidebar refresh.'
-Assert-True ($sidebarPagingPayload.Contains('var(--vscode-textLink-foreground)')) 'Synthetic unread indicators should use Codex''s blue unread color.'
+Assert-True ($sidebarPagingPayload.Contains('var(--vscode-textLink-foreground, #3794ff)')) 'Synthetic unread indicators should use Codex''s blue unread color with a visible fallback.'
 Assert-True ($sidebarPagingPayload.Contains('absolute right-0 top-0')) 'Synthetic unread indicators should use the native right-side status slot.'
 Assert-True ($sidebarPagingPayload.Contains("indicator.style.right = '12px'")) 'Synthetic unread and working indicators should align with native Pinned status slots.'
 Assert-True ($sidebarPagingPayload.Contains('keepSyntheticUnreadIndicatorVisible')) 'Synthetic unread indicators should remain visible while hovering a thread.'
@@ -1457,6 +1464,9 @@ Assert-True (-not $newChatPayload.Contains('createPersistentUtilityBarSnapshot')
 Assert-True ($newChatPayload.Contains('stylePersistentUtilityBar')) 'Persistent composer rows should normalize their detached surface styling.'
 Assert-True ($newChatPayload.Contains('function styleComposerUtilityBarSurface')) 'Native and persistent composer rows should share one utility-bar surface style contract.'
 Assert-True ($newChatPayload.Contains('function styleComposerUtilityBarRow')) 'Native and persistent composer rows should share the in-chat row geometry.'
+Assert-True ($newChatPayload.Contains('IMAGE_PREVIEW_STYLE_ID')) 'Composer image previews should have a dedicated style marker.'
+Assert-True ($newChatPayload.Contains('[data-codex-composer-root] img { background-color: #fff !important; }')) 'Composer image previews should use a white background.'
+Assert-True ($newChatPayload.Contains('[data-codex-composer-root] :has(> img)')) 'The image preview tile wrapper should use the same white background.'
 Assert-True ($newChatPayload.Contains("surface.style.backgroundImage = 'none'")) 'Composer utility bars should not inherit a stale theme background image.'
 Assert-True ($newChatPayload.Contains("surface.style.boxSizing = 'border-box'")) 'Composer utility bars should keep their shared surface geometry stable.'
 Assert-True ($newChatPayload.Contains("row.style.padding = '8px 16px'")) 'Blank-chat utility rows should use the same padding as persistent in-chat rows.'
@@ -1512,6 +1522,7 @@ Assert-True ($newChatPayload.Contains("layoutRoot.style.border = '0px'")) 'Compo
 Assert-True ($newChatPayload.Contains("layoutBody.style.borderRadius = '0px'")) 'Composer surface should have square corners.'
 Assert-True ($newChatPayload.Contains("layoutBody.style.boxShadow = 'none'")) 'Composer surface should not draw a border between the utility row and composer.'
 Assert-True ($newChatPayload.Contains("layoutRoot.style.gap = '0px'")) 'Composer utility row and input should touch without a layout gap.'
+Assert-True ($newChatPayload.Contains("surface.style.gap = '0px'")) 'Composer content host should not insert an outer gap between the utility row and composer body.'
 Assert-True ($newChatPayload.Contains('styleComposerUtilityBarRow(bar)')) 'Persistent composer rows should match the rounded top of the blank-chat composer.'
 Assert-True ($newChatPayload.Contains('PERSISTENT_UTILITY_BAR_BACKGROUND')) 'Persistent composer rows should use an explicit solid surface background.'
 Assert-True ($newChatPayload.Contains("bar.style.opacity = '1'")) 'Persistent composer rows should remain fully opaque.'
@@ -2083,6 +2094,8 @@ Assert-True ($rtlPayload.Contains('version: RTL_PAYLOAD_VERSION')) 'RTL payload 
 Assert-True ($rtlPayload.Contains('existingEngine.stop?.()')) 'RTL payload should stop a stale engine before installing its replacement.'
 Assert-True (-not $rtlPayload.Contains('replaceChild(fragment')) 'RTL payload should preserve original text nodes.'
 Assert-True ($rtlPayload.Contains('data-codex-rtl-table-direction')) 'RTL payload should flip RTL table column order.'
+Assert-True ($rtlPayload.Contains('[data-markdown-image-preview-trigger="true"] img')) 'Chat markdown image previews should have a dedicated white background.'
+Assert-True ($rtlPayload.Contains('[role="dialog"][aria-label="Image preview"] [data-testid="image-preview-dismiss-area"]')) 'Opened image previews should paint their canvas white.'
 Assert-True (-not $rtlPayload.Contains('codex-plus-rtl-settings-v1')) 'RTL payload should not persist removed widget settings.'
 Assert-True (-not $rtlPayload.Contains('codex-plus-rtl-widget')) 'RTL payload should not create the removed settings widget.'
 Assert-True (-not $rtlPayload.Contains('Digit2')) 'RTL payload should not override Persian Shift+2 input.'

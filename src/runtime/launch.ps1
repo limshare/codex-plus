@@ -466,7 +466,7 @@ function Format-CodexUsageWindowDetail {
     $elapsedPercent = [Math]::Floor(($elapsedSeconds / $windowDuration) * 100)
     $remaining = $resetAt - $Now
     if ($remaining.TotalSeconds -le 0) {
-        return ('{0}% used · resets now, {1}% passed' -f $UsedPercent.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture), $elapsedPercent)
+        return ('{0}% used {1} resets now, {2}% passed' -f $UsedPercent.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture), [char]0x00B7, $elapsedPercent)
     }
 
     if ($remaining.TotalDays -ge 1) {
@@ -480,8 +480,9 @@ function Format-CodexUsageWindowDetail {
         $unit = if ($value -eq 1) { 'minute' } else { 'minutes' }
     }
 
-    return ('{0}% used · resets in {1} {2}, {3}% passed' -f
+    return ('{0}% used {1} resets in {2} {3}, {4}% passed' -f
         $UsedPercent.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture),
+        [char]0x00B7,
         $value,
         $unit,
         $elapsedPercent)
@@ -1407,7 +1408,7 @@ function Get-CodexDesiredWindowTitle {
 
     if ($agentLabel) {
         if (-not [string]::IsNullOrWhiteSpace($ProjectName)) {
-            $agentLabel = "$agentLabel · $ProjectName"
+            $agentLabel = '{0} {1} {2}' -f $agentLabel, [char]0x00B7, $ProjectName
         }
         if ($Ordinal -gt 0) {
             return "$Ordinal.$agentLabel"

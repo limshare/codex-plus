@@ -25,6 +25,7 @@ function Get-CodexNewChatButtonPayload {
   const NATIVE_UTILITY_BAR_SCOPE_ATTR = 'data-codex-plus-native-composer-geometry';
   const NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID = 'codex-plus-native-composer-bootstrap-style';
   const NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR = 'data-codex-plus-native-composer-bootstrap-ready';
+  const IMAGE_PREVIEW_STYLE_ID = 'codex-plus-composer-image-preview-style';
   const HOME_COMPOSER_DOCK_ATTR = 'data-codex-plus-home-composer-dock';
   const RESTORE_TIMEOUT_MS = 15000;
   const PROJECT_CONFIRMATION_STABLE_MS = 5000;
@@ -286,6 +287,21 @@ function Get-CodexNewChatButtonPayload {
       || null;
   }
 
+  function ensureComposerImagePreviewStyle() {
+    if (document.getElementById(IMAGE_PREVIEW_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = IMAGE_PREVIEW_STYLE_ID;
+    style.textContent = [
+      // Composer image attachments can be transparent, but the native preview
+      // surface is dark in the current theme. Keep the image and its immediate
+      // tile wrapper white without changing images elsewhere in the app.
+      '[data-codex-composer-root] img { background-color: #fff !important; }',
+      '[data-codex-composer-root] :has(> img) { background-color: #fff !important; }',
+      '[data-codex-composer-root] :has(> picture) { background-color: #fff !important; }'
+    ].join('\n');
+    (document.head || document.documentElement)?.appendChild(style);
+  }
+
   function findComposerContentHost(root) {
     if (!isElement(root)) return null;
     return Array.from(root.children)
@@ -452,6 +468,11 @@ function Get-CodexNewChatButtonPayload {
     styleComposerUtilityBarRow(bar);
     bar.style.opacity = '1';
     bar.style.backdropFilter = 'none';
+    // The detached row sits directly against the composer body when a chat
+    // already has content. Do not let native margin utilities create a
+    // visible seam between the context row and the composer.
+    bar.style.marginTop = '0px';
+    bar.style.marginBottom = '0px';
   }
 
   function ensureNativeUtilityBarStyle(root) {
@@ -546,6 +567,8 @@ function Get-CodexNewChatButtonPayload {
   function styleFlatComposerSurface(root) {
     if (!isElement(root)) return;
 
+    ensureComposerImagePreviewStyle();
+
     // The native composer keeps its visible surface on the layout body rather
     // than on the root marker. Keep the utility row and composer as one flat
     // surface by removing the rounded corners and inter-row outline while
@@ -568,6 +591,10 @@ function Get-CodexNewChatButtonPayload {
         || surface.querySelector('[' + PERSISTENT_UTILITY_BAR_ATTR + ']'));
       surface.style.borderRadius = containsUtilityHeader ? '32px 32px 0px 0px' : '0px';
       surface.style.overflow = 'visible';
+      // The native content host is a flex column with a default gap-2. Its
+      // utility row and composer body are one surface, so that outer gap must
+      // be removed as well as the inner layout gap below.
+      surface.style.gap = '0px';
       surface.style.transition = 'none';
     }
     if (layoutRoot) {
@@ -593,7 +620,7 @@ function Get-CodexNewChatButtonPayload {
     const bar = document.createElement('div');
     bar.setAttribute(PERSISTENT_UTILITY_BAR_ATTR, 'true');
     bar.setAttribute('aria-label', 'Composer context');
-    bar.className = 'z-0 relative -mb-2 flex min-w-0 items-center gap-1 rounded-t-3xl border border-b-0 border-token-border bg-token-main-surface-secondary px-4 py-2 text-base text-token-text-tertiary';
+    bar.className = 'z-0 relative flex min-w-0 items-center gap-1 rounded-t-3xl border border-b-0 border-token-border bg-token-main-surface-secondary px-4 py-2 text-base text-token-text-tertiary';
     stylePersistentUtilityBar(bar);
     const project = document.createElement('button');
     project.type = 'button';
