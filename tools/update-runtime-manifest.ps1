@@ -10,7 +10,7 @@ $files = @(
     'src/shared/logging.ps1', 'src/shared/prompting.ps1', 'src/shared/asar.ps1', 'src/codex/rtl-shared.ps1',
     'src/codex/detection.ps1', 'src/codex/new-chat-button.ps1', 'src/codex/new-window-button.ps1',
     'src/codex/rtl-payload.ps1', 'src/codex/rtl-payload-Plan.ps1', 'src/codex/payload-bundle.ps1',
-    'src/codex/activity-onboarding-hider.ps1', 'src/codex/context-badge.ps1', 'src/codex/split-model-effort-selector.ps1',
+    'src/codex/activity-onboarding-hider.ps1', 'src/codex/open-elsewhere-hider.ps1', 'src/codex/context-badge.ps1', 'src/codex/split-model-effort-selector.ps1',
     'src/codex/project-selector-guard.ps1', 'src/codex/sidebar-paging.ps1', 'src/codex/auto-continue.ps1',
     'src/runtime/state.ps1', 'src/runtime/agent-language.ps1', 'src/runtime/files.ps1', 'src/runtime/launch.ps1',
     'src/runtime/patching.ps1', 'src/runtime/updater.ps1', 'src/ui/menu.ps1'

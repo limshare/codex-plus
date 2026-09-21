@@ -53,6 +53,7 @@ function Install-CodexPlusRuntimeFiles {
         'src/codex/rtl-payload-Plan.ps1',
         'src/codex/payload-bundle.ps1',
         'src/codex/activity-onboarding-hider.ps1',
+        'src/codex/open-elsewhere-hider.ps1',
         'src/codex/context-badge.ps1',
         'src/codex/split-model-effort-selector.ps1',
         'src/codex/project-selector-guard.ps1',

@@ -5,12 +5,12 @@
                   {
                       "path":  "patch.ps1",
                       "target":  "patch.ps1",
-                      "size":  2684,
-                      "sha256":  "92dee404f99728068f211cd990840faff8a4013ee64fff90bbf75ff979eb5a34"
+                      "size":  2726,
+                      "sha256":  "0153dd83d2ea154570de1156417afe35a7abe56c4bf38ea2d8d9701a4c7b1ac2"
                   },
                   {
                       "path":  "src/runtime/ChatGPT Codex Plus Manager.exe",
-                      "target":  "src/runtime/manager-host/2026.09.16.3/ChatGPT Codex Plus Manager.exe",
+                      "target":  "src/runtime/manager-host/2026.09.21.1/ChatGPT Codex Plus Manager.exe",
                       "size":  25600,
                       "sha256":  "e7fea272da65af9cd7f1cae0e43e92e4dad40f1edd2549979a7610fd812dd611"
                   },
@@ -84,7 +84,7 @@
                       "path":  "src/codex/rtl-payload.ps1",
                       "target":  "src/codex/rtl-payload.ps1",
                       "size":  33719,
-                      "sha256":  "591ce58f8bf298fafd9c2b315cafdc604bc90844606ac8d081a3480bf3930742"
+                      "sha256":  "ef2a34df7aac8b6fdaf623991e0897e60cfb44bc5f32d612dd1cc91d01ae3c29"
                   },
                   {
                       "path":  "src/codex/rtl-payload-Plan.ps1",
@@ -95,8 +95,8 @@
                   {
                       "path":  "src/codex/payload-bundle.ps1",
                       "target":  "src/codex/payload-bundle.ps1",
-                      "size":  500,
-                      "sha256":  "838995e437fdb0809e389b9a699803f8af3870b783063f67034386943594d2e7"
+                      "size":  543,
+                      "sha256":  "20f9ce7002d926bfba586dbc2653198ca07ce81d293eb055603f8ec95a599472"
                   },
                   {
                       "path":  "src/codex/activity-onboarding-hider.ps1",
@@ -105,10 +105,16 @@
                       "sha256":  "37eb0439606ef9a0b38b3deec19593c3f522cad7671fc149e938071b8361cf8e"
                   },
                   {
+                      "path":  "src/codex/open-elsewhere-hider.ps1",
+                      "target":  "src/codex/open-elsewhere-hider.ps1",
+                      "size":  4677,
+                      "sha256":  "5555405db5560174034f22205125d2a214f4f6a3834967befb1f587090130947"
+                  },
+                  {
                       "path":  "src/codex/context-badge.ps1",
                       "target":  "src/codex/context-badge.ps1",
-                      "size":  37863,
-                      "sha256":  "d2f7c40336ffcb23b12f3db116eec1ae333a44a44eb856b6e9d3c5d117480d98"
+                      "size":  52827,
+                      "sha256":  "c014682355bd3a3dfefdb8f3c6a7658ab7d22fe63d16b2d8b4dc1ce395e95285"
                   },
                   {
                       "path":  "src/codex/split-model-effort-selector.ps1",
@@ -125,8 +131,8 @@
                   {
                       "path":  "src/codex/sidebar-paging.ps1",
                       "target":  "src/codex/sidebar-paging.ps1",
-                      "size":  241264,
-                      "sha256":  "d35ae72618c424591ae0510b9253aeabbf5b685eab50c132a424aa86b0be59e3"
+                      "size":  245486,
+                      "sha256":  "736b24c3f6a5c5776556927b7e2bf374606cfcc311a4154c86c27aa842951fc8"
                   },
                   {
                       "path":  "src/codex/auto-continue.ps1",
@@ -149,8 +155,8 @@
                   {
                       "path":  "src/runtime/files.ps1",
                       "target":  "src/runtime/files.ps1",
-                      "size":  9865,
-                      "sha256":  "ac48ae3acfe072ead871d9a281927bdf9acf9fcfa40424c95b2dc3b82eae10e0"
+                      "size":  9911,
+                      "sha256":  "ce63c579e094a6c8abe3c1c06f2243402556d299dacff620b4f11ab8cc564c54"
                   },
                   {
                       "path":  "src/runtime/launch.ps1",
@@ -167,8 +173,8 @@
                   {
                       "path":  "src/runtime/updater.ps1",
                       "target":  "src/runtime/updater.ps1",
-                      "size":  11671,
-                      "sha256":  "5d0d6e28b623ab55900429d7935c461d292739fa3fbf0aa54bca1869107cfab7"
+                      "size":  11717,
+                      "sha256":  "de0540d7411a78ebf8e72d49862dd2f7bd5d3e681a90e3f7a26e3c377ca6b73c"
                   },
                   {
                       "path":  "src/ui/menu.ps1",
