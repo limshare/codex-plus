@@ -53,6 +53,7 @@ try {
         'src/codex/new-window-button.ps1',
         'src/codex/rtl-payload.ps1',
         'src/codex/split-model-effort-selector.ps1',
+        'src/codex/open-elsewhere-hider.ps1',
         'src/codex/project-selector-guard.ps1',
         'src/runtime/state.ps1',
         'src/runtime/files.ps1',
@@ -236,6 +237,9 @@ Assert-True ($sidebarPayload.Contains("resolvedTitle || (isUnread ? 'Unread thre
 Assert-True ($sidebarPayload.Contains('projectGroups')) 'Sidebar payload should use live project groups for project ordering.'
 Assert-True ($sidebarPayload.Contains('threadRecencyAtByKey')) 'Sidebar payload should use live thread recency for timestamp fallbacks.'
 Assert-True ($sidebarPayload.Contains('conversation.updatedAt')) 'Sidebar payload should use live conversation update times.'
+Assert-True ($sidebarPayload.Contains('conversation.recencyAt')) 'Sidebar payload should preserve Codex activity recency separately from metadata update time.'
+Assert-True ($sidebarPayload.Contains('record.recencyAt')) 'Sidebar payload should prefer the live activity recency field when rendering timestamps.'
+Assert-True ($sidebarPayload.Contains('liveRecencyMs || toTimestampMs(record.updatedAt)')) 'Sidebar timestamps should fall back to updatedAt only when activity recency is unavailable.'
 Assert-True ($sidebarPayload.Contains('getLiveThreadTimestampMsById')) 'Native task timestamps should resolve the matching live thread record.'
 Assert-True ($sidebarPayload.Contains('const liveTimestamp = getLiveThreadTimestampMsById(catalog, threadId);')) 'Native Tasks should use the same live update time source as synthetic Recents.'
 Assert-True ($sidebarPayload.Contains('NATIVE_TIMESTAMP_ELEMENT_ATTR')) 'Sidebar payload should render timestamps as dedicated row elements.'
@@ -1189,6 +1193,7 @@ Assert-True ($sidebarPagingPayload.Contains('manager.loadBackgroundThreadHistory
 Assert-True ($sidebarPagingPayload.Contains("'thread navigation background history'")) 'Synthetic navigation background history should use a bounded phase label.'
 Assert-True (-not $sidebarPagingPayload.Contains('if (existingConversation && Array.isArray(existingConversation.turns))')) 'Synthetic navigation should not treat an empty turns array as loaded history.'
 Assert-True ($sidebarPagingPayload.Contains('manager.resumeConversationForUnavailableOwner.bind(manager)')) 'Synthetic navigation should resume threads before loading history.'
+Assert-True ($sidebarPagingPayload.Contains('resumeConversation(threadId, resumeOptions)')) 'Synthetic thread preload should pass the conversation id to current resume APIs.'
 Assert-True ($sidebarPagingPayload.Contains('typeof manager?.maybeResumeConversation === ''function''')) 'Synthetic navigation should retain compatibility with older resume APIs.'
 Assert-True ($sidebarPagingPayload.Contains("'thread navigation resume'")) 'Synthetic navigation resume should use a bounded phase label.'
 Assert-True ($sidebarPagingPayload.Contains('completeTurnsError')) 'Synthetic navigation should tolerate a concurrent resume when hydrated turns are already available.'
@@ -1259,6 +1264,8 @@ Assert-True (-not $sidebarPagingPayload.Contains('if (svg) svg.replaceChildren()
 Assert-True ($sidebarPagingPayload.Contains('startupThreadPreloadCompletedIds.add(threadId)')) 'Each thread should transition to the completed indicator after preload.'
 Assert-True ($sidebarPagingPayload.Contains("hydrationManager.hydrateBackgroundThreads([threadId], { includeTurns: true })")) 'Startup preloading should hydrate complete turns through Codex''s canonical background path.'
 Assert-True ($sidebarPagingPayload.Contains('hydrationManager.loadBackgroundThreadHistoryPage(threadId)')) 'Startup preloading should apply background history when canonical hydration returns a metadata-only placeholder.'
+Assert-True ($sidebarPagingPayload.Contains('Some Codex builds do not expose the resume requirement')) 'Startup preloading should retry history after an implicit resume requirement.'
+Assert-True ($sidebarPagingPayload.Contains('ensureThreadResumedForHistory')) 'Startup preloading should resume conversations before retrying history.'
 Assert-True ($sidebarPagingPayload.Contains('hydrationManager.getCompleteConversationTurns(threadId)')) 'Startup preloading should finish canonical history before marking a thread complete.'
 Assert-True ($sidebarPagingPayload.Contains("'complete background history'")) 'Startup complete-history loading should use a bounded phase label.'
 Assert-True (-not $sidebarPagingPayload.Contains('installThreadPreloadReadCache')) 'Startup preloading should not monkey-patch readThread and risk a self-referential hydration wait.'
@@ -1281,6 +1288,7 @@ Assert-True ($sidebarPagingPayload.Contains('startupThreadPreloadFailedIds')) 'F
 Assert-True ($sidebarPagingPayload.Contains('threadId !== activeThreadId')) 'Startup preloading should skip the task that is already open.'
 Assert-True ($sidebarPagingPayload.Contains('!workingThreadIds.has(threadId)')) 'Startup preloading should skip tasks that are currently working.'
 Assert-True ($sidebarPagingPayload.Contains('syncStartupThreadPreloadIndicators')) 'Preload indicators should survive synthetic row rerenders.'
+Assert-True ($sidebarPagingPayload.Contains("if (sectionKey === 'threads' && sectionList.hasAttribute(SYNTHETIC_LIST_ATTR))")) 'Synthetic section renders should restore completed preload indicators after paging.'
 Assert-True ($sidebarPagingPayload.Contains("if (THREAD_PRELOAD_ENABLED && sectionKey === 'threads')")) 'Show more should preload newly revealed synthetic threads.'
 Assert-True ($sidebarPagingPayload.Contains('!startupThreadPreloadCompletedIds.has(threadId)')) 'Incremental preloading should skip threads whose canonical history is already ready.'
 Assert-True ($sidebarPagingPayload.Contains('!startupThreadPreloadActiveIds.has(threadId)')) 'Incremental preloading should not duplicate an active preload.'
@@ -1410,6 +1418,8 @@ Assert-True (-not ($payloadBundle.Contains('data:font/woff2;base64,'))) 'Injecte
 Assert-True ($payloadBundle.Contains('data-codex-plus-new-chat-button')) 'Injected payload bundle should include the dedicated composer new-chat payload.'
 Assert-True ($payloadBundle.Contains('__CODEX_PLUS_SPLIT_MODEL_EFFORT_SELECTOR')) 'Injected payload bundle should include the split model and effort selectors.'
 Assert-True ($payloadBundle.Contains('__CODEX_PLUS_PROJECT_SELECTOR_GUARD')) 'Injected payload bundle should include the project selector guard.'
+Assert-True ($payloadBundle.Contains('This is open in another app')) 'Injected payload bundle should hide the open-in-another-app blocker.'
+Assert-True ($payloadBundle.Contains('data-codex-plus-forced-composer')) 'Injected payload bundle should force an existing composer visible after hiding the blocker.'
 $newChatPayload = Get-CodexNewChatButtonPayload
 Assert-True ($newChatPayload.Contains('data-codex-plus-new-chat-button')) 'Composer footer should expose a dedicated new-chat action.'
 Assert-True ($newChatPayload.Contains('data-codex-plus-commit-push-button')) 'Composer utility row should expose a dedicated commit-or-push action.'
@@ -1562,6 +1572,11 @@ Assert-True ($newChatPayload.Contains('setTimeout(() => selectComposerProject(pr
 Assert-True ($newChatPayload.Contains('findCurrentProjectButton() || findProjectChooserButton()')) 'Existing threads should open the Choose project control when no selected-project button exists.'
 Assert-True ($newChatPayload.Contains('projectSelectionInFlight')) 'Project restoration should prevent duplicate chooser attempts while the option is loading.'
 Assert-True ($newChatPayload.Contains('chooseProjectOption.expiresAt')) 'Project restoration should poll for a delayed option instead of clicking the chooser repeatedly.'
+Assert-True ($newChatPayload.Contains('cancelPendingProjectRestoreForUser')) 'Manual project selection should cancel the pending new-chat project restore.'
+Assert-True ($newChatPayload.Contains('handleUserProjectSelectionIntent')) 'New-chat project restoration should observe user project-control gestures.'
+Assert-True ($newChatPayload.Contains('event?.isTrusted === false')) 'Programmatic project restoration events should not cancel the saved project context.'
+Assert-True ($newChatPayload.Contains("['pointerdown', 'click', 'keydown']")) 'Project switching should cancel restoration before pointer and keyboard activation.'
+Assert-True ($newChatPayload.Contains("pending.projectName = ''")) 'Manual project switching should clear only the pending project target.'
 Assert-True ($newChatPayload.Contains('// A blank composer is the source of truth for the new chat.')) 'Blank new chats should not fall through to stale sidebar project context during restoration.'
 Assert-True ($newChatPayload.Contains('when the live composer has not mounted a selected project yet.')) 'Project restoration should treat every blank composer without a selected project as unassigned, even while the chooser is mounting.'
 Assert-True ($newChatPayload.Contains('function currentComposerProjectName()')) 'New-chat restoration should read completion from the live composer project control.'
@@ -1982,6 +1997,10 @@ Assert-True ($launchSource.Contains('System.Windows.Forms')) 'Premature-session 
 Assert-True ($launchSource.Contains("$button.Text = 'Dismiss'")) 'Windows session alert should provide a dismiss button.'
 Assert-True ($launchSource.Contains('ShowDialog')) 'Windows session alert should remain open until dismissed.'
 $contextBadgePayload = Get-CodexContextBadgePayload
+$openElsewherePayload = Get-CodexOpenElsewhereHiderPayload
+Assert-True ($openElsewherePayload.Contains('document.createTreeWalker')) 'Open-in-another-app detection should avoid scanning every element on each mutation.'
+Assert-True ($openElsewherePayload.Contains("childList: true") -and -not $openElsewherePayload.Contains("attributeFilter: ['aria-hidden', 'class', 'hidden', 'style']")) 'Open-in-another-app hiding should not observe the attributes it changes.'
+Assert-True ($openElsewherePayload.Contains('}, 100);')) 'Open-in-another-app hiding should debounce DOM rescans.'
 Assert-True ($contextBadgePayload.Contains('data-codex-plus-auto-continue-alert')) 'Automatic continuation should render a distinct alert.'
 Assert-True ($contextBadgePayload.Contains('#166534')) 'Successful automatic continuation should use a green alert.'
 Assert-True ($contextBadgePayload.Contains('codex-plus-usage-limit-scheduled')) 'Usage-limit scheduling should render a dedicated informational notice.'
@@ -2002,6 +2021,10 @@ Assert-True ($contextBadgePayload.Contains('codex-plus-usage-updated')) 'Context
 Assert-True ($contextBadgePayload.Contains('data-codex-plus-session-alert')) 'Codex UI should render a premature-session alert.'
 Assert-True ($contextBadgePayload.Contains('isResponseInProgress')) 'Session alert state should read the live React execution state instead of the Stop button.'
 Assert-True ($contextBadgePayload.Contains('isComposerSubmitControl')) 'Composer state should prioritize the semantic submit/stop control Fiber.'
+Assert-True ($contextBadgePayload.Contains('userStopRequested')) 'Composer response guard should remember a user-initiated Stop or Escape.'
+Assert-True ($contextBadgePayload.Contains('function isComposerStopControl')) 'Composer response guard should distinguish Stop/Cancel/Interrupt from Send.'
+Assert-True ($contextBadgePayload.Contains('handleComposerStopIntent')) 'Composer response guard should observe user stop intent before the response state settles.'
+Assert-True ($contextBadgePayload.Contains('intentionally incomplete turn')) 'Composer response guard should suppress alerts for intentionally aborted turns.'
 Assert-True ($contextBadgePayload.Contains('readSessionMonitorState')) 'Session alert state should expose a live composer runtime-state probe.'
 Assert-True ($contextBadgePayload.Contains('data-codex-plus-session-monitor-state')) 'Codex UI should render the live session state below the composer.'
 Assert-True ($contextBadgePayload.Contains('submitButtonMode')) 'Live session state should show the composer submit-button mode.'
@@ -2053,8 +2076,35 @@ Assert-True ($contextBadgePayload.Contains('Triggered by:')) 'Premature-session 
 Assert-True (-not $contextBadgePayload.Contains('COMPOSER_STOP_BUTTON_SELECTOR')) 'Composer response guard should not use the native Stop button as its source of truth.'
 Assert-True ($contextBadgePayload.Contains('findLatestFeedbackPair')) 'Composer stop guard should check the latest assistant message for Like/Dislike controls.'
 Assert-True ($contextBadgePayload.Contains('composerResponseGuard')) 'Composer response guard should keep UI-only state separate from session-file monitoring.'
-Assert-True ($contextBadgePayload.Contains('COMPOSER_FEEDBACK_GRACE_MS = 3000')) 'Composer response guard should wait for feedback controls to mount before alerting.'
+Assert-True ($contextBadgePayload.Contains('COMPOSER_FEEDBACK_GRACE_MS = 10000')) 'Composer response guard should wait for feedback controls to mount before alerting.'
+Assert-True ($contextBadgePayload.Contains('COMPOSER_FEEDBACK_POLL_MS = 500')) 'Composer response guard should poll for late-mounted feedback controls.'
+Assert-True ($contextBadgePayload.Contains('findFeedbackPairInScope')) 'Composer response guard should inspect feedback controls in the latest reply container.'
+Assert-True ($contextBadgePayload.Contains('data-local-conversation-final-assistant')) 'Composer response guard should support the current assistant-message container.'
+Assert-True ($contextBadgePayload.Contains('data-response-annotation-conversation')) 'Composer response guard should support current response annotation containers.'
+Assert-True ($contextBadgePayload.Contains('rate\s+response')) 'Composer response guard should accept the native Rate response menu as feedback controls.'
+Assert-True ($contextBadgePayload.Contains('ratingButtons')) 'Composer response diagnostics should report native rating-menu controls.'
+Assert-True ($contextBadgePayload.Contains('activeRows[0]')) 'Composer response guard should resolve selected synthetic sessions as well as native sidebar rows.'
+Assert-True ($contextBadgePayload.Contains('getFeedbackDiagnostics')) 'Composer response alert should include feedback detection diagnostics.'
+Assert-True ($contextBadgePayload.Contains('Feedback pair found:')) 'Composer response alert should show whether a feedback pair was detected.'
+Assert-True ($contextBadgePayload.Contains('Feedback labels:')) 'Composer response alert should show the feedback button labels that were inspected.'
+Assert-True ($contextBadgePayload.Contains('button, [role="button"]')) 'Composer response guard should inspect semantic role buttons as well as button elements.'
+Assert-True ($contextBadgePayload.Contains('buttonStatuses')) 'Composer response diagnostics should capture every action button status.'
+Assert-True ($contextBadgePayload.Contains('All button statuses:')) 'Composer response alert should show every inspected button status.'
+Assert-True ($contextBadgePayload.Contains('ariaPressed')) 'Composer response button diagnostics should include pressed state.'
+Assert-True ($contextBadgePayload.Contains('ariaExpanded')) 'Composer response button diagnostics should include expanded state.'
+Assert-True ($contextBadgePayload.Contains('nativeThreadRowStatusState')) 'Composer response alert should include native thread-row status state.'
+Assert-True ($contextBadgePayload.Contains('Native thread-row React statusState:')) 'Composer response alert should show native thread-row React statusState.'
+Assert-True ($contextBadgePayload.Contains("'nativeThreadRowStatusState: ' + formatSessionMonitorObject")) 'Live status debugging row should show native thread-row statusState.'
+$statusRowStart = $contextBadgePayload.IndexOf('const nextText = [')
+$nativeStatusIndex = $contextBadgePayload.IndexOf("'nativeThreadRowStatusState: '", $statusRowStart)
+$progressStatusIndex = $contextBadgePayload.IndexOf("'isResponseInProgress: '", $statusRowStart)
+Assert-True ($nativeStatusIndex -ge 0 -and $nativeStatusIndex -lt $progressStatusIndex) 'Native thread-row statusState should be first in the live status debugging row.'
 Assert-True ($contextBadgePayload.Contains('feedbackTimer')) 'Composer response guard should defer and cancel the post-response feedback check.'
+Assert-True ($contextBadgePayload.Contains('isResponseExecutionFinished')) 'Composer response alert should require all execution indicators to be settled.'
+Assert-True ($contextBadgePayload.Contains('hasActiveExecutionFlag')) 'Composer response alert should block while active execution flags remain.'
+Assert-True ($contextBadgePayload.Contains('displayState.executionInProgress === false')) 'Composer response alert should require manager execution to be explicitly finished.'
+Assert-True ($contextBadgePayload.Contains("maxHeight:'calc(100vh - 32px)'")) 'Session alert should stay within the viewport height.'
+Assert-True ($contextBadgePayload.Contains("details.style.overflowY = 'auto'")) 'Session alert details should scroll internally.'
 Assert-True ($contextBadgePayload.Contains('threadId')) 'Composer response guard should bind the delayed check to the originating thread.'
 Assert-True ($contextBadgePayload.Contains('settledThreadId')) 'Composer response guard should skip the delayed check after a thread change.'
 Assert-True ($contextBadgePayload.Contains('isResponseInProgress changed from true to false without the Like/Dislike feedback controls appearing.')) 'Composer response guard should raise an alert from the live response state when feedback controls are missing.'
@@ -2107,6 +2157,8 @@ Assert-True ($planPayload.Contains("textAlign !== 'start'")) 'Plan payload shoul
 Assert-True ($planPayload.Contains('hasNestedTextBlock')) 'Plan payload should avoid flattening nested mixed-direction blocks.'
 Assert-True ($planPayload.Contains('records.some(mutationTouchesPlan)')) 'Plan RTL should ignore mutations outside the Plan panel.'
 $sidebarPayload = Get-CodexSidebarPagingPayload
+Assert-True ($sidebarPayload.Contains('getNativeThreadRowStatusState')) 'Sidebar runtime state should expose native thread-row React statusState.'
+Assert-True ($sidebarPayload.Contains('nativeThreadRowStatusState')) 'Sidebar runtime state should attach native row status to the session monitor state.'
 Assert-True ($sidebarPayload.Contains('Recent Codex builds accept the open-in-new-window message')) 'Project handoff should document the normalized new-window route fallback.'
 Assert-True ($sidebarPayload.Contains('|| (!startupRoute)')) 'Project handoff should consume a recent queued context when the native window strips the route.'
 
