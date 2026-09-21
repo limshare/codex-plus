@@ -742,6 +742,7 @@ function Get-CodexSidebarPagingPayload {
 
   function getSessionMonitorState() {
     const threadId = normalizeThreadId(getActiveThreadId());
+    const nativeThreadRowStatusState = getNativeThreadRowStatusState(threadId);
     const scope = getAppScopeFromSidebar();
     const manager = getThreadHydrationManager(scope);
     let activeFlags = [];
@@ -755,7 +756,14 @@ function Get-CodexSidebarPagingPayload {
     } catch {
     }
     if (!threadId || !manager) {
-      return { known: false, threadId, conversationId: threadId, activeFlags, source: 'manager-state-unavailable' };
+      return {
+        known: false,
+        threadId,
+        conversationId: threadId,
+        activeFlags,
+        nativeThreadRowStatusState,
+        source: 'manager-state-unavailable'
+      };
     }
 
     let executionState = null;
@@ -778,7 +786,14 @@ function Get-CodexSidebarPagingPayload {
     const executionKnown = typeof executionState?.inProgress === 'boolean';
     const streamingKnown = typeof isStreaming === 'boolean';
     if (!executionKnown && !streamingKnown) {
-      return { known: false, threadId, conversationId: threadId, activeFlags, source: 'manager-state-empty' };
+      return {
+        known: false,
+        threadId,
+        conversationId: threadId,
+        activeFlags,
+        nativeThreadRowStatusState,
+        source: 'manager-state-empty'
+      };
     }
 
     return {
@@ -791,6 +806,7 @@ function Get-CodexSidebarPagingPayload {
       executionInProgress: executionKnown ? executionState.inProgress : null,
       isStreaming: streamingKnown ? isStreaming : null,
       activeFlags,
+      nativeThreadRowStatusState,
       source: executionKnown ? 'manager:getThreadExecutionState' : 'manager:isConversationStreaming'
     };
   }
@@ -1174,6 +1190,14 @@ function Get-CodexSidebarPagingPayload {
       Number(previous.updatedAt || 0),
       Number(conversation.updatedAt || 0)
     ) || conversation.updatedAt || previous.updatedAt || 0;
+    // `updatedAt` can advance for thread metadata/settings changes that are not
+    // conversation activity. Codex's thread summary exposes `recencyAt` for
+    // the timestamp shown in the native sidebar; preserve it separately so a
+    // settings refresh cannot make an old thread look recently active.
+    const nextRecencyAt = Math.max(
+      Number(previous.recencyAt || 0),
+      Number(conversation.recencyAt || 0)
+    ) || conversation.recencyAt || previous.recencyAt || 0;
     const nextCreatedAt = Math.min(
       Number(previous.createdAt || 0) || Number.MAX_SAFE_INTEGER,
       Number(conversation.createdAt || 0) || Number.MAX_SAFE_INTEGER
@@ -1212,6 +1236,7 @@ function Get-CodexSidebarPagingPayload {
       title: normalizeText(conversation.title) || previous.title || '',
       cwd: normalizeText(conversation.cwd) || previous.cwd || '',
       updatedAt: nextUpdatedAt,
+      recencyAt: nextRecencyAt,
       createdAt: nextCreatedAt === Number.MAX_SAFE_INTEGER ? (conversation.createdAt || previous.createdAt || 0) : nextCreatedAt,
       source: normalizeText(conversation.source || task?.source) || previous.source || '',
       kind: normalizeText(task?.kind || task?.hostId || conversation.hostId) || previous.kind || '',
@@ -1772,8 +1797,9 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function getActiveThreadId() {
-    const activeRow = Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'))
-      .find((row) => !row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]'));
+    const activeRows = Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'));
+    const activeRow = activeRows.find((row) => !row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]'))
+      || activeRows[0];
     const activeId = normalizeThreadId(activeRow?.getAttribute('data-app-action-sidebar-thread-id'));
     if (activeId) return activeId;
 
@@ -1951,6 +1977,19 @@ function Get-CodexSidebarPagingPayload {
       depth += 1;
     }
     return '';
+  }
+
+  function getNativeThreadRowStatusState(threadId = getActiveThreadId()) {
+    const normalizedThreadId = normalizeThreadId(threadId);
+    const row = getNativeThreadRows().find((candidate) =>
+      normalizeThreadId(getThreadIdForRow(candidate)) === normalizedThreadId);
+    const statusState = row ? getReactThreadStatusState(row) : null;
+    return {
+      known: Boolean(statusState),
+      threadId: normalizedThreadId,
+      source: 'native-thread-row-react',
+      statusState
+    };
   }
 
   function hasVisibleRenderedThreadTurns(root) {
@@ -3009,13 +3048,18 @@ function Get-CodexSidebarPagingPayload {
     return metrics.turnCount > 0 && metrics.itemCount > 0;
   }
 
-  async function ensureThreadResumedForHistory(manager, threadId, fallbackConversation = null) {
+  async function ensureThreadResumedForHistory(manager, threadId, fallbackConversation = null, forceResume = false) {
     let conversation = typeof manager?.getConversation === 'function'
       ? manager.getConversation(threadId)
       : fallbackConversation;
     const needsResume = typeof manager?.needsResume === 'function'
       ? manager.needsResume(threadId)
       : conversation?.resumeState === 'needs_resume';
+    const resumeState = normalizeText(conversation?.resumeState).toLowerCase();
+    const explicitlyResumed = resumeState === 'resumed'
+      || conversation?.isResumed === true
+      || conversation?.resumed === true;
+    const shouldResume = forceResume || needsResume === true || !explicitlyResumed;
     const resumeConversation = typeof manager?.resumeConversationForUnavailableOwner === 'function'
       ? manager.resumeConversationForUnavailableOwner.bind(manager)
       : typeof manager?.maybeResumeConversation === 'function'
@@ -3023,7 +3067,7 @@ function Get-CodexSidebarPagingPayload {
         : null;
     if (
       !resumeConversation
-      || (!needsResume && conversation?.resumeState === 'resumed')
+      || !shouldResume
     ) {
       return conversation;
     }
@@ -3032,19 +3076,34 @@ function Get-CodexSidebarPagingPayload {
       const conversationCwd = typeof manager.getConversationCwd === 'function'
         ? manager.getConversationCwd(threadId)
         : conversation?.cwd;
-      await withThreadPreloadTimeout(
-        resumeConversation({
-          conversationId: threadId,
-          model: null,
-          serviceTier: null,
-          reasoningEffort: null,
-          workspaceRoots: [
-            conversationCwd || '/'
-          ],
-          collaborationMode: conversation?.latestCollaborationMode ?? null
-        }),
-        'thread navigation resume'
-      );
+      const resumeOptions = {
+        conversationId: threadId,
+        model: null,
+        serviceTier: null,
+        reasoningEffort: null,
+        workspaceRoots: [
+          conversationCwd || '/'
+        ],
+        collaborationMode: conversation?.latestCollaborationMode ?? null
+      };
+      try {
+        // Current Codex managers take the conversation id first and options
+        // second. Older managers accepted the options object as their only
+        // argument, so retain that fallback for compatibility.
+        await withThreadPreloadTimeout(
+          resumeConversation(threadId, resumeOptions),
+          'thread navigation resume'
+        );
+      } catch (firstError) {
+        try {
+          await withThreadPreloadTimeout(
+            resumeConversation(resumeOptions),
+            'thread navigation resume compatibility'
+          );
+        } catch {
+          throw firstError;
+        }
+      }
       conversation = typeof manager.getConversation === 'function'
         ? manager.getConversation(threadId)
         : conversation;
@@ -3267,24 +3326,44 @@ function Get-CodexSidebarPagingPayload {
           hydrationManager.hydrateBackgroundThreads([threadId], { includeTurns: true }),
           'background hydration'
         );
-      }).then(() => {
+      }).then(async () => {
         const currentConversation = hydrationManager.getConversation(threadId);
         return ensureThreadResumedForHistory(
           hydrationManager,
           threadId,
           currentConversation
         );
-      }).then(() => {
+      }).then(async () => {
         const currentConversation = hydrationManager.getConversation(threadId);
         if (
           !hasUsableConversationHistory(currentConversation)
           && typeof hydrationManager.loadBackgroundThreadHistoryPage === 'function'
         ) {
           updateStartupThreadPhase(threadId, 'loading-background-history');
-          return withThreadPreloadTimeout(
+          const loadBackgroundHistory = () => withThreadPreloadTimeout(
             hydrationManager.loadBackgroundThreadHistoryPage(threadId),
             'background history'
           );
+          try {
+            return await loadBackgroundHistory();
+          } catch (firstError) {
+            // Some Codex builds do not expose the resume requirement in
+            // needsResume/resumeState until the first history request fails.
+            // Retry the canonical path once after explicitly resuming so a
+            // transient "must be resumed" response does not turn a usable
+            // synthetic thread into a failed preload.
+            await ensureThreadResumedForHistory(
+              hydrationManager,
+              threadId,
+              hydrationManager.getConversation(threadId),
+              true
+            );
+            try {
+              return await loadBackgroundHistory();
+            } catch {
+              throw firstError;
+            }
+          }
         }
         return null;
       }).then(async () => {
@@ -3299,10 +3378,25 @@ function Get-CodexSidebarPagingPayload {
           && typeof hydrationManager.getCompleteConversationTurns === 'function'
         ) {
           updateStartupThreadPhase(threadId, 'loading-complete-history');
-          await withThreadPreloadTimeout(
+          const getCompleteHistory = () => withThreadPreloadTimeout(
             hydrationManager.getCompleteConversationTurns(threadId),
             'complete background history'
           );
+          try {
+            await getCompleteHistory();
+          } catch (firstError) {
+            await ensureThreadResumedForHistory(
+              hydrationManager,
+              threadId,
+              hydrationManager.getConversation(threadId),
+              true
+            );
+            try {
+              await getCompleteHistory();
+            } catch {
+              throw firstError;
+            }
+          }
           hydratedConversation = hydrationManager.getConversation(threadId);
           historyMetrics = getConversationHistoryMetrics(hydratedConversation);
         }
@@ -3541,9 +3635,15 @@ function Get-CodexSidebarPagingPayload {
         || 0;
     }
 
+    const liveRecencyMs = Math.max(
+      toTimestampMs(record.recencyAt),
+      toTimestampMs(recencyValue)
+    );
+    // Prefer Codex's activity recency over the broader updatedAt field. The
+    // latter also changes when thread settings are applied or metadata is
+    // refreshed, which must not move the visible modified-time label forward.
     return Math.max(
-      toTimestampMs(record.updatedAt),
-      toTimestampMs(recencyValue),
+      liveRecencyMs || toTimestampMs(record.updatedAt),
       parseThreadTimestampMs(record.id)
     );
   }
@@ -5790,6 +5890,14 @@ function Get-CodexSidebarPagingPayload {
       const existing = sectionList.querySelector('[' + PAGER_ATTR + '="' + sectionKey + '"]');
       if (existing) existing.remove();
     }
+
+    // Paging and other direct section renders can reveal an already-preloaded
+    // synthetic row without going through the full sidebar apply pass. Reapply
+    // the marker here so completed preload state survives Show more/less and
+    // row visibility remounts.
+    if (sectionKey === 'threads' && sectionList.hasAttribute(SYNTHETIC_LIST_ATTR)) {
+      syncStartupThreadPreloadIndicators();
+    }
   }
 
   function apply() {
@@ -5953,7 +6061,8 @@ function Get-CodexSidebarPagingPayload {
     apply,
     observer,
     preload: startupThreadPreloadState,
-    getSessionMonitorState
+    getSessionMonitorState,
+    getNativeThreadRowStatusState
   };
   window.__CODEX_PLUS_THREAD_RENDER_RECOVERY = threadRenderRecoveryState;
 

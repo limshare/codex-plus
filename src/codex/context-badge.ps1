@@ -35,7 +35,13 @@ function Get-CodexContextBadgePayload {
   const PLAN_PANEL_SELECTOR = '[role="tabpanel"][aria-label="Plan"][data-tab-id="plan"]';
   const COMPOSER_ROOT_SELECTOR = '[data-codex-composer-root]';
   const COMPOSER_EDITOR_SELECTOR = 'div.ProseMirror[data-codex-composer="true"], div.ProseMirror, textarea, [contenteditable="true"]';
-  const COMPOSER_FEEDBACK_GRACE_MS = 3000;
+  const ASSISTANT_MESSAGE_SELECTOR = [
+    '[data-message-author-role="assistant"]',
+    '[data-local-conversation-final-assistant]'
+  ].join(',');
+  const ASSISTANT_ANNOTATION_SELECTOR = '[data-response-annotation-conversation]';
+  const COMPOSER_FEEDBACK_GRACE_MS = 10000;
+  const COMPOSER_FEEDBACK_POLL_MS = 500;
   let statusText = '';
 
   const composerResponseGuard = {
@@ -46,7 +52,10 @@ function Get-CodexContextBadgePayload {
     responseInProgress: false,
     alertRaised: false,
     checkQueued: false,
-    feedbackTimer: null
+    feedbackTimer: null,
+    feedbackWaitStartedAt: 0,
+    userStopRequested: false,
+    stopIntentBound: false
   };
 
   function normalizeText(text) {
@@ -79,8 +88,9 @@ function Get-CodexContextBadgePayload {
   }
 
   function readActiveThreadId(scopeDoc) {
-    const activeRow = Array.from(scopeDoc.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'))
-      .find((row) => !row.closest('[data-codex-plus-sidebar-synthetic-row="threads"]'));
+    const activeRows = Array.from(scopeDoc.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'));
+    const activeRow = activeRows.find((row) =>
+      !row.closest('[data-codex-plus-sidebar-synthetic-row="threads"]')) || activeRows[0];
     return normalizeThreadId(activeRow?.getAttribute('data-app-action-sidebar-thread-id'));
   }
 
@@ -151,6 +161,16 @@ function Get-CodexContextBadgePayload {
     return null;
   }
 
+  function getComposerThreadIdentity(scopeDoc, composerState) {
+    const explicitId = normalizeThreadId(
+      composerState?.threadId || composerState?.conversationId || readActiveThreadId(scopeDoc)
+    );
+    if (explicitId) return explicitId;
+    const routeMatch = String(scopeDoc?.defaultView?.location?.pathname || window.location.pathname || '')
+      .match(/\/(?:c|conversation|thread)\/([^/?#]+)/i);
+    return normalizeThreadId(routeMatch?.[1]);
+  }
+
   function readSessionMonitorState(scopeDoc = document) {
     const managerState = window.__CODEX_PLUS_SIDEBAR_PAGING?.getSessionMonitorState?.();
     if (managerState?.known) return managerState;
@@ -166,6 +186,9 @@ function Get-CodexContextBadgePayload {
 
   function readSessionMonitorDisplayState(scopeDoc = document) {
     const managerState = window.__CODEX_PLUS_SIDEBAR_PAGING?.getSessionMonitorState?.() || null;
+    const nativeThreadRowStatusState = managerState?.nativeThreadRowStatusState
+      || window.__CODEX_PLUS_SIDEBAR_PAGING?.getNativeThreadRowStatusState?.()
+      || null;
     const composerState = readComposerReactState(scopeDoc);
     const composerProgressKnown = typeof composerState?.isResponseInProgress === 'boolean';
     const managerProgressKnown = typeof managerState?.executionInProgress === 'boolean'
@@ -200,6 +223,9 @@ function Get-CodexContextBadgePayload {
       executionInProgress: typeof managerState?.executionInProgress === 'boolean'
         ? managerState.executionInProgress
         : null,
+      managerStreaming: managerState?.isStreaming === true
+        || managerState?.isConversationStreaming === true,
+      nativeThreadRowStatusState,
       source: [
         managerState?.source ? 'manager' : '',
         composerState ? 'composer-react' : ''
@@ -211,6 +237,39 @@ function Get-CodexContextBadgePayload {
     if (typeof value === 'boolean') return String(value);
     if (value === null || value === undefined || value === '') return 'unknown';
     return String(value);
+  }
+
+  function formatSessionMonitorObject(value) {
+    if (value === null || value === undefined) return 'unknown';
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return '[unserializable]';
+    }
+  }
+
+  function hasActiveExecutionFlag(flags) {
+    return Array.isArray(flags) && flags.some((flag) => {
+      const normalized = normalizeText(flag).toLowerCase();
+      return normalized === 'responseinprogress'
+        || normalized === 'streaming'
+        || normalized === 'executioninprogress';
+    });
+  }
+
+  function isNativeThreadRowWorking(statusState) {
+    const type = normalizeText(statusState?.statusState?.type || '').toLowerCase();
+    return statusState?.known === true && (type === 'loading' || type === 'active');
+  }
+
+  function isResponseExecutionFinished(scopeDoc, composerState) {
+    const displayState = readSessionMonitorDisplayState(scopeDoc);
+    return composerState?.isResponseInProgress === false
+      && displayState.executionInProgress === false
+      && displayState.managerStreaming === false
+      && displayState.isConversationStreaming === false
+      && !hasActiveExecutionFlag(displayState.activeFlags)
+      && !isNativeThreadRowWorking(displayState.nativeThreadRowStatusState);
   }
 
   function findChatPane(root) {
@@ -315,6 +374,7 @@ function Get-CodexContextBadgePayload {
     const state = readSessionMonitorDisplayState(scopeDoc);
     const flags = Array.isArray(state.activeFlags) ? state.activeFlags : [];
     const nextText = [
+      'nativeThreadRowStatusState: ' + formatSessionMonitorObject(state.nativeThreadRowStatusState),
       'isResponseInProgress: ' + formatSessionMonitorValue(state.isResponseInProgress),
       'submitButtonMode: ' + JSON.stringify(state.submitButtonMode || 'unknown'),
       'isConversationStreaming: ' + formatSessionMonitorValue(state.isConversationStreaming),
@@ -326,31 +386,144 @@ function Get-CodexContextBadgePayload {
 
   function classifyFeedbackButton(button) {
     if (!button || button.closest('[data-codex-plus-session-alert]')) return '';
-    const label = normalizeText([
+    if (!isVisibleElement(button)) return '';
+    const label = getFeedbackButtonLabel(button);
+    if (/\b(?:dislike|bad response|thumbs?\s*down|not helpful|negative|feedback[-_ ]?down|rate[-_ ]?negative)\b/i.test(label)) return 'dislike';
+    if (/\b(?:like|good response|thumbs?\s*up|helpful|positive|feedback[-_ ]?up|rate[-_ ]?positive)\b/i.test(label)) return 'like';
+    // Current Codex exposes the Like/Dislike choices behind a single
+    // per-message menu button until the user opens it.
+    if (/\brate\s+response\b/i.test(label)) return 'rating';
+    return '';
+  }
+
+  function getFeedbackButtonLabel(button) {
+    return normalizeText([
       button.getAttribute('aria-label'),
       button.getAttribute('title'),
       button.getAttribute('data-testid')
     ].filter(Boolean).join(' ')).toLowerCase();
-    if (/^(?:like|good response|thumbs?\s*up|helpful)(?:\b|\s)/i.test(label)) return 'like';
-    if (/^(?:dislike|bad response|thumbs?\s*down|not helpful)(?:\b|\s)/i.test(label)) return 'dislike';
-    return '';
   }
 
-  function findLatestFeedbackPair(scopeDoc = document) {
-    const assistantMessages = Array.from(scopeDoc.querySelectorAll('[data-message-author-role="assistant"]'));
-    const message = assistantMessages[assistantMessages.length - 1] || scopeDoc;
-    const buttons = Array.from(message.querySelectorAll('button'));
+  function getButtonStatus(button, index) {
+    const ariaLabel = normalizeText(button.getAttribute('aria-label'));
+    const title = normalizeText(button.getAttribute('title'));
+    const testId = normalizeText(button.getAttribute('data-testid'));
+    const text = normalizeText(button.textContent);
+    return {
+      index: index + 1,
+      name: ariaLabel || title || testId || text || 'unlabeled',
+      ariaLabel: ariaLabel || '',
+      title: title || '',
+      testId: testId || '',
+      text: text || '',
+      role: button.getAttribute('role') || button.tagName.toLowerCase(),
+      kind: classifyFeedbackButton(button) || 'other',
+      visible: isVisibleElement(button),
+      disabled: Boolean(button.disabled || button.getAttribute('aria-disabled') === 'true'),
+      ariaPressed: button.getAttribute('aria-pressed') || '',
+      ariaExpanded: button.getAttribute('aria-expanded') || '',
+      dataState: button.getAttribute('data-state') || ''
+    };
+  }
+
+  function findFeedbackPairInScope(scope) {
+    if (!scope) return null;
+    const buttons = Array.from(scope.querySelectorAll('button, [role="button"]'));
     let like = null;
     let dislike = null;
+    let rating = null;
     for (const button of buttons) {
       const kind = classifyFeedbackButton(button);
       if (kind === 'like') like = button;
       if (kind === 'dislike') dislike = button;
+      if (kind === 'rating') rating = button;
     }
-    return like && dislike ? { like, dislike } : null;
+    if (like && dislike) return { like, dislike, rating };
+    return rating ? { rating } : null;
   }
 
-  function raiseComposerResponseAlert() {
+  function getAssistantMessages(scopeDoc = document) {
+    const seen = new Set();
+    const primaryMessages = Array.from(scopeDoc.querySelectorAll(ASSISTANT_MESSAGE_SELECTOR));
+    const messages = primaryMessages.length
+      ? primaryMessages
+      : Array.from(scopeDoc.querySelectorAll(ASSISTANT_ANNOTATION_SELECTOR));
+    return messages.filter((message) => {
+      if (seen.has(message)) return false;
+      seen.add(message);
+      return true;
+    });
+  }
+
+  function getLatestFeedbackScope(scopeDoc = document) {
+    const assistantMessages = getAssistantMessages(scopeDoc);
+    const message = assistantMessages[assistantMessages.length - 1] || null;
+    if (!message) return { assistantMessages, message, scope: scopeDoc, depth: null };
+    let scope = message;
+    for (let depth = 0; scope && depth < 4; depth++, scope = scope.parentElement) {
+      const assistantCount = (scope.matches(ASSISTANT_MESSAGE_SELECTOR) ? 1 : 0)
+        + scope.querySelectorAll(ASSISTANT_MESSAGE_SELECTOR).length;
+      if (assistantCount > 1) continue;
+      return { assistantMessages, message, scope, depth };
+    }
+    return { assistantMessages, message, scope: message, depth: 0 };
+  }
+
+  function isAfterNode(reference, candidate) {
+    return Boolean(reference && candidate
+      && (reference.compareDocumentPosition(candidate) & Node.DOCUMENT_POSITION_FOLLOWING));
+  }
+
+  function findLatestFeedbackPair(scopeDoc = document) {
+    const latest = getLatestFeedbackScope(scopeDoc);
+    const pair = findFeedbackPairInScope(latest.scope);
+    if (pair) return pair;
+    const documentPair = findFeedbackPairInScope(scopeDoc);
+    if (!documentPair) return null;
+    // If the rail is mounted outside the message container, accept it only
+    // when it is after the latest assistant reply. This avoids using feedback
+    // controls belonging to an older reply in the same conversation.
+    const documentFeedbackNodes = [documentPair.like, documentPair.dislike, documentPair.rating]
+      .filter(Boolean);
+    if (!latest.message || documentFeedbackNodes.every((node) => isAfterNode(latest.message, node))) {
+      return documentPair;
+    }
+    return null;
+  }
+
+  function getFeedbackDiagnostics(scopeDoc = document) {
+    const latest = getLatestFeedbackScope(scopeDoc);
+    const buttons = Array.from(latest.scope.querySelectorAll('button, [role="button"]'));
+    const buttonSet = new Set(buttons);
+    if (latest.message) {
+      for (const button of Array.from(scopeDoc.querySelectorAll('button, [role="button"]'))) {
+        if (!buttonSet.has(button) && isAfterNode(latest.message, button)) {
+          buttons.push(button);
+          buttonSet.add(button);
+        }
+      }
+    }
+    const visibleButtons = buttons.filter(isVisibleElement);
+    const labels = Array.from(new Set(buttons.map(getFeedbackButtonLabel).filter(Boolean)));
+    const feedbackLabels = labels.filter((label) =>
+      /\b(?:like|dislike|good response|bad response|thumbs?|helpful|not helpful|feedback|rate|positive|negative)\b/i.test(label));
+    const pair = findLatestFeedbackPair(scopeDoc);
+    return {
+      assistantMessages: latest.assistantMessages.length,
+      latestAssistant: Boolean(latest.message),
+      scopeDepth: latest.depth,
+      candidateButtons: buttons.length,
+      visibleButtons: visibleButtons.length,
+      feedbackLabels,
+      likeButtons: visibleButtons.filter((button) => classifyFeedbackButton(button) === 'like').length,
+      dislikeButtons: visibleButtons.filter((button) => classifyFeedbackButton(button) === 'dislike').length,
+      ratingButtons: visibleButtons.filter((button) => classifyFeedbackButton(button) === 'rating').length,
+      buttonStatuses: buttons.map(getButtonStatus),
+      pairFound: Boolean(pair)
+    };
+  }
+
+  function raiseComposerResponseAlert(feedbackDiagnostics) {
     const displayState = readSessionMonitorDisplayState(document);
     const composerState = readComposerReactState(document);
     const activeFlags = Array.isArray(displayState.activeFlags) ? displayState.activeFlags : [];
@@ -366,17 +539,52 @@ function Get-CodexContextBadgePayload {
         isResponseInProgress: displayState.isResponseInProgress,
         activeFlags,
         executionInProgress: displayState.executionInProgress,
+        managerStreaming: displayState.managerStreaming,
         isConversationStreaming: displayState.isConversationStreaming,
-        submitButtonMode: displayState.submitButtonMode
+        submitButtonMode: displayState.submitButtonMode,
+        nativeThreadRowStatusState: displayState.nativeThreadRowStatusState,
+        feedbackDiagnostics
       }
     }));
+  }
+
+  function isComposerStopControl(button) {
+    if (!button) return false;
+    const label = normalizeText([
+      button.getAttribute('aria-label'),
+      button.getAttribute('title'),
+      button.getAttribute('data-testid')
+    ].filter(Boolean).join(' ')).toLowerCase();
+    return /(?:stop|cancel|interrupt)/i.test(label);
+  }
+
+  function handleComposerStopIntent(event) {
+    if (event?.type === 'keydown' && event.key !== 'Escape') return;
+    const state = readComposerReactState(document);
+    if (!state?.known || state.isResponseInProgress !== true) return;
+
+    if (event?.key === 'Escape') {
+      composerResponseGuard.userStopRequested = true;
+    } else {
+      const target = event?.target;
+      const button = target instanceof Element ? target.closest('button') : null;
+      const root = findLiveComposerRoot(document);
+      if (!button || !root?.contains(button) || !isComposerStopControl(button)) return;
+      composerResponseGuard.userStopRequested = true;
+    }
+    composerResponseGuard.responseInProgress = true;
+
+    if (composerResponseGuard.feedbackTimer) {
+      window.clearTimeout(composerResponseGuard.feedbackTimer);
+      composerResponseGuard.feedbackTimer = null;
+    }
   }
 
   function checkComposerResponseGuard() {
     composerResponseGuard.checkQueued = false;
     const composerState = readComposerReactState(document);
     if (!composerState?.known) return;
-    const currentThreadId = normalizeThreadId(composerState.threadId || composerState.conversationId);
+    const currentThreadId = getComposerThreadIdentity(document, composerState);
     if (composerResponseGuard.threadId && currentThreadId
       && composerResponseGuard.threadId !== currentThreadId) {
       if (composerResponseGuard.feedbackTimer) {
@@ -386,34 +594,65 @@ function Get-CodexContextBadgePayload {
       composerResponseGuard.threadId = currentThreadId;
       composerResponseGuard.responseInProgress = false;
       composerResponseGuard.alertRaised = false;
+      composerResponseGuard.userStopRequested = false;
+      composerResponseGuard.feedbackWaitStartedAt = 0;
       return;
     }
     if (currentThreadId) composerResponseGuard.threadId = currentThreadId;
     if (composerState.isResponseInProgress === true) {
+      if (!composerResponseGuard.responseInProgress) {
+        composerResponseGuard.userStopRequested = false;
+      }
       if (composerResponseGuard.feedbackTimer) {
         window.clearTimeout(composerResponseGuard.feedbackTimer);
         composerResponseGuard.feedbackTimer = null;
       }
       composerResponseGuard.responseInProgress = true;
       composerResponseGuard.alertRaised = false;
+      composerResponseGuard.feedbackWaitStartedAt = 0;
       return;
     }
     if (composerState.isResponseInProgress !== false || !composerResponseGuard.responseInProgress) return;
     composerResponseGuard.responseInProgress = false;
+    if (composerResponseGuard.userStopRequested) {
+      // A user-initiated Stop/Escape produces an intentionally incomplete turn;
+      // it is not evidence that Codex lost the response feedback rail.
+      composerResponseGuard.userStopRequested = false;
+      composerResponseGuard.feedbackWaitStartedAt = 0;
+      return;
+    }
     if (composerResponseGuard.feedbackTimer || composerResponseGuard.alertRaised) return;
     // The response state settles before the assistant message's feedback
-    // controls mount. Give the latest reply time to render before alerting.
-    composerResponseGuard.feedbackTimer = window.setTimeout(() => {
+    // controls mount. Poll until the rail appears or the grace window is
+    // exhausted instead of alerting on the first settled render.
+    composerResponseGuard.feedbackWaitStartedAt = 0;
+    const checkForFeedback = () => {
       composerResponseGuard.feedbackTimer = null;
       const settledState = readComposerReactState(document);
       if (settledState?.isResponseInProgress !== false) return;
-      const settledThreadId = normalizeThreadId(settledState.threadId || settledState.conversationId);
-      if (!settledThreadId || settledThreadId !== composerResponseGuard.threadId) return;
-      if (!findLatestFeedbackPair(document) && !composerResponseGuard.alertRaised) {
-        composerResponseGuard.alertRaised = true;
-        raiseComposerResponseAlert();
+      const settledThreadId = getComposerThreadIdentity(document, settledState);
+      if (composerResponseGuard.threadId && settledThreadId
+        && settledThreadId !== composerResponseGuard.threadId) return;
+      if (!isResponseExecutionFinished(document, settledState)) {
+        composerResponseGuard.feedbackWaitStartedAt = 0;
+        composerResponseGuard.feedbackTimer = window.setTimeout(checkForFeedback, COMPOSER_FEEDBACK_POLL_MS);
+        return;
       }
-    }, COMPOSER_FEEDBACK_GRACE_MS);
+      if (!composerResponseGuard.feedbackWaitStartedAt) {
+        composerResponseGuard.feedbackWaitStartedAt = Date.now();
+      }
+      const feedbackDiagnostics = getFeedbackDiagnostics(document);
+      if (feedbackDiagnostics.pairFound) return;
+      if (Date.now() - composerResponseGuard.feedbackWaitStartedAt < COMPOSER_FEEDBACK_GRACE_MS) {
+        composerResponseGuard.feedbackTimer = window.setTimeout(checkForFeedback, COMPOSER_FEEDBACK_POLL_MS);
+        return;
+      }
+      if (!composerResponseGuard.alertRaised) {
+        composerResponseGuard.alertRaised = true;
+        raiseComposerResponseAlert(feedbackDiagnostics);
+      }
+    };
+    composerResponseGuard.feedbackTimer = window.setTimeout(checkForFeedback, COMPOSER_FEEDBACK_POLL_MS);
   }
 
   function queueComposerResponseGuardCheck() {
@@ -452,6 +691,11 @@ function Get-CodexContextBadgePayload {
   function startComposerResponseGuard() {
     bindComposerResponseGuard();
     if (composerResponseGuard.discoveryObserver || !document.documentElement) return;
+    if (!composerResponseGuard.stopIntentBound) {
+      document.addEventListener('pointerdown', handleComposerStopIntent, true);
+      document.addEventListener('keydown', handleComposerStopIntent, true);
+      composerResponseGuard.stopIntentBound = true;
+    }
     composerResponseGuard.discoveryObserver = new MutationObserver((records) => {
       if (records.some((record) => record.type === 'childList')) bindComposerResponseGuard();
     });
@@ -812,6 +1056,33 @@ function Get-CodexContextBadgePayload {
       ? detail.isResponseInProgress
       : detail.is_response_in_progress;
     const activeFlags = Array.isArray(detail.activeFlags) ? detail.activeFlags : detail.active_flags;
+    const feedbackDiagnostics = detail.feedbackDiagnostics || {};
+    const feedbackLabels = Array.isArray(feedbackDiagnostics.feedbackLabels)
+      ? feedbackDiagnostics.feedbackLabels.join(' | ')
+      : 'none';
+    const buttonStatuses = Array.isArray(feedbackDiagnostics.buttonStatuses)
+      ? feedbackDiagnostics.buttonStatuses
+      : [];
+    const buttonStatusLines = buttonStatuses.map((button) => [
+      '#' + String(button.index),
+      'name=' + JSON.stringify(button.name || 'unlabeled'),
+      'kind=' + String(button.kind || 'other'),
+      'role=' + String(button.role || 'unknown'),
+      'visible=' + String(button.visible === true),
+      'disabled=' + String(button.disabled === true),
+      'pressed=' + JSON.stringify(button.ariaPressed || 'unknown'),
+      'expanded=' + JSON.stringify(button.ariaExpanded || 'unknown'),
+      'state=' + JSON.stringify(button.dataState || 'unknown'),
+      'testid=' + JSON.stringify(button.testId || 'unknown')
+    ].join(' '));
+    const nativeThreadRowStatusState = detail.nativeThreadRowStatusState || {};
+    const nativeStatusState = nativeThreadRowStatusState.statusState || null;
+    let nativeStatusStateText = 'unknown';
+    try {
+      nativeStatusStateText = nativeStatusState ? JSON.stringify(nativeStatusState) : 'none';
+    } catch {
+      nativeStatusStateText = '[unserializable]';
+    }
     const statusRows = [
         detail.error_message ? 'Error: ' + String(detail.error_message) : '',
         detail.error_code ? 'Code: ' + String(detail.error_code) : '',
@@ -847,8 +1118,26 @@ function Get-CodexContextBadgePayload {
         ? detail.isConversationStreaming : 'unknown'),
       'executionInProgress: ' + String(typeof detail.executionInProgress === 'boolean'
         ? detail.executionInProgress : 'unknown'),
+      'managerStreaming: ' + String(typeof detail.managerStreaming === 'boolean'
+        ? detail.managerStreaming : 'unknown'),
+      'Native thread-row status known: ' + String(nativeThreadRowStatusState.known === true),
+      'Native thread-row status thread: ' + String(nativeThreadRowStatusState.threadId || 'unknown'),
+      'Native thread-row status type: ' + String(nativeStatusState?.type || 'unknown'),
+      'Native thread-row React statusState: ' + nativeStatusStateText,
       'Active flags: ' + (Array.isArray(activeFlags) && activeFlags.length
         ? activeFlags.join(', ')
+        : 'none'),
+      'Feedback pair found: ' + String(feedbackDiagnostics.pairFound === true),
+      'Feedback assistant messages: ' + String(feedbackDiagnostics.assistantMessages ?? 'unknown'),
+      'Feedback latest assistant: ' + String(feedbackDiagnostics.latestAssistant ?? 'unknown'),
+      'Feedback scope depth: ' + String(feedbackDiagnostics.scopeDepth ?? 'unknown'),
+      'Feedback buttons: ' + String(feedbackDiagnostics.candidateButtons ?? 'unknown')
+        + ' total, ' + String(feedbackDiagnostics.visibleButtons ?? 'unknown') + ' visible',
+      'Feedback classifications: like=' + String(feedbackDiagnostics.likeButtons ?? 'unknown')
+        + ', dislike=' + String(feedbackDiagnostics.dislikeButtons ?? 'unknown'),
+      'Feedback labels: ' + feedbackLabels,
+      'All button statuses:\n' + (buttonStatusLines.length
+        ? buttonStatusLines.join('\n')
         : 'none'),
       'Triggered by: ' + String(detail.trigger || 'missing terminal event')
     ];
@@ -861,6 +1150,10 @@ function Get-CodexContextBadgePayload {
       : statusRows.join('\n');
     details.style.whiteSpace = 'pre-wrap';
     details.style.marginTop = '6px';
+    details.style.maxHeight = 'calc(100vh - 120px)';
+    details.style.overflowY = 'auto';
+    details.style.overflowX = 'auto';
+    details.style.paddingRight = '8px';
     const dismiss = document.createElement('button');
     dismiss.type = 'button';
     dismiss.textContent = 'Dismiss';
@@ -893,7 +1186,7 @@ function Get-CodexContextBadgePayload {
       alert.remove();
     });
     alert.append(title, details, dismiss, copy);
-    Object.assign(alert.style, { position:'fixed', top:'56px', left:'50%', transform:'translateX(-50%)', zIndex:'2147483647', padding:'12px 16px', minWidth:'360px', maxWidth:'min(720px, calc(100vw - 32px))', borderRadius:'8px', background:'#7f1d1d', color:'#fff', font:'13px system-ui', boxShadow:'0 4px 18px #0008' });
+    Object.assign(alert.style, { position:'fixed', top:'16px', left:'50%', transform:'translateX(-50%)', zIndex:'2147483647', boxSizing:'border-box', maxHeight:'calc(100vh - 32px)', overflow:'hidden', padding:'12px 16px', minWidth:'360px', maxWidth:'min(720px, calc(100vw - 32px))', borderRadius:'8px', background:'#7f1d1d', color:'#fff', font:'13px system-ui', boxShadow:'0 4px 18px #0008' });
     (document.body || document.documentElement).appendChild(alert);
   });
 

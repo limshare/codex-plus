@@ -1090,6 +1090,35 @@ function Get-CodexNewChatButtonPayload {
     setPendingContext(null);
   }
 
+  function cancelPendingProjectRestoreForUser() {
+    const pending = readPendingContext();
+    if (!pending || !normalizeText(pending.projectName)) return;
+
+    // The saved project belongs to the chat that was just copied into the
+    // blank composer. Once the user opens the live project control, their
+    // choice becomes authoritative and the restore loop must stop fighting it.
+    pending.projectName = '';
+    pending.projectMatchedAt = 0;
+    pending.projectMenuOpenedAt = 0;
+    pending.projectSelectionAttemptedAt = 0;
+    projectSelectionInFlight = '';
+    setSilentProjectRestore(false);
+    setPendingContext(pending);
+  }
+
+  function handleUserProjectSelectionIntent(event) {
+    // Programmatic restoration uses untrusted DOM events. Only a trusted user
+    // gesture can override the project captured before New chat navigation.
+    if (event?.isTrusted === false) return;
+    const target = event?.target instanceof Element ? event.target : null;
+    const button = target?.closest(PROJECT_BUTTON_SELECTOR);
+    if (!button
+      || button.closest('[' + PERSISTENT_UTILITY_BAR_ATTR + ']')
+      || !isVisibleElement(button)
+      || getComputedStyle(button).pointerEvents === 'none') return;
+    cancelPendingProjectRestoreForUser();
+  }
+
   function getProjectOption(projectName) {
     const target = normalizeText(projectName);
     if (!target) return null;
@@ -1568,6 +1597,9 @@ function Get-CodexNewChatButtonPayload {
   install();
   restorePendingNewChatContext();
   window.__CODEX_PLUS_NEW_CHAT_BUTTON = true;
+  for (const eventType of ['pointerdown', 'click', 'keydown']) {
+    document.addEventListener(eventType, handleUserProjectSelectionIntent, true);
+  }
   document.addEventListener('click', rememberSyntheticThreadProject, true);
   new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
   window.setInterval(install, 5000);
