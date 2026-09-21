@@ -67,7 +67,7 @@ Both installers support the same options and run without configuration questions
 | Option | Default | Effect |
 | :--- | :--- | :--- |
 | `-NoUpdate` | Automatic updates enabled | Saves automatic updates as disabled for subsequent shortcut launches. |
-| `-ReplyLanguage Hebrew` | Hebrew | Adds the Plus instruction to reply in Hebrew. |
+| `-ReplyLanguage Hebrew` | Hebrew | Adds the Plus instruction to reply in Hebrew unless the user explicitly requests another language. |
 | `-ReplyLanguage Off` | — | Removes only the Plus language instruction; does not force English or remove your own rules. |
 
 ```powershell
@@ -101,7 +101,7 @@ irm https://raw.githubusercontent.com/limudim972/codex-plus/main/install.ps1 | i
 
 The installer downloads `patch.ps1`, stages the required module files, installs the local runtime, and launches Codex Plus without opening the interactive maintenance menu or asking configuration questions. Elevation is not requested by default.
 
-New installs and subsequent launches use the regular Codex settings folder, `%USERPROFILE%\.codex`. Existing settings, account, plugins, and task history are shared. Replies are set to Hebrew by default.
+New installs and subsequent launches use the regular Codex settings folder, `%USERPROFILE%\.codex`. Existing settings, account, plugins, and task history are shared. Replies are set to Hebrew by default unless the user explicitly requests another language.
 
 Use `-ReplyLanguage Hebrew` to enable the Hebrew instruction explicitly, or `-ReplyLanguage Off` to remove the Codex Plus language instruction from the shared configuration:
 
@@ -144,7 +144,7 @@ The installer prints `CODEX_PLUS_LAUNCH_PORT=<port>` after launching the fresh w
 ## Usage
 
 - Launch Codex through a `Codex Plus` shortcut when you want the enhanced runtime.
-- Reply language defaults to Hebrew while preserving code, commands, paths, URLs, and product names. Pass `-ReplyLanguage Off` to remove the Codex Plus instruction for that installation or launch, or `-ReplyLanguage Hebrew` to restore it.
+- Reply language defaults to Hebrew unless the user explicitly requests another language, while preserving code, commands, paths, URLs, and product names. Pass `-ReplyLanguage Off` to remove the Codex Plus instruction for that installation or launch, or `-ReplyLanguage Hebrew` to restore it.
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File .\patch.ps1 -Launch -ReplyLanguage Off
@@ -164,7 +164,7 @@ Use one of the following values:
 
 | Value | Behavior |
 | :--- | :--- |
-| `Hebrew` | Adds the Codex Plus instruction to reply in Hebrew while preserving code, commands, paths, URLs, and product names. |
+| `Hebrew` | Adds the Codex Plus instruction to reply in Hebrew unless the user explicitly requests another language, while preserving code, commands, paths, URLs, and product names. |
 | `Off` | Removes the Codex Plus language instruction and leaves Codex's normal language behavior in place. |
 
 The same option is available during installation and launch:
@@ -295,7 +295,7 @@ A complete pass is recorded at `%LOCALAPPDATA%\Codex Plus\compatibility.json` wi
 
 `install.ps1` downloads `patch.ps1` and the module files it needs, then stages them locally before running the patch. Automatic runtime updates verify the downloaded files against the published SHA-256 manifest.
 
-The installer and launcher use `%USERPROFILE%\.codex` as `CODEX_HOME`. When enabled, Codex Plus adds a marked `developer_instructions` entry to the shared `config.toml`; when disabled, it removes only that marked entry. The Electron window profile remains separate. Older data in `%LOCALAPPDATA%\Codex Plus\codex-home` is preserved without being merged or deleted.
+The installer and launcher use `%USERPROFILE%\.codex` as `CODEX_HOME`. When enabled, Codex Plus adds a marked `developer_instructions` entry to the shared `config.toml` and a managed language block to the global `AGENTS.md`; when disabled, it removes only those managed entries. The Electron window profile remains separate. Older data in `%LOCALAPPDATA%\Codex Plus\codex-home` is preserved without being merged or deleted.
 
 For local development, run the installer from a checkout you trust and review the files in `src/` before patching a machine you care about.
 

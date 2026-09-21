@@ -71,8 +71,8 @@
                   {
                       "path":  "src/codex/new-chat-button.ps1",
                       "target":  "src/codex/new-chat-button.ps1",
-                      "size":  74361,
-                      "sha256":  "9a4a14605f3b687e4eb0f0afe43b9f14d8493a9b36429b4b4e41bc2c0dcee6ae"
+                      "size":  75774,
+                      "sha256":  "ba3f8bac4ecf5e590983b3ffea75552ee885d3a87ae13bfcbc187dcc71dbd495"
                   },
                   {
                       "path":  "src/codex/new-window-button.ps1",
@@ -131,8 +131,8 @@
                   {
                       "path":  "src/codex/sidebar-paging.ps1",
                       "target":  "src/codex/sidebar-paging.ps1",
-                      "size":  245486,
-                      "sha256":  "736b24c3f6a5c5776556927b7e2bf374606cfcc311a4154c86c27aa842951fc8"
+                      "size":  248118,
+                      "sha256":  "b814cc4b5f0f69d56b7f9629393fc79120e894f2cf8b3c9ff285a16014b6a20a"
                   },
                   {
                       "path":  "src/codex/auto-continue.ps1",
@@ -149,8 +149,8 @@
                   {
                       "path":  "src/runtime/agent-language.ps1",
                       "target":  "src/runtime/agent-language.ps1",
-                      "size":  4051,
-                      "sha256":  "35173d46434ed29a802a31898f31416bf19628f2bc8d47c12ccde0940e814ecc"
+                      "size":  5310,
+                      "sha256":  "48a3aa651ddb8719ba18567e81545979ec9ad9c39d1dd4fd9ae51d4c9d3d6d4b"
                   },
                   {
                       "path":  "src/runtime/files.ps1",

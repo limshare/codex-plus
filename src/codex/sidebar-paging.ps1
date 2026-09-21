@@ -102,14 +102,60 @@ function Get-CodexSidebarPagingPayload {
   const LIVE_CATALOG_FORCE_REFRESH_MS = 5000;
   const PAGE_START_TIME = Number(window.performance?.timeOrigin || Date.now());
   const nativeThreadUnreadStateCache = new Set();
+  let cachedTaskbarUnreadThreadIds = new Set();
   let taskbarBadgeUpdateScheduled = false;
+
+  function getTaskbarUnreadThreadIds() {
+    const unreadThreadIds = new Set(cachedTaskbarUnreadThreadIds);
+    const addThreadId = (value) => {
+      const threadId = normalizeThreadId(value);
+      if (threadId) unreadThreadIds.add(threadId);
+    };
+
+    // The live catalog is cached during normal sidebar reconciliation, so this
+    // timer remains cheap even while a large thread store is hydrating. Keep
+    // rendered rows as a fallback while the catalog is settling and as a
+    // source for the native unread dot when Codex has not exposed its
+    // attention state through the catalog yet. Deduplicate by thread id so a
+    // native row and its synthetic mirror count only once.
+    const unreadElements = document.querySelectorAll(
+      '[data-codex-plus-thread-unread="true"], [' + THREAD_UNREAD_INDICATOR_ATTR + ']'
+    );
+    for (const element of Array.from(unreadElements)) {
+      const row = element.closest?.(
+        '[' + SYNTHETIC_ROW_ATTR + '="threads"], [data-app-action-sidebar-thread-row], [data-app-action-sidebar-thread-id]'
+      ) || element;
+      addThreadId(row.getAttribute?.('data-codex-plus-thread-id') || getThreadIdForRow(row));
+    }
+
+    try {
+      for (const row of getNativeThreadRows()) {
+        if (getNativeThreadUnreadState(row) === true) {
+          addThreadId(getThreadIdForRow(row));
+        }
+      }
+    } catch {
+    }
+    return unreadThreadIds;
+  }
+
+  function getTaskbarUnreadCount() {
+    return getTaskbarUnreadThreadIds().size;
+  }
 
   function updateCodexTaskbarBadge() {
     taskbarBadgeUpdateScheduled = false;
     const badgeApi = navigator;
     if (!badgeApi || typeof badgeApi.setAppBadge !== 'function') return;
-    const unreadRows = document.querySelectorAll('[data-codex-plus-thread-unread="true"]');
-    const unreadCount = unreadRows.length;
+    let unreadCount = 0;
+    try {
+      unreadCount = getTaskbarUnreadCount();
+    } catch {
+      // A renderer can be between React tree replacements while the live
+      // catalog is being rebuilt. Keep the badge updater non-throwing and let
+      // the next reconciliation retry with the new tree.
+      unreadCount = document.querySelectorAll('[data-codex-plus-thread-unread="true"]').length;
+    }
     const promise = unreadCount > 0
       ? badgeApi.setAppBadge(Math.min(unreadCount, 99))
       : (typeof badgeApi.clearAppBadge === 'function' ? badgeApi.clearAppBadge() : null);
@@ -119,7 +165,11 @@ function Get-CodexSidebarPagingPayload {
   function scheduleCodexTaskbarBadgeUpdate() {
     if (taskbarBadgeUpdateScheduled) return;
     taskbarBadgeUpdateScheduled = true;
-    window.requestAnimationFrame?.(updateCodexTaskbarBadge) || window.setTimeout(updateCodexTaskbarBadge, 0);
+    // requestAnimationFrame can remain suspended while a desktop window is
+    // minimized or behind another window. A timer still runs in that state,
+    // which is required for a taskbar badge whose only purpose is to update
+    // while the app is not in the foreground.
+    window.setTimeout(updateCodexTaskbarBadge, 0);
   }
   const nativeThreadWorkingCache = new Set();
   const projectClosedSuppressedThreadIds = new Set();
@@ -5554,8 +5604,15 @@ function Get-CodexSidebarPagingPayload {
       }
     }
 
-    return Array.from(entriesByThreadId.values())
+    const entries = Array.from(entriesByThreadId.values())
       .sort((left, right) => right.lastModifiedMs - left.lastModifiedMs);
+    cachedTaskbarUnreadThreadIds = new Set(
+      entries
+        .filter((entry) => entry?.unread === true)
+        .map((entry) => normalizeThreadId(entry.id))
+        .filter(Boolean)
+    );
+    return entries;
     });
   }
 
@@ -5952,9 +6009,11 @@ function Get-CodexSidebarPagingPayload {
       syncStartupThreadPreloadIndicators();
       if (THREAD_PRELOAD_ENABLED) window.setTimeout(preloadStartupThreads, 0);
       syncProjectThreadVisibility();
+      scheduleCodexTaskbarBadgeUpdate();
     } finally {
       reconciliationCache = previousReconciliationCache;
       if (wasObserving) observe();
+      scheduleCodexTaskbarBadgeUpdate();
     }
   }
 
@@ -6062,8 +6121,13 @@ function Get-CodexSidebarPagingPayload {
     observer,
     preload: startupThreadPreloadState,
     getSessionMonitorState,
-    getNativeThreadRowStatusState
+    getNativeThreadRowStatusState,
+    getTaskbarUnreadCount
   };
+  // Seed the badge independently of the first full sidebar reconciliation.
+  // Startup can temporarily fail to finish while Codex is hydrating a large
+  // catalog, but the taskbar still needs the unread state immediately.
+  scheduleCodexTaskbarBadgeUpdate();
   window.__CODEX_PLUS_THREAD_RENDER_RECOVERY = threadRenderRecoveryState;
 
   startThreadNavigationLoadingMonitor();

@@ -1,5 +1,6 @@
 $script:CodexPlusAgentLanguageMarker = '# Codex Plus agent language'
-$script:CodexPlusAgentLanguageInstruction = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('16LXoNeUINeR16LXkdeo15nXqiDXm9eR16jXmdeo16og157Xl9eT15wuINep157XldeoINen15XXkywg16TXp9eV15PXldeqLCDXoNeq15nXkdeZ150sINeb16rXldeR15XXqiBVUkwg15XXqdee15XXqiDXnteV16bXqNeZ150g15zXnNeQINep15nXoNeV15ku'))
+$script:CodexPlusAgentLanguageAgentsMarker = '<!-- Codex Plus managed language -->'
+$script:CodexPlusAgentLanguageInstruction = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('16LXoNeUINeR16LXkdeo15nXqiDXkNec15Ag15DXnSDXlNee16nXqtee16kg157Xkden16kg15HXntek15XXqNepINep16TXlCDXkNeX16jXqi4g16nXnteV16gg16fXldeTLCDXpNen15XXk9eV16osINeg16rXmdeR15nXnSwg15vXqteV15HXldeqIFVSTCDXldep157XldeqINee15XXpteo15nXnSDXnNec15Ag16nXmdeg15XXmS4='))
 
 function Get-CodexPlusAgentLanguageInstruction {
     return $script:CodexPlusAgentLanguageInstruction
@@ -59,6 +60,7 @@ function Set-CodexPlusAgentLanguageConfig {
 
     $agentHome = Get-CodexPlusAgentHome
     $path = Get-CodexPlusAgentConfigPath
+    $agentsPath = Join-Path $agentHome 'AGENTS.md'
     if (-not (Test-Path -LiteralPath $agentHome)) {
         New-Item -ItemType Directory -Force -Path $agentHome | Out-Null
     }
@@ -98,8 +100,33 @@ function Set-CodexPlusAgentLanguageConfig {
         ''
     }
 
+    $agentsExisting = if (Test-Path -LiteralPath $agentsPath) {
+        [System.IO.File]::ReadAllText($agentsPath)
+    } else {
+        ''
+    }
+    $escapedAgentsMarker = [regex]::Escape($script:CodexPlusAgentLanguageAgentsMarker)
+    $managedAgentsPattern = "(?m)^$escapedAgentsMarker\r?\n^.*(?:\r?\n|$)"
+    $agentsClean = [regex]::Replace($agentsExisting, $managedAgentsPattern, '')
+    $agentsTrimmed = $agentsClean.Trim()
+    $agentsContent = if ($Enabled) {
+        $managedAgentsBlock = "$script:CodexPlusAgentLanguageAgentsMarker`r`n$(Get-CodexPlusAgentLanguageInstruction)`r`n"
+        if ($agentsTrimmed) {
+            "$managedAgentsBlock`r`n$agentsTrimmed`r`n"
+        } else {
+            $managedAgentsBlock
+        }
+    } elseif ($agentsTrimmed) {
+        "$agentsTrimmed`r`n"
+    } else {
+        ''
+    }
+
     $temporary = "$path.$PID.tmp"
     [System.IO.File]::WriteAllText($temporary, $content, [System.Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $temporary -Destination $path -Force | Out-Null
+    $agentsTemporary = "$agentsPath.$PID.tmp"
+    [System.IO.File]::WriteAllText($agentsTemporary, $agentsContent, [System.Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $agentsTemporary -Destination $agentsPath -Force | Out-Null
     return $path
 }
