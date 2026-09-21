@@ -562,6 +562,16 @@ function Start-CodexPlusGlobalManager {
         $eventSources = [Collections.ArrayList]::new()
         $nativeWindowWatcher = $null
         $pageHealthIntervalMilliseconds = 60000
+        # A page-health probe is deliberately isolated from the manager's
+        # event loop, but the worker itself still needs a hard upper bound.
+        # A renderer that stops answering CDP must not leave the worker alive
+        # forever and make every later health scan look like it started but
+        # never completed.
+        $pageHealthProbeTimeoutMilliseconds = 1500
+        $pageHealthWorkerTimeoutMilliseconds = 10000
+        $pageHealthWatchdogIntervalMilliseconds = 2000
+        $pageHealthRecoveryCheckDelayMilliseconds = 5000
+        $pageHealthReloadCooldownMilliseconds = 300000
         $usageDebounceMilliseconds = 1000
         $usageFallbackIntervalMilliseconds = 60000
         $dashboard = [pscustomobject]@{ State = 'stopped'; PowerShell = $null; Async = $null; Root = $null }
@@ -619,6 +629,18 @@ function Start-CodexPlusGlobalManager {
                             injection_ready = [bool]($instance.InjectedTargetIds.Count -gt 0)
                             injection_target_count = $instance.InjectedTargetIds.Count
                             last_error = $instance.LastError
+                            page_health_scan_running = [bool]$instance.PageHealthScanRunning
+                            page_health_scan_age_ms = if ($instance.PageHealthScanRunning -and $instance.PageHealthScanStartedAt -ne [DateTime]::MinValue) { [int][Math]::Max(0, ([DateTime]::UtcNow - $instance.PageHealthScanStartedAt).TotalMilliseconds) } else { 0 }
+                            page_health_scan_timeout_count = [int]$instance.PageHealthScanTimeoutCount
+                            page_health_active_target = $instance.PageHealthActiveTarget
+                            page_health_target_results = @($instance.PageHealthTargetResults.Values)
+                            page_health_incident_count = [int]$instance.PageHealthIncidentCount
+                            page_health_last_incident = $instance.PageHealthLastIncident
+                            page_health_last_recovery_attempt = $instance.PageHealthLastRecoveryAttempt
+                            page_health_last_recovery_failure = $instance.PageHealthLastRecoveryFailure
+                            page_health_last_recovery = $instance.PageHealthLastRecovery
+                            page_health_native_notice = [string]$instance.PageHealthNativeNotice
+                            page_health_reload_cooldown_until = if ($instance.PageHealthReloadCooldownUntil -and $instance.PageHealthReloadCooldownUntil -ne [DateTime]::MinValue) { $instance.PageHealthReloadCooldownUntil.ToString('o') } else { $null }
                             visible_window_seen = [bool]$instance.HasSeenWindow
                             browser_process_count = @($processDiagnostics | Where-Object { $_.process_role -eq 'browser' }).Count
                             visible_window_count = @($processDiagnostics | ForEach-Object { [int]$_.visible_window_count } | Measure-Object -Sum).Sum
@@ -774,7 +796,9 @@ function Start-CodexPlusGlobalManager {
                 $Instance.WindowTitleOrdinals[$handleKey] = $ordinal
             }
 
-            $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $ordinal -AgentTitle ([string]$Instance.AgentTitle)
+            $baseTitle = Get-CodexDesiredWindowTitle -Ordinal $ordinal -AgentTitle ([string]$Instance.AgentTitle)
+            $nativeNotice = ([string]$Instance.PageHealthNativeNotice).Trim()
+            $desiredTitle = if ($nativeNotice) { '{0} {1}' -f $nativeNotice, $baseTitle } else { $baseTitle }
             # All windows belonging to one registered agent share its stable
             # launcher key, regardless of their individual thread titles.
             $agentSeed = [string]$Instance.Key
@@ -794,6 +818,83 @@ function Start-CodexPlusGlobalManager {
                 }
             }
             return [bool]$changed
+        }
+
+        function Set-ManagerNativePageHealthNotice {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][ValidateSet('incident','recovery-attempt','recovery-failed','recovered')][string]$Phase,
+                [string]$IncidentId = ''
+            )
+
+            if (-not $Instance) { return }
+            if ([string]$Instance.PageHealthNativeNoticePhase -eq $Phase -and
+                [string]$Instance.PageHealthNativeNoticeIncidentId -eq $IncidentId) {
+                return
+            }
+
+            $notice = switch ($Phase) {
+                'incident' { '[Codex Plus: window problem]' }
+                'recovery-attempt' { '[Codex Plus: recovering window]' }
+                'recovery-failed' { '[Codex Plus: window recovery failed]' }
+                'recovered' { '[Codex Plus: window recovered]' }
+            }
+            $Instance.PageHealthNativeNotice = $notice
+            $Instance.PageHealthNativeNoticePhase = $Phase
+            $Instance.PageHealthNativeNoticeIncidentId = $IncidentId
+
+            foreach ($process in @(Get-ManagerMatchingProcesses -Instance $Instance)) {
+                foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId))) {
+                    Set-ManagerNativeWindowTitle `
+                        -Instance $Instance `
+                        -ProcessId ([int]$process.ProcessId) `
+                        -WindowHandle ([int64]$windowHandle) | Out-Null
+                }
+            }
+            Write-ManagerLog -Event 'page-health-native-notice' -Fields @{
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                phase=$Phase
+                incident_id=$IncidentId
+                notice=$notice
+            }
+
+            if ($Phase -eq 'recovered') {
+                Set-ManagerTask `
+                    -Key ("page-health-native-notice-clear:$($Instance.Key)") `
+                    -DelayMilliseconds 15000 `
+                    -Kind 'page-health-native-notice-clear' `
+                    -Data ([pscustomobject]@{ launcher_key=$Instance.Key; incident_id=$IncidentId })
+            }
+        }
+
+        function Clear-ManagerNativePageHealthNotice {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [string]$IncidentId = ''
+            )
+
+            if (-not $Instance) { return }
+            if ([string]$Instance.PageHealthNativeNoticePhase -ne 'recovered' -or
+                ([string]$IncidentId -and [string]$Instance.PageHealthNativeNoticeIncidentId -ne [string]$IncidentId)) {
+                return
+            }
+            $Instance.PageHealthNativeNotice = ''
+            $Instance.PageHealthNativeNoticePhase = ''
+            $Instance.PageHealthNativeNoticeIncidentId = ''
+            foreach ($process in @(Get-ManagerMatchingProcesses -Instance $Instance)) {
+                foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId))) {
+                    Set-ManagerNativeWindowTitle `
+                        -Instance $Instance `
+                        -ProcessId ([int]$process.ProcessId) `
+                        -WindowHandle ([int64]$windowHandle) | Out-Null
+                }
+            }
+            Write-ManagerLog -Event 'page-health-native-notice-cleared' -Fields @{
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                incident_id=$IncidentId
+            }
         }
 
         function Get-ManagerProcessTreeDiagnostics {
@@ -818,6 +919,9 @@ function Start-CodexPlusGlobalManager {
                         process_alive = [bool]($live -and -not $live.HasExited)
                         responding = if ($live) { try { [bool]$live.Responding } catch { $null } } else { $false }
                         start_time = if ($live) { try { $live.StartTime.ToUniversalTime().ToString('o') } catch { $null } } else { $null }
+                        cpu_time_seconds = if ($live) { try { [double]$live.CPU } catch { $null } } else { $null }
+                        working_set_bytes = if ($live) { try { [int64]$live.WorkingSet64 } catch { $null } } else { $null }
+                        thread_count = if ($live) { try { [int]$live.Threads.Count } catch { $null } } else { $null }
                     }
                 }
             )
@@ -1175,6 +1279,7 @@ try {
         kind = 'cdp-injection-complete'
         launcher_key = $LauncherKey
         target_id = $TargetId
+        target_url = $TargetUrl
         error = $errorMessage
     })
     [void]$Shared.Signal.Set()
@@ -1248,7 +1353,8 @@ try {
                 [Parameter(Mandatory)][string]$TargetId,
                 [string]$TargetUrl,
                 [string]$TargetWebSocketDebuggerUrl,
-                [string]$BodyText
+                [string]$BodyText,
+                [string]$IncidentId
             )
 
             if (-not $Instance -or [string]::IsNullOrWhiteSpace($TargetId)) { return }
@@ -1261,6 +1367,7 @@ try {
                 target_id=$TargetId
                 target_url=$TargetUrl
                 body_text=$BodyText
+                incident_id=$IncidentId
             }
 
             $replacementOpened = $false
@@ -1273,8 +1380,10 @@ try {
                     launcher_key=$Instance.Key
                     port=$Instance.Port
                     target_id=$TargetId
+                    incident_id=$IncidentId
                     error=$_.Exception.Message
                 }
+                Record-PageHealthRecoveryAttempt -Instance $Instance -IncidentId $IncidentId -TargetId $TargetId -Result 'replacement-open-error' -ErrorMessage $_.Exception.Message | Out-Null
             }
 
             if (-not $replacementOpened) {
@@ -1283,8 +1392,10 @@ try {
                     launcher_key=$Instance.Key
                     port=$Instance.Port
                     target_id=$TargetId
+                    incident_id=$IncidentId
                     reason='replacement-window-not-opened'
                 }
+                Record-PageHealthRecoveryAttempt -Instance $Instance -IncidentId $IncidentId -TargetId $TargetId -Result 'replacement-window-not-opened' | Out-Null
                 return
             }
 
@@ -1298,8 +1409,11 @@ try {
                     launcher_key=$Instance.Key
                     port=$Instance.Port
                     target_id=$TargetId
+                    incident_id=$IncidentId
                     replacement_opened=$replacementOpened
+                    recovery_result='target-replaced'
                 }
+                Record-PageHealthRecoveryAttempt -Instance $Instance -IncidentId $IncidentId -TargetId $TargetId -Result 'target-replaced' | Out-Null
                 Set-ManagerTask -Key ("target-reconcile:$($Instance.Key):snag") -DelayMilliseconds 250 -Kind 'target-reconcile' -Data $Instance.Key
                 Set-ManagerTask -Key ("refresh:$($Instance.Key)") -DelayMilliseconds 500 -Kind 'refresh' -Data $Instance.Key
             } else {
@@ -1308,18 +1422,29 @@ try {
                     launcher_key=$Instance.Key
                     port=$Instance.Port
                     target_id=$TargetId
+                    incident_id=$IncidentId
                     replacement_opened=$replacementOpened
+                    recovery_result='target-close-error'
                 }
+                Record-PageHealthRecoveryAttempt -Instance $Instance -IncidentId $IncidentId -TargetId $TargetId -Result 'target-close-error' | Out-Null
             }
         }
 
         function Stop-PageHealthScanWorker {
             param($Instance)
             if (-not $Instance) { return }
+            try {
+                if ($Instance.PageHealthScanPowerShell -and $Instance.PageHealthScanAsync -and -not $Instance.PageHealthScanAsync.IsCompleted) {
+                    $Instance.PageHealthScanPowerShell.Stop()
+                }
+            } catch { }
             try { if ($Instance.PageHealthScanPowerShell) { $Instance.PageHealthScanPowerShell.Dispose() } } catch { }
             $Instance.PageHealthScanPowerShell = $null
             $Instance.PageHealthScanAsync = $null
             $Instance.PageHealthScanRunning = $false
+            $Instance.PageHealthScanStartedAt = [DateTime]::MinValue
+            $Instance.PageHealthScanRunId = ''
+            $Instance.PageHealthActiveTarget = $null
         }
 
         function Start-PageHealthScan {
@@ -1330,48 +1455,127 @@ try {
                 return
             }
             Stop-PageHealthScanWorker -Instance $Instance
+            $runId = [guid]::NewGuid().ToString('N')
             $worker = [PowerShell]::Create()
             $workerScript = @'
-param($Shared, [string]$LauncherKey, [int]$Port, [string]$PatchScript)
+param($Shared, [string]$LauncherKey, [int]$Port, [string]$RunId, [string]$PatchScript, [object[]]$KnownTargetIds, [int]$ProbeTimeoutMilliseconds)
 $errorMessage = $null
 try {
     . $PatchScript -SkipMain
-    $snagExpression = @"
+    $knownTargetIdMap = @{}
+    foreach ($knownTargetId in @($KnownTargetIds)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$knownTargetId)) {
+            $knownTargetIdMap[[string]$knownTargetId] = $true
+        }
+    }
+    $probeExpression = @"
 (() => {
   const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+  const documentUrl = String(location.href || '');
+  const readyState = String(document.readyState || '');
   return JSON.stringify({
     snag: /ChatGPT\s+hit\s+a\s+snag/i.test(text) && /Try\s+again\s+to\s+continue/i.test(text),
-    text: text.slice(0, 240)
+    text: text.slice(0, 240),
+    document_url: documentUrl,
+    document_ready_state: readyState,
+    document_present: Boolean(document.documentElement),
+    payload_version: String(window.__CODEX_PLUS_PAYLOAD_VERSION || ''),
+    page_health_listener: window.__CODEX_PLUS_PAGE_HEALTH_NOTICE_LISTENER === true
   });
 })()
 "@
-    foreach ($target in @(Get-CodexDevToolsTargets -Port $Port | Where-Object { Test-CodexDevToolsTarget -Target $_ })) {
+    foreach ($target in @(Get-CodexDevToolsTargets -Port $Port | Where-Object {
+        $_.type -eq 'page' -and $_.webSocketDebuggerUrl -and (
+            ([string]$_.url -like 'app://*') -or
+            ([string]::IsNullOrWhiteSpace([string]$_.url) -and $knownTargetIdMap.ContainsKey([string]$_.id))
+        )
+    })) {
+        $targetStopwatch = [Diagnostics.Stopwatch]::StartNew()
+        $targetStatus = 'unknown'
+        $targetError = $null
+        $documentUrl = [string]$target.url
+        $documentReadyState = ''
+        $documentPresent = $false
+        $payloadVersion = ''
+        $pageHealthListener = $false
+        [void]$Shared.Queue.Enqueue([pscustomobject]@{
+            kind='page-health-target-started'
+            launcher_key=$LauncherKey
+            port=$Port
+            run_id=$RunId
+            target_id=[string]$target.id
+            target_type=[string]$target.type
+            target_url=[string]$target.url
+        })
+        [void]$Shared.Signal.Set()
         try {
             $response = Invoke-CodexCdpCommand `
                 -WebSocketDebuggerUrl $target.webSocketDebuggerUrl `
                 -Command (New-CodexCdpCommand -Id 7102 -Method 'Runtime.evaluate' -Params @{
-                    expression = $snagExpression
+                    expression = $probeExpression
                     returnByValue = $true
                 }) `
-                -TimeoutMilliseconds 1500
+                -TimeoutMilliseconds $ProbeTimeoutMilliseconds
             $responseText = @($response | Where-Object { $_ -is [string] } | Select-Object -Last 1)
-            if ($responseText.Count -eq 0) { continue }
+            if ($responseText.Count -eq 0) {
+                $targetStatus = if ([string]::IsNullOrWhiteSpace([string]$target.url)) { 'document-not-created' } else { 'no-response' }
+                continue
+            }
             $payload = $responseText[0] | ConvertFrom-Json
             $value = [string]$payload.result.result.value
-            if ([string]::IsNullOrWhiteSpace($value)) { continue }
+            if ([string]::IsNullOrWhiteSpace($value)) {
+                $targetStatus = if ([string]::IsNullOrWhiteSpace([string]$target.url)) { 'document-not-created' } else { 'empty-response' }
+                continue
+            }
             $health = $value | ConvertFrom-Json
+            $documentUrl = [string]$health.document_url
+            $documentReadyState = [string]$health.document_ready_state
+            $documentPresent = [bool]$health.document_present
+            $payloadVersion = [string]$health.payload_version
+            $pageHealthListener = [bool]$health.page_health_listener
+            if (-not $documentPresent -or [string]::IsNullOrWhiteSpace($documentUrl)) {
+                $targetStatus = 'document-not-created'
+            } elseif ($documentReadyState -eq 'loading') {
+                $targetStatus = 'document-loading'
+            } else {
+                $targetStatus = 'responsive'
+            }
             if ([bool]$health.snag) {
                 [void]$Shared.Queue.Enqueue([pscustomobject]@{
                     kind='page-health-snag'
                     launcher_key=$LauncherKey
                     port=$Port
+                    run_id=$RunId
                     target_id=[string]$target.id
+                    target_type=[string]$target.type
                     target_url=[string]$target.url
                     target_websocket_debugger_url=[string]$target.webSocketDebuggerUrl
                     body_text=[string]$health.text
                 })
             }
         } catch {
+            $targetError = $_.Exception.Message
+            $targetStatus = if ($targetError -match '(?i)timeout|timed out|cancel') { 'timeout' } else { 'error' }
+        } finally {
+            $targetStopwatch.Stop()
+            [void]$Shared.Queue.Enqueue([pscustomobject]@{
+                kind='page-health-target-result'
+                launcher_key=$LauncherKey
+                port=$Port
+                run_id=$RunId
+                target_id=[string]$target.id
+                target_type=[string]$target.type
+                target_url=[string]$target.url
+                document_url=$documentUrl
+                document_ready_state=$documentReadyState
+                document_present=$documentPresent
+                payload_version=$payloadVersion
+                page_health_listener=$pageHealthListener
+                status=$targetStatus
+                duration_ms=[int]$targetStopwatch.Elapsed.TotalMilliseconds
+                error=$targetError
+            })
+            [void]$Shared.Signal.Set()
         }
     }
 } catch {
@@ -1381,20 +1585,527 @@ try {
         kind='page-health-scan-complete'
         launcher_key=$LauncherKey
         port=$Port
+        run_id=$RunId
         error=$errorMessage
     })
     [void]$Shared.Signal.Set()
 }
 '@
             $patchScript = Join-Path $runtimeRoot 'patch.ps1'
-            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($patchScript)
+            $knownTargetIds = @($Instance.KnownTargetUrls.Keys | ForEach-Object { [string]$_ })
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($runId).AddArgument($patchScript).AddArgument($knownTargetIds).AddArgument($pageHealthProbeTimeoutMilliseconds)
             $Instance.PageHealthScanPowerShell = $worker
+            $Instance.PageHealthScanRunId = $runId
+            $Instance.PageHealthScanStartedAt = [DateTime]::UtcNow
+            $Instance.PageHealthActiveTarget = $null
+            $Instance.PageHealthTargetResults.Clear()
             $Instance.PageHealthScanRunning = $true
             $Instance.PageHealthScanPending = $false
             $Instance.PageHealthScanAsync = $worker.BeginInvoke()
             Add-EventCount 'page_health_scan_started'
-            Write-ManagerLog -Event 'page-health-scan-started' -Fields @{ launcher_key=$Instance.Key; port=$Instance.Port }
+            Write-ManagerLog -Event 'page-health-scan-started' -Fields @{ launcher_key=$Instance.Key; port=$Instance.Port; run_id=$runId }
             Set-ManagerTask -Key ("page-health:$($Instance.Key)") -DelayMilliseconds $pageHealthIntervalMilliseconds -Kind 'page-health-scan' -Data $Instance.Key
+            Set-ManagerTask -Key ("page-health-watchdog:$($Instance.Key)") -DelayMilliseconds $pageHealthWatchdogIntervalMilliseconds -Kind 'page-health-watchdog' -Data $Instance.Key
+        }
+
+        function Get-PageHealthNoticeDetail {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][ValidateSet('incident','recovery-attempt','recovery-failed','recovered')][string]$Phase
+            )
+
+            if (-not $Instance -or -not $Instance.PageHealthLastIncident) { return $null }
+            $incident = $Instance.PageHealthLastIncident
+            $rendererDiagnostics = @(
+                @($incident.process_tree_diagnostics) |
+                    Where-Object { [string]$_.process_role -eq 'renderer' } |
+                    ForEach-Object {
+                        [ordered]@{
+                            process_id = [int]$_.process_id
+                            responding = $_.responding
+                            cpu_time_seconds = $_.cpu_time_seconds
+                            working_set_bytes = $_.working_set_bytes
+                            thread_count = $_.thread_count
+                        }
+                    } |
+                    Select-Object -First 8
+            )
+            $targetResults = @(
+                @($incident.target_results) | ForEach-Object {
+                    [ordered]@{
+                        target_id = [string]$_.target_id
+                        target_type = [string]$_.target_type
+                        target_url = [string]$_.target_url
+                        document_url = [string]$_.document_url
+                        document_ready_state = [string]$_.document_ready_state
+                        document_present = $_.document_present
+                        payload_version = [string]$_.payload_version
+                        page_health_listener = $_.page_health_listener
+                        status = [string]$_.status
+                        duration_ms = $_.duration_ms
+                        error = [string]$_.error
+                    }
+                } | Select-Object -First 20
+            )
+            $cdpSnapshot = if ($incident.cdp_snapshot) {
+                [ordered]@{
+                    endpoint_reachable = $incident.cdp_snapshot.endpoint_reachable
+                    version_ok = $incident.cdp_snapshot.version_ok
+                    target_count = $incident.cdp_snapshot.target_count
+                    codex_page_count = $incident.cdp_snapshot.codex_page_count
+                    error = [string]$incident.cdp_snapshot.error
+                }
+            } else { $null }
+            [ordered]@{
+                phase = $Phase
+                incident_id = [string]$incident.incident_id
+                detected_at = [string]$incident.detected_at
+                reason = [string]$incident.reason
+                diagnostic_stage = [string]$incident.diagnostic_stage
+                target_id = [string]$incident.target_id
+                target_url = [string]$incident.target_url
+                target_status = [string]$incident.target_status
+                body_text = [string]$incident.body_text
+                renderer_diagnostics = $rendererDiagnostics
+                target_results = $targetResults
+                cdp_snapshot = $cdpSnapshot
+                recovery_attempt = $Instance.PageHealthLastRecoveryAttempt
+                recovery_failure = $Instance.PageHealthLastRecoveryFailure
+                recovery = $Instance.PageHealthLastRecovery
+            }
+        }
+
+        function Publish-CodexPageHealthNoticeToTarget {
+            param(
+                [Parameter(Mandatory)]$Target,
+                [Parameter(Mandatory)]$NoticeDetail
+            )
+
+            if (-not $Target -or [string]::IsNullOrWhiteSpace([string]$Target.webSocketDebuggerUrl)) { return $false }
+            try {
+                $noticeJson = $NoticeDetail | ConvertTo-Json -Depth 12 -Compress
+                $command = New-CodexCdpCommand -Id 95 -Method 'Runtime.evaluate' -Params @{
+                    expression = "window.dispatchEvent(new CustomEvent('codex-plus-page-health-notice',{detail:$noticeJson}));"
+                    returnByValue = $true
+                }
+                Invoke-CodexCdpCommand `
+                    -WebSocketDebuggerUrl ([string]$Target.webSocketDebuggerUrl) `
+                    -Command $command `
+                    -TimeoutMilliseconds 1500 | Out-Null
+                return $true
+            } catch {
+                return $false
+            }
+        }
+
+        function Publish-CodexPageHealthNotice {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][ValidateSet('incident','recovery-attempt','recovery-failed','recovered')][string]$Phase
+            )
+
+            if (-not $Instance -or -not $Instance.PageHealthLastIncident) { return }
+            $noticeDetail = Get-PageHealthNoticeDetail -Instance $Instance -Phase $Phase
+            if (-not $noticeDetail) { return }
+            $publishedCount = 0
+            foreach ($target in @(Get-CodexDevToolsTargets -Port ([int]$Instance.Port) | Where-Object { Test-CodexDevToolsTarget -Target $_ })) {
+                if (Publish-CodexPageHealthNoticeToTarget -Target $target -NoticeDetail $noticeDetail) {
+                    $publishedCount++
+                }
+            }
+            Add-EventCount 'page_health_ui_notice_published'
+            Write-ManagerLog -Event 'page-health-ui-notice-published' -Fields @{
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                phase=$Phase
+                incident_id=[string]$noticeDetail.incident_id
+                target_count=$publishedCount
+            }
+        }
+
+        function Get-PageHealthDiagnosticStage {
+            param(
+                [string]$Reason,
+                [string]$TargetStatus,
+                [string]$TargetUrl,
+                [object[]]$TargetResults = @()
+            )
+
+            $results = @($TargetResults)
+            if ($TargetStatus -eq 'document-not-created' -or
+                ($results | Where-Object { [string]$_.status -eq 'document-not-created' }).Count -gt 0 -or
+                ($Reason -eq 'scan-timeout' -and [string]::IsNullOrWhiteSpace($TargetUrl))) {
+                return 'renderer-stuck-before-document'
+            }
+            if ($TargetStatus -in @('timeout','no-response','empty-response') -or
+                ($results | Where-Object { [string]$_.status -in @('timeout','no-response','empty-response') }).Count -gt 0) {
+                return 'renderer-unresponsive'
+            }
+            return $Reason
+        }
+
+        function Record-PageHealthIncident {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][string]$Reason,
+                [string]$RunId,
+                [string]$TargetId,
+                [string]$TargetUrl,
+                [string]$TargetStatus,
+                [string]$BodyText,
+                $ActiveTarget,
+                [object[]]$TargetResults = @(),
+                [object[]]$KnownTargets = @()
+            )
+
+            if (-not $Instance) { return $null }
+            $incidentId = [guid]::NewGuid().ToString('N')
+            $detectedAt = [DateTimeOffset]::UtcNow.ToString('o')
+            $diagnosticStage = Get-PageHealthDiagnosticStage `
+                -Reason $Reason `
+                -TargetStatus $TargetStatus `
+                -TargetUrl $TargetUrl `
+                -TargetResults @($TargetResults)
+            $bodySummary = [string]$BodyText
+            if ($bodySummary.Length -gt 240) { $bodySummary = $bodySummary.Substring(0, 240) }
+            $processDiagnostics = @()
+            $processTreeDiagnostics = @()
+            $cdpSnapshot = $null
+            $diagnosticError = $null
+            try { $processDiagnostics = @(Get-ManagerProcessDiagnostics -Instance $Instance) } catch { $diagnosticError = $_.Exception.Message }
+            try { $processTreeDiagnostics = @(Get-ManagerProcessTreeDiagnostics -Instance $Instance) } catch { if (-not $diagnosticError) { $diagnosticError = $_.Exception.Message } }
+            try { $cdpSnapshot = Get-ManagerCdpDiagnostics -Port ([int]$Instance.Port) -KnownTargets @($KnownTargets) } catch { if (-not $diagnosticError) { $diagnosticError = $_.Exception.Message } }
+
+            $incidentFields = [ordered]@{
+                incident_id = $incidentId
+                detected_at = $detectedAt
+                reason = $Reason
+                diagnostic_stage = $diagnosticStage
+                launcher_key = $Instance.Key
+                port = $Instance.Port
+                run_id = $RunId
+                target_id = $TargetId
+                target_url = $TargetUrl
+                target_status = $TargetStatus
+                body_text = $bodySummary
+                active_target = $ActiveTarget
+                known_targets = @($KnownTargets | Select-Object -First 20)
+                target_results = @($TargetResults | Select-Object -First 20)
+                cdp_snapshot = $cdpSnapshot
+                process_diagnostics = $processDiagnostics
+                process_tree_diagnostics = $processTreeDiagnostics
+                diagnostic_error = $diagnosticError
+            }
+            $Instance.PageHealthIncidentCount = [int]$Instance.PageHealthIncidentCount + 1
+            $Instance.PageHealthLastIncident = [pscustomobject]$incidentFields
+            $Instance.PageHealthLastRecoveryAttempt = $null
+            $Instance.PageHealthLastRecoveryFailure = $null
+            $Instance.PageHealthLastRecovery = $null
+            Add-EventCount 'page_health_incident'
+            Write-ManagerLog -Event 'page-health-incident' -Fields $incidentFields
+            Set-ManagerNativePageHealthNotice -Instance $Instance -Phase 'incident' -IncidentId $incidentId
+            Publish-CodexPageHealthNotice -Instance $Instance -Phase 'incident'
+            return $Instance.PageHealthLastIncident
+        }
+
+        function Record-PageHealthRecoveryAttempt {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [string]$IncidentId,
+                [string]$TargetId,
+                [Parameter(Mandatory)][string]$Result,
+                [string]$ErrorMessage = '',
+                [string]$Action = 'replace-snagged-window',
+                [string]$TargetUrl = ''
+            )
+
+            if (-not $Instance) { return $null }
+            $recovery = [ordered]@{
+                incident_id = $IncidentId
+                attempted_at = [DateTimeOffset]::UtcNow.ToString('o')
+                action = $Action
+                result = $Result
+                target_id = $TargetId
+                target_url = $TargetUrl
+                acknowledged = ($Result -eq 'reload-acknowledged')
+                error = $ErrorMessage
+            }
+            $Instance.PageHealthLastRecoveryAttempt = [pscustomobject]$recovery
+            Write-ManagerLog -Event 'page-health-recovery-attempt' -Fields @{
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                incident_id=$IncidentId
+                target_id=$TargetId
+                result=$Result
+                action=$Action
+                error=$ErrorMessage
+            }
+            $failedResults = @('reload-command-timeout','reload-command-error','replacement-open-error','replacement-window-not-opened','target-close-error','recovery-error')
+            $phase = if ($failedResults -contains $Result) { 'recovery-failed' } else { 'recovery-attempt' }
+            Set-ManagerNativePageHealthNotice -Instance $Instance -Phase $phase -IncidentId $IncidentId
+            Publish-CodexPageHealthNotice -Instance $Instance -Phase $phase
+            return $Instance.PageHealthLastRecoveryAttempt
+        }
+
+        function Record-PageHealthRecoveryFailed {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [string]$IncidentId,
+                [string]$TargetId,
+                [Parameter(Mandatory)][string]$Result,
+                [string]$ErrorMessage = '',
+                $TargetResult = $null
+            )
+
+            if (-not $Instance) { return $null }
+            if ($Instance.PageHealthLastRecoveryFailure -and
+                [string]$Instance.PageHealthLastRecoveryFailure.incident_id -eq $IncidentId) {
+                return $Instance.PageHealthLastRecoveryFailure
+            }
+            $failure = [ordered]@{
+                incident_id = $IncidentId
+                failed_at = [DateTimeOffset]::UtcNow.ToString('o')
+                action = if ($Instance.PageHealthLastRecoveryAttempt) { [string]$Instance.PageHealthLastRecoveryAttempt.action } else { '' }
+                result = $Result
+                target_id = $TargetId
+                error = $ErrorMessage
+                target_result = $TargetResult
+            }
+            $Instance.PageHealthLastRecoveryFailure = [pscustomobject]$failure
+            Add-EventCount 'page_health_recovery_failed'
+            Write-ManagerLog -Event 'page-health-recovery-failed' -Fields @{
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                incident_id=$IncidentId
+                target_id=$TargetId
+                result=$Result
+                error=$ErrorMessage
+                target_result=$TargetResult
+            }
+            Set-ManagerNativePageHealthNotice -Instance $Instance -Phase 'recovery-failed' -IncidentId $IncidentId
+            Publish-CodexPageHealthNotice -Instance $Instance -Phase 'recovery-failed'
+            return $Instance.PageHealthLastRecoveryFailure
+        }
+
+        function Record-PageHealthRecoveryObserved {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [string]$ScanRunId
+            )
+
+            if (-not $Instance -or -not $Instance.PageHealthLastIncident -or $Instance.PageHealthLastRecovery) { return $null }
+            $incidentRunId = [string]$Instance.PageHealthLastIncident.run_id
+            if ([string]::IsNullOrWhiteSpace($ScanRunId) -or $incidentRunId -eq $ScanRunId) { return $null }
+            $targetResults = @($Instance.PageHealthTargetResults.Values)
+            if ($targetResults.Count -eq 0 -or @($targetResults | Where-Object { [string]$_.status -ne 'responsive' }).Count -gt 0) { return $null }
+
+            $recovery = [ordered]@{
+                incident_id = [string]$Instance.PageHealthLastIncident.incident_id
+                observed_at = [DateTimeOffset]::UtcNow.ToString('o')
+                scan_run_id = $ScanRunId
+                target_results = $targetResults
+                recovery_attempt = $Instance.PageHealthLastRecoveryAttempt
+            }
+            $Instance.PageHealthLastRecovery = [pscustomobject]$recovery
+            Add-EventCount 'page_health_recovery_observed'
+            Write-ManagerLog -Event 'page-health-recovery-observed' -Fields @{
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                incident_id=[string]$recovery.incident_id
+                scan_run_id=$ScanRunId
+                target_results=$targetResults
+                recovery_attempt=$Instance.PageHealthLastRecoveryAttempt
+            }
+            Publish-CodexPageHealthNotice -Instance $Instance -Phase 'recovered'
+            Set-ManagerNativePageHealthNotice -Instance $Instance -Phase 'recovered' -IncidentId ([string]$recovery.incident_id)
+            return $Instance.PageHealthLastRecovery
+        }
+
+        function Invoke-PageHealthReload {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)]$Incident
+            )
+
+            if (-not $Instance -or -not $Incident) { return $null }
+            if ($Instance.PageHealthReloadCooldownUntil -and
+                $Instance.PageHealthReloadCooldownUntil -gt [DateTime]::UtcNow) {
+                Write-ManagerLog -Event 'page-health-reload-skipped' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    incident_id=[string]$Incident.incident_id
+                    reason='reload-cooldown'
+                    cooldown_until=$Instance.PageHealthReloadCooldownUntil.ToString('o')
+                }
+                return $null
+            }
+
+            $targetId = [string]$Incident.target_id
+            if ([string]::IsNullOrWhiteSpace($targetId) -and $Incident.active_target) {
+                $targetId = [string]$Incident.active_target.target_id
+            }
+            if ([string]::IsNullOrWhiteSpace($targetId)) {
+                $targetId = [string](@($Incident.target_results | Where-Object {
+                    [string]$_.status -in @('timeout','no-response','document-not-created')
+                } | Select-Object -First 1).target_id)
+            }
+            if ([string]::IsNullOrWhiteSpace($targetId)) {
+                Write-ManagerLog -Event 'page-health-reload-skipped' -Fields @{
+                    launcher_key=$Instance.Key
+                    port=$Instance.Port
+                    incident_id=[string]$Incident.incident_id
+                    reason='target-missing'
+                }
+                Record-PageHealthRecoveryAttempt `
+                    -Instance $Instance `
+                    -IncidentId ([string]$Incident.incident_id) `
+                    -TargetId '' `
+                    -TargetUrl ([string]$Incident.target_url) `
+                    -Action 'reload' `
+                    -Result 'reload-target-missing' | Out-Null
+                return $Instance.PageHealthLastRecoveryAttempt
+            }
+
+            $target = @(Get-CodexDevToolsTargets -Port ([int]$Instance.Port) | Where-Object {
+                [string]$_.id -eq $targetId -and [string]$_.type -eq 'page'
+            } | Select-Object -First 1)
+            $targetUrl = if ($target.Count -gt 0) { [string]$target[0].url } else { [string]$Incident.target_url }
+            $webSocketDebuggerUrl = if ($target.Count -gt 0) {
+                [string]$target[0].webSocketDebuggerUrl
+            } else {
+                "ws://127.0.0.1:$($Instance.Port)/devtools/page/$targetId"
+            }
+            if ([string]::IsNullOrWhiteSpace($webSocketDebuggerUrl)) {
+                Record-PageHealthRecoveryAttempt `
+                    -Instance $Instance `
+                    -IncidentId ([string]$Incident.incident_id) `
+                    -TargetId $targetId `
+                    -TargetUrl $targetUrl `
+                    -Action 'reload' `
+                    -Result 'reload-target-missing' | Out-Null
+                return $Instance.PageHealthLastRecoveryAttempt
+            }
+
+            $Instance.PageHealthReloadCooldownUntil = [DateTime]::UtcNow.AddMilliseconds($pageHealthReloadCooldownMilliseconds)
+            try {
+                $command = New-CodexCdpCommand -Id 7401 -Method 'Page.reload' -Params @{ ignoreCache = $false }
+                $response = Invoke-CodexCdpCommand `
+                    -WebSocketDebuggerUrl $webSocketDebuggerUrl `
+                    -Command $command `
+                    -TimeoutMilliseconds $pageHealthProbeTimeoutMilliseconds
+                $responseText = @($response | Where-Object { $_ -is [string] } | Select-Object -Last 1)
+                if ($responseText.Count -eq 0) { throw 'Page.reload returned no CDP response.' }
+                $responsePayload = $responseText[0] | ConvertFrom-Json
+                if ($responsePayload.error) {
+                    throw ([string]$responsePayload.error.message)
+                }
+                $attempt = Record-PageHealthRecoveryAttempt `
+                    -Instance $Instance `
+                    -IncidentId ([string]$Incident.incident_id) `
+                    -TargetId $targetId `
+                    -TargetUrl $targetUrl `
+                    -Action 'reload' `
+                    -Result 'reload-acknowledged'
+                Set-ManagerTask `
+                    -Key ("page-health-recovery-check:$($Instance.Key)") `
+                    -DelayMilliseconds $pageHealthRecoveryCheckDelayMilliseconds `
+                    -Kind 'page-health-recovery-check' `
+                    -Data ([pscustomobject]@{ launcher_key=$Instance.Key; incident_id=[string]$Incident.incident_id; target_id=$targetId })
+                return $attempt
+            } catch {
+                Record-PageHealthRecoveryAttempt `
+                    -Instance $Instance `
+                    -IncidentId ([string]$Incident.incident_id) `
+                    -TargetId $targetId `
+                    -TargetUrl $targetUrl `
+                    -Action 'reload' `
+                    -Result 'reload-command-timeout' `
+                    -ErrorMessage $_.Exception.Message | Out-Null
+                return $Instance.PageHealthLastRecoveryAttempt
+            }
+        }
+
+        function Invoke-PageHealthScanWatchdog {
+            param($Instance)
+            if (-not $Instance -or -not $Instance.PageHealthScanRunning) { return }
+            if (-not $Instance.PageHealthScanStartedAt -or $Instance.PageHealthScanStartedAt -eq [DateTime]::MinValue) { return }
+            if ($Instance.PageHealthScanAsync -and $Instance.PageHealthScanAsync.IsCompleted) { return }
+
+            $ageMilliseconds = [int][Math]::Max(0, ([DateTime]::UtcNow - $Instance.PageHealthScanStartedAt).TotalMilliseconds)
+            if ($ageMilliseconds -lt $pageHealthWorkerTimeoutMilliseconds) {
+                Set-ManagerTask -Key ("page-health-watchdog:$($Instance.Key)") -DelayMilliseconds $pageHealthWatchdogIntervalMilliseconds -Kind 'page-health-watchdog' -Data $Instance.Key
+                return
+            }
+
+            $targetResults = @($Instance.PageHealthTargetResults.Values)
+            $knownTargets = @(
+                foreach ($targetId in @($Instance.KnownTargetUrls.Keys)) {
+                    [ordered]@{
+                        target_id = [string]$targetId
+                        target_type = 'page'
+                        target_url = [string]$Instance.KnownTargetUrls[$targetId]
+                    }
+                }
+            )
+            $runId = [string]$Instance.PageHealthScanRunId
+            $activeTarget = $Instance.PageHealthActiveTarget
+            $pending = [bool]$Instance.PageHealthScanPending
+            $incident = Record-PageHealthIncident `
+                -Instance $Instance `
+                -Reason 'scan-timeout' `
+                -RunId $runId `
+                -TargetId ([string]$activeTarget.target_id) `
+                -TargetUrl ([string]$activeTarget.target_url) `
+                -TargetStatus 'timeout' `
+                -ActiveTarget $activeTarget `
+                -TargetResults $targetResults `
+                -KnownTargets $knownTargets
+            Add-EventCount 'page_health_scan_timeout'
+            Write-ManagerLog -Event 'page-health-scan-timeout' -Fields @{
+                incident_id=[string]$incident.incident_id
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                run_id=$runId
+                scan_age_ms=$ageMilliseconds
+                active_target=$activeTarget
+                target_results=$targetResults
+                pending=$pending
+            }
+
+            # One bounded reload attempt is part of the incident state machine.
+            # It is cooldown-protected and followed by one recovery check; it
+            # never becomes a tight reload loop when a renderer is frozen.
+            Invoke-PageHealthReload -Instance $Instance -Incident $incident | Out-Null
+
+            Stop-PageHealthScanWorker -Instance $Instance
+            $Instance.PageHealthScanTimeoutCount = [int]$Instance.PageHealthScanTimeoutCount + 1
+            $Instance.PageHealthScanLastTimeoutAt = [DateTime]::UtcNow
+            $Instance.PageHealthScanPending = $false
+            # Do not immediately retry a renderer that just stopped answering;
+            # the next bounded scan will still collect evidence without
+            # multiplying workers or keeping the manager busy in a retry loop.
+            Set-ManagerTask -Key ("page-health:$($Instance.Key)") -DelayMilliseconds $pageHealthIntervalMilliseconds -Kind 'page-health-scan' -Data $Instance.Key
+        }
+
+        function Resolve-PageHealthMessageInstance {
+            param($Message)
+            $key = [string]$Message.launcher_key
+            $instance = $null
+            if ($instances.ContainsKey($key)) {
+                $instance = $instances[$key]
+            } elseif ($Message.port) {
+                $messagePort = 0
+                [void][int]::TryParse([string]$Message.port, [ref]$messagePort)
+                $portMatches = @($instances.Values | Where-Object { [int]$_.Port -eq $messagePort })
+                if ($portMatches.Count -eq 1) {
+                    $instance = $portMatches[0]
+                    $key = [string]$instance.Key
+                }
+            }
+            if ($instance) {
+                return [pscustomobject]@{ Key=$key; Instance=$instance }
+            }
+            return $null
         }
 
         function Refresh-ManagerInstance {
@@ -2501,6 +3212,21 @@ try {
                         PageHealthScanAsync = $null
                         PageHealthScanRunning = $false
                         PageHealthScanPending = $false
+                        PageHealthScanStartedAt = [DateTime]::MinValue
+                        PageHealthScanRunId = ''
+                        PageHealthScanLastTimeoutAt = [DateTime]::MinValue
+                        PageHealthScanTimeoutCount = 0
+                        PageHealthActiveTarget = $null
+                        PageHealthTargetResults = [hashtable]::Synchronized(@{})
+                        PageHealthIncidentCount = 0
+                        PageHealthLastIncident = $null
+                        PageHealthLastRecoveryAttempt = $null
+                        PageHealthLastRecoveryFailure = $null
+                        PageHealthLastRecovery = $null
+                        PageHealthNativeNotice = ''
+                        PageHealthNativeNoticePhase = ''
+                        PageHealthNativeNoticeIncidentId = ''
+                        PageHealthReloadCooldownUntil = [DateTime]::MinValue
                         SnagRecoveryTargets = [hashtable]::Synchronized(@{})
                         Payload = $null
                         LastRefresh = $null
@@ -2901,44 +3627,146 @@ try {
                             $instance.LastError = $null
                             $instance.InjectedTargetIds[$targetId] = $true
                             Write-ManagerLog -Event 'cdp-injected' -Fields @{ launcher_key=$key; target_id=$targetId }
+                            if ($instance.PageHealthLastIncident) {
+                                $noticePhase = if ($instance.PageHealthLastRecovery) {
+                                    'recovered'
+                                } elseif ($instance.PageHealthLastRecoveryAttempt) {
+                                    'recovery-attempt'
+                                } else {
+                                    'incident'
+                                }
+                                $noticeDetail = Get-PageHealthNoticeDetail -Instance $instance -Phase $noticePhase
+                                $noticeTarget = [pscustomobject]@{
+                                    id = $targetId
+                                    type = 'page'
+                                    url = [string]$Message.target_url
+                                    webSocketDebuggerUrl = "ws://127.0.0.1:$($instance.Port)/devtools/page/$targetId"
+                                }
+                                Publish-CodexPageHealthNoticeToTarget -Target $noticeTarget -NoticeDetail $noticeDetail | Out-Null
+                            }
                         }
                     }
                 }
                 'page-health-snag' {
-                    $key = [string]$Message.launcher_key
-                    $instance = $null
-                    if ($instances.ContainsKey($key)) {
-                        $instance = $instances[$key]
-                    } elseif ($Message.port) {
-                        $messagePort = 0
-                        [void][int]::TryParse([string]$Message.port, [ref]$messagePort)
-                        $portMatches = @($instances.Values | Where-Object { [int]$_.Port -eq $messagePort })
-                        if ($portMatches.Count -eq 1) {
-                            $instance = $portMatches[0]
-                            $key = [string]$instance.Key
-                        }
-                    }
-                    if ($instance) {
-                        try {
-                            Replace-ManagerSnaggedWindow `
+                    $resolved = Resolve-PageHealthMessageInstance -Message $Message
+                    if ($resolved) {
+                        $instance = $resolved.Instance
+                        $key = $resolved.Key
+                        if (-not $Message.run_id -or [string]$Message.run_id -eq [string]$instance.PageHealthScanRunId) {
+                            $knownTargets = @(
+                                foreach ($targetId in @($instance.KnownTargetUrls.Keys)) {
+                                    [ordered]@{
+                                        target_id = [string]$targetId
+                                        target_type = 'page'
+                                        target_url = [string]$instance.KnownTargetUrls[$targetId]
+                                    }
+                                }
+                            )
+                            $snagTarget = [ordered]@{
+                                target_id = [string]$Message.target_id
+                                target_type = [string]$Message.target_type
+                                target_url = [string]$Message.target_url
+                                status = 'snag'
+                            }
+                            $incident = Record-PageHealthIncident `
                                 -Instance $instance `
+                                -Reason 'snag-page' `
+                                -RunId ([string]$Message.run_id) `
                                 -TargetId ([string]$Message.target_id) `
                                 -TargetUrl ([string]$Message.target_url) `
-                                -TargetWebSocketDebuggerUrl ([string]$Message.target_websocket_debugger_url) `
-                                -BodyText ([string]$Message.body_text)
-                        } catch {
-                            Write-ManagerLog -Event 'snag-window-replacement-error' -Fields @{
+                                -TargetStatus 'snag' `
+                                -BodyText ([string]$Message.body_text) `
+                                -ActiveTarget $snagTarget `
+                                -TargetResults @($snagTarget) `
+                                -KnownTargets $knownTargets
+                            try {
+                                Replace-ManagerSnaggedWindow `
+                                    -Instance $instance `
+                                    -TargetId ([string]$Message.target_id) `
+                                    -TargetUrl ([string]$Message.target_url) `
+                                    -TargetWebSocketDebuggerUrl ([string]$Message.target_websocket_debugger_url) `
+                                    -BodyText ([string]$Message.body_text) `
+                                    -IncidentId ([string]$incident.incident_id)
+                            } catch {
+                                Write-ManagerLog -Event 'snag-window-replacement-error' -Fields @{
+                                    launcher_key=$key
+                                    port=[int]$Message.port
+                                    incident_id=[string]$incident.incident_id
+                                    target_id=[string]$Message.target_id
+                                    error=$_.Exception.ToString()
+                                }
+                                Record-PageHealthRecoveryAttempt -Instance $instance -IncidentId ([string]$incident.incident_id) -TargetId ([string]$Message.target_id) -Result 'recovery-error' -ErrorMessage $_.Exception.Message | Out-Null
+                            }
+                        } else {
+                            Write-ManagerLog -Event 'page-health-snag-stale' -Fields @{
                                 launcher_key=$key
+                                port=[int]$Message.port
+                                run_id=[string]$Message.run_id
+                                active_run_id=[string]$instance.PageHealthScanRunId
                                 target_id=[string]$Message.target_id
-                                error=$_.Exception.ToString()
                             }
                         }
                     } else {
+                        $key = [string]$Message.launcher_key
                         Write-ManagerLog -Event 'snag-window-replacement-skipped' -Fields @{
                             launcher_key=$key
                             port=[int]$Message.port
                             target_id=[string]$Message.target_id
                             reason='instance-not-registered'
+                        }
+                    }
+                }
+                'page-health-target-started' {
+                    $resolved = Resolve-PageHealthMessageInstance -Message $Message
+                    if ($resolved -and [string]$Message.run_id -eq [string]$resolved.Instance.PageHealthScanRunId) {
+                        $resolved.Instance.PageHealthActiveTarget = [ordered]@{
+                            target_id = [string]$Message.target_id
+                            target_type = [string]$Message.target_type
+                            target_url = [string]$Message.target_url
+                            started_at = [DateTimeOffset]::UtcNow.ToString('o')
+                        }
+                        Write-ManagerLog -Event 'page-health-target-started' -Fields @{
+                            launcher_key=$resolved.Key
+                            port=[int]$Message.port
+                            run_id=[string]$Message.run_id
+                            target_id=[string]$Message.target_id
+                            target_type=[string]$Message.target_type
+                            target_url=[string]$Message.target_url
+                        }
+                    }
+                }
+                'page-health-target-result' {
+                    $resolved = Resolve-PageHealthMessageInstance -Message $Message
+                    if ($resolved -and [string]$Message.run_id -eq [string]$resolved.Instance.PageHealthScanRunId) {
+                        $targetId = [string]$Message.target_id
+                        $result = [pscustomobject][ordered]@{
+                            run_id = [string]$Message.run_id
+                            target_id = $targetId
+                            target_type = [string]$Message.target_type
+                            target_url = [string]$Message.target_url
+                            document_url = [string]$Message.document_url
+                            document_ready_state = [string]$Message.document_ready_state
+                            document_present = [bool]$Message.document_present
+                            payload_version = [string]$Message.payload_version
+                            page_health_listener = [bool]$Message.page_health_listener
+                            status = [string]$Message.status
+                            duration_ms = [int]$Message.duration_ms
+                            error = [string]$Message.error
+                        }
+                        $resolved.Instance.PageHealthTargetResults[$targetId] = $result
+                        if ($resolved.Instance.PageHealthActiveTarget -and [string]$resolved.Instance.PageHealthActiveTarget.target_id -eq $targetId) {
+                            $resolved.Instance.PageHealthActiveTarget = $null
+                        }
+                        Write-ManagerLog -Event 'page-health-target-result' -Fields @{
+                            launcher_key=$resolved.Key
+                            port=[int]$Message.port
+                            run_id=[string]$Message.run_id
+                            target_id=$targetId
+                            target_type=[string]$Message.target_type
+                            target_url=[string]$Message.target_url
+                            status=[string]$Message.status
+                            duration_ms=[int]$Message.duration_ms
+                            error=[string]$Message.error
                         }
                     }
                 }
@@ -2957,12 +3785,51 @@ try {
                         }
                     }
                     if ($instance) {
+                        if ($Message.run_id -and [string]$Message.run_id -ne [string]$instance.PageHealthScanRunId) {
+                            Write-ManagerLog -Event 'page-health-scan-stale-complete' -Fields @{
+                                launcher_key=$key
+                                port=[int]$Message.port
+                                run_id=[string]$Message.run_id
+                                active_run_id=[string]$instance.PageHealthScanRunId
+                            }
+                            break
+                        }
                         $pending = [bool]$instance.PageHealthScanPending
                         try {
                             if ($instance.PageHealthScanPowerShell -and $instance.PageHealthScanAsync) {
                                 $instance.PageHealthScanPowerShell.EndInvoke($instance.PageHealthScanAsync) | Out-Null
                             }
                         } catch { }
+                        $reloadRecoveryFailure = $false
+                        if (-not $Message.error -and
+                            $instance.PageHealthLastRecoveryAttempt -and
+                            [string]$instance.PageHealthLastRecoveryAttempt.action -eq 'reload' -and
+                            [string]$instance.PageHealthLastRecoveryAttempt.result -eq 'reload-acknowledged' -and
+                            $instance.PageHealthLastIncident -and
+                            [string]$instance.PageHealthLastRecoveryAttempt.incident_id -eq [string]$instance.PageHealthLastIncident.incident_id) {
+                            $reloadTargetId = [string]$instance.PageHealthLastRecoveryAttempt.target_id
+                            $reloadTargetResult = $instance.PageHealthTargetResults[$reloadTargetId]
+                            if (-not $reloadTargetResult) {
+                                Record-PageHealthRecoveryFailed `
+                                    -Instance $instance `
+                                    -IncidentId ([string]$instance.PageHealthLastIncident.incident_id) `
+                                    -TargetId $reloadTargetId `
+                                    -Result 'target-missing-after-reload' | Out-Null
+                                $reloadRecoveryFailure = $true
+                            } elseif ([string]$reloadTargetResult.status -ne 'responsive') {
+                                Record-PageHealthRecoveryFailed `
+                                    -Instance $instance `
+                                    -IncidentId ([string]$instance.PageHealthLastIncident.incident_id) `
+                                    -TargetId $reloadTargetId `
+                                    -Result ([string]$reloadTargetResult.status) `
+                                    -ErrorMessage ([string]$reloadTargetResult.error) `
+                                    -TargetResult $reloadTargetResult | Out-Null
+                                $reloadRecoveryFailure = $true
+                            }
+                        }
+                        if (-not $Message.error -and -not $reloadRecoveryFailure) {
+                            Record-PageHealthRecoveryObserved -Instance $instance -ScanRunId ([string]$Message.run_id) | Out-Null
+                        }
                         Stop-PageHealthScanWorker -Instance $instance
                         Add-EventCount 'page_health_scan_completed'
                         if ($Message.error) {
@@ -3040,6 +3907,7 @@ try {
                 }
                 'refresh' { if ($instances.ContainsKey([string]$Task.Data)) { Refresh-ManagerInstance -Instance $instances[[string]$Task.Data] } }
                 'page-health-scan' { if ($instances.ContainsKey([string]$Task.Data)) { Start-PageHealthScan -Instance $instances[[string]$Task.Data] } }
+                'page-health-watchdog' { if ($instances.ContainsKey([string]$Task.Data)) { Invoke-PageHealthScanWatchdog -Instance $instances[[string]$Task.Data] } }
                 'close-check' { if ($instances.ContainsKey([string]$Task.Data)) { Test-ManagerInstanceClosed -Instance $instances[[string]$Task.Data] } }
                 'manager-heartbeat' { Write-ManagerHeartbeat }
                 'cdp-retry' {
@@ -3083,6 +3951,28 @@ try {
                 'target-reconcile' {
                     $key = [string]$Task.Data
                     if ($instances.ContainsKey($key)) { Reconcile-CdpTargets -Instance $instances[$key] }
+                }
+                'page-health-recovery-check' {
+                    $data = $Task.Data
+                    $key = [string]$data.launcher_key
+                    if ($instances.ContainsKey($key)) {
+                        $instance = $instances[$key]
+                        if ($instance.PageHealthLastIncident -and
+                            [string]$instance.PageHealthLastIncident.incident_id -eq [string]$data.incident_id -and
+                            $instance.PageHealthLastRecoveryAttempt -and
+                            [string]$instance.PageHealthLastRecoveryAttempt.result -eq 'reload-acknowledged' -and
+                            -not $instance.PageHealthLastRecoveryFailure -and
+                            -not $instance.PageHealthLastRecovery) {
+                            Start-PageHealthScan -Instance $instance
+                        }
+                    }
+                }
+                'page-health-native-notice-clear' {
+                    $data = $Task.Data
+                    $key = [string]$data.launcher_key
+                    if ($instances.ContainsKey($key)) {
+                        Clear-ManagerNativePageHealthNotice -Instance $instances[$key] -IncidentId ([string]$data.incident_id)
+                    }
                 }
                 'native-title' {
                     $data = $Task.Data

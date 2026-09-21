@@ -2265,6 +2265,9 @@ function Get-CodexProcessDiagnosticSnapshot {
         process_alive = $false
         start_time = $null
         responding = $null
+        cpu_time_seconds = $null
+        working_set_bytes = $null
+        thread_count = $null
         main_window_handle = 0
         main_window_title = ''
         top_level_window_count = 0
@@ -2277,6 +2280,9 @@ function Get-CodexProcessDiagnosticSnapshot {
         $snapshot.process_alive = -not [bool]$liveProcess.HasExited
         try { $snapshot.start_time = $liveProcess.StartTime.ToUniversalTime().ToString('o') } catch { }
         try { $snapshot.responding = [bool]$liveProcess.Responding } catch { }
+        try { $snapshot.cpu_time_seconds = [double]$liveProcess.CPU } catch { }
+        try { $snapshot.working_set_bytes = [int64]$liveProcess.WorkingSet64 } catch { }
+        try { $snapshot.thread_count = [int]$liveProcess.Threads.Count } catch { }
         try { $snapshot.main_window_handle = [int64]$liveProcess.MainWindowHandle } catch { }
         try { $snapshot.main_window_title = [string]$liveProcess.MainWindowTitle } catch { }
 
