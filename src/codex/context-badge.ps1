@@ -15,6 +15,8 @@ function Get-CodexContextBadgePayload {
     '[data-window-control]'
   ].join(',');
 
+  installPageHealthNoticeListener();
+
   if (window.__CODEX_PLUS_CONTEXT_BADGE && window.__CODEX_PLUS_CONTEXT_BADGE.observer) {
     return;
   }
@@ -1039,6 +1041,143 @@ function Get-CodexContextBadgePayload {
     });
     (document.body || document.documentElement).appendChild(alert);
   });
+  function installPageHealthNoticeListener() {
+    if (window.__CODEX_PLUS_PAGE_HEALTH_NOTICE_LISTENER) return;
+    window.__CODEX_PLUS_PAGE_HEALTH_NOTICE_LISTENER = true;
+    window.addEventListener('codex-plus-page-health-notice', (event) => {
+    const detail = event?.detail || {};
+    const phase = String(detail.phase || 'incident');
+    const recovered = phase === 'recovered';
+    const attemptingRecovery = phase === 'recovery-attempt';
+    const recoveryFailed = phase === 'recovery-failed';
+    const incidentId = String(detail.incident_id || 'unknown');
+    const recoveryAttempt = detail.recovery_attempt || {};
+    const recoveryFailure = detail.recovery_failure || {};
+    const recovery = detail.recovery || {};
+    const cdp = detail.cdp_snapshot || {};
+    const renderers = Array.isArray(detail.renderer_diagnostics) ? detail.renderer_diagnostics : [];
+    const targetResults = Array.isArray(detail.target_results) ? detail.target_results : [];
+    const formatBytes = (value) => {
+      const number = Number(value);
+      return Number.isFinite(number) ? `${(number / (1024 * 1024)).toFixed(1)} MB` : 'unknown';
+    };
+    const rendererLines = renderers.length
+      ? renderers.map((renderer) => [
+        'PID ' + String(renderer.process_id || '?'),
+        'responding=' + String(renderer.responding ?? 'unknown'),
+        'CPU=' + String(renderer.cpu_time_seconds ?? 'unknown') + 's',
+        'memory=' + formatBytes(renderer.working_set_bytes),
+        'threads=' + String(renderer.thread_count ?? 'unknown')
+      ].join(' | '))
+      : ['No renderer snapshot was available.'];
+    const targetLines = targetResults.length
+      ? targetResults.map((target) => [
+        String(target.status || 'unknown'),
+        String(target.target_url || target.target_id || 'unknown'),
+        target.duration_ms !== undefined ? String(target.duration_ms) + 'ms' : ''
+      ].filter(Boolean).join(' | '))
+      : ['No per-target result was available.'];
+    const fullText = [
+      'Incident: ' + incidentId,
+      'Detected: ' + String(detail.detected_at || 'unknown'),
+      'Reason: ' + String(detail.reason || 'unknown'),
+      'Diagnostic stage: ' + String(detail.diagnostic_stage || 'unknown'),
+      'Target: ' + String(detail.target_url || detail.target_id || 'unknown'),
+      'Target status: ' + String(detail.target_status || 'unknown'),
+      'Reload: ' + String(recoveryAttempt.result || 'not requested'),
+      recoveryFailure.result ? 'Recovery failure: ' + String(recoveryFailure.result) : '',
+      recoveryFailure.error ? 'Recovery error: ' + String(recoveryFailure.error) : '',
+      'Recovery attempt: ' + String(recoveryAttempt.result || 'none'),
+      'Recovery observed: ' + String(recovery.observed_at || 'not yet'),
+      'CDP endpoint reachable: ' + String(cdp.endpoint_reachable ?? 'unknown'),
+      'CDP targets: ' + String(cdp.codex_page_count ?? cdp.target_count ?? 'unknown'),
+      'Target results:\n' + targetLines.join('\n'),
+      'Renderer diagnostics:\n' + rendererLines.join('\n'),
+      detail.body_text ? 'Captured page text: ' + String(detail.body_text) : ''
+    ].filter(Boolean).join('\n');
+    const alert = document.querySelector('[data-codex-plus-page-health-alert]') || document.createElement('div');
+    alert.setAttribute('data-codex-plus-page-health-alert', 'true');
+    alert.setAttribute('data-incident-id', incidentId);
+    alert.setAttribute('role', 'alertdialog');
+    alert.setAttribute('aria-live', 'assertive');
+    alert.setAttribute('aria-label', 'Codex page health notice');
+    const title = document.createElement('div');
+    title.textContent = recovered
+      ? 'Codex recovered a window problem'
+      : attemptingRecovery
+        ? 'Codex is recovering a window problem'
+        : recoveryFailed
+          ? 'Codex could not recover a window problem'
+          : 'Codex detected a window problem';
+    title.style.fontWeight = '700';
+    const summary = document.createElement('div');
+    summary.textContent = recovered
+      ? 'The replacement window is responding. The original diagnosis is retained below.'
+      : attemptingRecovery
+        ? 'A recovery action was started. The original diagnosis is retained below.'
+        : recoveryFailed
+          ? 'The recovery action did not produce a responsive document. Open Details to see the exact failure.'
+          : 'Diagnostics were captured before recovery. Open Details to see what failed.';
+    summary.style.marginTop = '6px';
+    const details = document.createElement('pre');
+    details.textContent = fullText;
+    details.hidden = true;
+    details.style.whiteSpace = 'pre-wrap';
+    details.style.margin = '10px 0 0';
+    details.style.maxHeight = 'calc(100vh - 180px)';
+    details.style.overflow = 'auto';
+    details.style.font = '12px ui-monospace, SFMono-Regular, Consolas, monospace';
+    const buttons = document.createElement('div');
+    buttons.style.display = 'flex';
+    buttons.style.gap = '6px';
+    buttons.style.marginTop = '10px';
+    const detailsButton = document.createElement('button');
+    detailsButton.type = 'button';
+    detailsButton.textContent = 'Details';
+    detailsButton.setAttribute('aria-expanded', 'false');
+    detailsButton.addEventListener('click', () => {
+      details.hidden = !details.hidden;
+      detailsButton.textContent = details.hidden ? 'Details' : 'Hide details';
+      detailsButton.setAttribute('aria-expanded', String(!details.hidden));
+    });
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.textContent = 'Copy';
+    copy.setAttribute('aria-label', 'Copy Codex page health details');
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(fullText);
+      } catch {
+        const input = document.createElement('textarea');
+        input.value = fullText;
+        document.body.appendChild(input);
+        input.select();
+        document.execCommand('copy');
+        input.remove();
+      }
+      copy.textContent = 'Copied';
+    });
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.textContent = 'Dismiss';
+    dismiss.setAttribute('aria-label', 'Dismiss Codex page health notice');
+    dismiss.addEventListener('click', () => alert.remove());
+    for (const button of [detailsButton, copy, dismiss]) {
+      button.style.padding = '4px 10px';
+      button.style.cursor = 'pointer';
+    }
+    buttons.append(detailsButton, copy, dismiss);
+    alert.replaceChildren(title, summary, details, buttons);
+    Object.assign(alert.style, {
+      position:'fixed', top:'16px', left:'50%', transform:'translateX(-50%)', zIndex:'2147483647',
+      boxSizing:'border-box', maxHeight:'calc(100vh - 32px)', overflow:'hidden',
+      padding:'12px 16px', minWidth:'360px', maxWidth:'min(760px, calc(100vw - 32px))',
+      borderRadius:'8px', background:recovered ? '#166534' : attemptingRecovery ? '#92400e' : '#7f1d1d',
+      color:'#fff', font:'13px system-ui', boxShadow:'0 4px 18px #0008'
+    });
+    if (!alert.isConnected) (document.body || document.documentElement).appendChild(alert);
+    });
+  }
   window.addEventListener('codex-plus-session-alert', (event) => {
     const detail = event?.detail || {};
     if (document.querySelector('[data-codex-plus-session-alert]')) return;

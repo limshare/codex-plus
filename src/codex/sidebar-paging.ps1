@@ -106,7 +106,15 @@ function Get-CodexSidebarPagingPayload {
   let taskbarBadgeUpdateScheduled = false;
 
   function getTaskbarUnreadThreadIds() {
-    const unreadThreadIds = new Set(cachedTaskbarUnreadThreadIds);
+    // `getRecentThreadEntries` already reconciles the live catalog with the
+    // native rows and updates both caches below. Do not walk every native row
+    // and its React fiber tree again from the badge timer: that path is hot
+    // during startup/reconciliation and can monopolize the renderer when a
+    // large sidebar is mounted.
+    const unreadThreadIds = new Set([
+      ...cachedTaskbarUnreadThreadIds,
+      ...nativeThreadUnreadStateCache
+    ]);
     const addThreadId = (value) => {
       const threadId = normalizeThreadId(value);
       if (threadId) unreadThreadIds.add(threadId);
@@ -128,14 +136,6 @@ function Get-CodexSidebarPagingPayload {
       addThreadId(row.getAttribute?.('data-codex-plus-thread-id') || getThreadIdForRow(row));
     }
 
-    try {
-      for (const row of getNativeThreadRows()) {
-        if (getNativeThreadUnreadState(row) === true) {
-          addThreadId(getThreadIdForRow(row));
-        }
-      }
-    } catch {
-    }
     return unreadThreadIds;
   }
 
