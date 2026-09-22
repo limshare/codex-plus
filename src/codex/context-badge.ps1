@@ -2,7 +2,7 @@ function Get-CodexContextBadgePayload {
     @'
 (function () {
   const usageStatusStyle = document.createElement('style');
-  usageStatusStyle.textContent = 'section[role="status"]:has(button[aria-label="Usage details"]){display:none!important}@keyframes codex-plus-preload-spin{to{transform:rotate(360deg)}}';
+  usageStatusStyle.textContent = 'section[role="status"]:has(button[aria-label="Usage details"]){display:none!important}@keyframes codex-plus-preload-spin{to{transform:rotate(360deg)}}@keyframes codex-plus-chat-title-spin{to{transform:rotate(360deg)}}';
   (document.head || document.documentElement).appendChild(usageStatusStyle);
 
   const BADGE_ID = 'data-codex-plus-context-badge';
@@ -32,6 +32,11 @@ function Get-CodexContextBadgePayload {
     '[data-app-action-sidebar-project-label]',
     '[data-testid="app-shell-header-context-menu-surface"] .min-w-0.truncate[data-state]'
   ].join(',');
+  const CHAT_TITLE_BUTTON_SELECTOR = '[data-app-shell-page-header] button';
+  const USER_MESSAGE_SELECTOR = '[data-user-message-bubble="true"], [data-message-author-role="user"]';
+  const WORKING_CHAT_TITLE_ATTR = 'data-codex-plus-working-chat-title';
+  const WORKING_CHAT_TITLE_TEXT_ATTR = 'data-codex-plus-working-chat-title-text';
+  const WORKING_CHAT_TITLE_SPINNER_ATTR = 'data-codex-plus-working-chat-title-spinner';
   const TOOLTIP_TRIGGER_SELECTOR = '[aria-label^="Context usage:"]';
   const CONVERSATION_SELECTOR = '[data-thread-find-target="conversation"]';
   const PLAN_PANEL_SELECTOR = '[role="tabpanel"][aria-label="Plan"][data-tab-id="plan"]';
@@ -44,6 +49,7 @@ function Get-CodexContextBadgePayload {
   const ASSISTANT_ANNOTATION_SELECTOR = '[data-response-annotation-conversation]';
   const COMPOSER_FEEDBACK_GRACE_MS = 10000;
   const COMPOSER_FEEDBACK_POLL_MS = 500;
+  const workingChatTitleStates = new WeakMap();
   let statusText = '';
 
   const composerResponseGuard = {
@@ -94,6 +100,186 @@ function Get-CodexContextBadgePayload {
     const activeRow = activeRows.find((row) =>
       !row.closest('[data-codex-plus-sidebar-synthetic-row="threads"]')) || activeRows[0];
     return normalizeThreadId(activeRow?.getAttribute('data-app-action-sidebar-thread-id'));
+  }
+
+  function findChatTitleButton(scopeDoc = document) {
+    const header = scopeDoc.querySelector('[data-app-shell-page-header]');
+    if (!header) return null;
+    return Array.from(header.querySelectorAll(CHAT_TITLE_BUTTON_SELECTOR)).find((button) => {
+      if (!isVisibleElement(button)) return false;
+      // The project, Chat actions, and other toolbar buttons have accessible
+      // labels. The only unlabeled text button in this header is the chat
+      // title (or the title button while it is showing a working state).
+      if (normalizeText(button.getAttribute('aria-label'))) return false;
+      return Boolean(normalizeText(button.textContent)
+        || button.querySelector('[' + WORKING_CHAT_TITLE_TEXT_ATTR + ']'));
+    }) || null;
+  }
+
+  function readActiveThreadSidebarTitle(scopeDoc = document) {
+    const rows = Array.from(scopeDoc.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'));
+    const row = rows.find((candidate) =>
+      !candidate.closest('[data-codex-plus-sidebar-synthetic-row="threads"]')
+    ) || rows[0];
+    if (!row) return '';
+    return normalizeText(
+      row.getAttribute('data-app-action-sidebar-thread-title')
+      || row.querySelector('[data-thread-title="true"]')?.textContent
+      || ''
+    );
+  }
+
+  function readLatestUserMessageText(scopeDoc = document) {
+    const messages = Array.from(scopeDoc.querySelectorAll(USER_MESSAGE_SELECTOR));
+    for (let index = messages.length - 1; index >= 0; index--) {
+      const message = messages[index];
+      const content = message.querySelector('[data-markdown-text-tone="user-message"]') || message;
+      const text = normalizeText(content.innerText || content.textContent || '');
+      if (text) return text;
+    }
+    return '';
+  }
+
+  function isWorkingChatTitleState(displayState) {
+    if (!displayState) return false;
+    if (displayState.isResponseInProgress === true
+      || displayState.executionInProgress === true
+      || displayState.isConversationStreaming === true) {
+      return true;
+    }
+    const nativeType = normalizeText(
+      displayState.nativeThreadRowStatusState?.statusState?.type
+    ).toLowerCase();
+    return nativeType === 'loading';
+  }
+
+  function readWorkingChatElapsed(scopeDoc) {
+    const root = scopeDoc.querySelector('.thread-scroll-container')
+      || scopeDoc.querySelector('main');
+    if (!root) return '';
+    const walker = scopeDoc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let elapsed = '';
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.parentElement?.closest('[data-user-message-bubble], [data-app-shell-page-header], pre, code')) continue;
+      const label = normalizeText(node.textContent);
+      if (!/^Working for\b/i.test(label)) continue;
+      const combined = /^Working for$/.test(label)
+        ? normalizeText(node.parentElement?.textContent) : label;
+      const match = combined.match(/^Working for\s*((?:\d+\s*[hms]\s*)+)$/i);
+      if (match) elapsed = match[1].trim();
+    }
+    return elapsed;
+  }
+
+  function createWorkingChatTitleSpinner(scopeDoc) {
+    const spinner = scopeDoc.createElement('span');
+    spinner.setAttribute(WORKING_CHAT_TITLE_SPINNER_ATTR, 'true');
+    spinner.setAttribute('aria-hidden', 'true');
+    Object.assign(spinner.style, {
+      display: 'inline-block',
+      width: '12px',
+      height: '12px',
+      flex: '0 0 auto',
+      border: '1.5px solid currentColor',
+      borderTopColor: 'transparent',
+      borderRadius: '50%',
+      animation: 'codex-plus-chat-title-spin .8s linear infinite',
+      opacity: '0.7'
+    });
+    return spinner;
+  }
+
+  function restoreWorkingChatTitle(scopeDoc, button) {
+    if (!button) return;
+    const state = workingChatTitleStates.get(button);
+    const ownsTitle = button.getAttribute(WORKING_CHAT_TITLE_ATTR) === 'true';
+    if (!ownsTitle && !state) return;
+
+    const currentText = normalizeText(button.textContent);
+    const ownedContent = button.querySelector('[' + WORKING_CHAT_TITLE_TEXT_ATTR + '], ['
+      + WORKING_CHAT_TITLE_SPINNER_ATTR + ']');
+    const fallbackTitle = readActiveThreadSidebarTitle(scopeDoc)
+      || normalizeText(state?.originalTitle)
+      || (state?.originalText && !/^Working for\b/i.test(normalizeText(state.originalText))
+        ? normalizeText(state.originalText)
+        : '');
+
+    // React may have already reconciled the native title after the response
+    // ended. In that case keep its children and only remove our marker/styles.
+    // If the native status text is still present, use the sidebar title while
+    // it is available so "Working for ..." cannot linger after completion.
+    if (ownedContent || /^Working for\b/i.test(currentText)) {
+      if (fallbackTitle) button.replaceChildren(scopeDoc.createTextNode(fallbackTitle));
+      else if (state?.originalText) button.replaceChildren(scopeDoc.createTextNode(state.originalText));
+    }
+    button.removeAttribute(WORKING_CHAT_TITLE_ATTR);
+    if (state?.display !== undefined) button.style.display = state.display;
+    if (state?.alignItems !== undefined) button.style.alignItems = state.alignItems;
+    if (state?.gap !== undefined) button.style.gap = state.gap;
+    workingChatTitleStates.delete(button);
+  }
+
+  function syncWorkingChatTitle(scopeDoc = document, displayState = null) {
+    const button = findChatTitleButton(scopeDoc);
+    if (!button) return;
+
+    const state = displayState || readSessionMonitorDisplayState(scopeDoc);
+    const elapsed = readWorkingChatElapsed(scopeDoc);
+    const latestMessage = readActiveThreadSidebarTitle(scopeDoc)
+      || workingChatTitleStates.get(button)?.originalTitle
+      || normalizeText(button.textContent);
+    if (!isWorkingChatTitleState(state) || !latestMessage) {
+      restoreWorkingChatTitle(scopeDoc, button);
+      return;
+    }
+
+    let titleState = workingChatTitleStates.get(button);
+    if (!titleState) {
+      const currentTitle = normalizeText(button.textContent);
+      titleState = {
+        originalTitle: readActiveThreadSidebarTitle(scopeDoc)
+          || (!/^Working for\b/i.test(currentTitle) ? currentTitle : ''),
+        originalText: button.textContent || '',
+        display: button.style.display,
+        alignItems: button.style.alignItems,
+        gap: button.style.gap
+      };
+      workingChatTitleStates.set(button, titleState);
+    }
+
+    const existingText = button.querySelector('[' + WORKING_CHAT_TITLE_TEXT_ATTR + ']');
+    const existingSpinner = button.querySelector('[' + WORKING_CHAT_TITLE_SPINNER_ATTR + ']');
+    const existingTime = button.querySelector('[data-codex-plus-working-chat-time]');
+    if (button.getAttribute(WORKING_CHAT_TITLE_ATTR) === 'true'
+      && existingText?.textContent === latestMessage
+      && existingSpinner && existingTime) {
+      if (existingTime.textContent !== elapsed) existingTime.textContent = elapsed;
+      return;
+    }
+
+    const text = scopeDoc.createElement('span');
+    text.setAttribute(WORKING_CHAT_TITLE_TEXT_ATTR, 'true');
+    text.dir = 'auto';
+    text.textContent = latestMessage;
+    Object.assign(text.style, {
+      minWidth: '0',
+      flex: '1 1 auto',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+      whiteSpace: 'nowrap'
+    });
+
+    button.setAttribute(WORKING_CHAT_TITLE_ATTR, 'true');
+    button.style.display = 'inline-flex';
+    button.style.alignItems = 'center';
+    button.style.gap = '6px';
+    const time = scopeDoc.createElement('span');
+    time.setAttribute('data-codex-plus-working-chat-time', 'true');
+    time.dir = 'ltr';
+    time.textContent = elapsed;
+    Object.assign(time.style, { flex: '0 0 auto', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' });
+    button.replaceChildren(text, createWorkingChatTitleSpinner(scopeDoc), time);
   }
 
   function isComposerSubmitControl(button) {
@@ -301,6 +487,8 @@ function Get-CodexContextBadgePayload {
 
   function ensureSessionMonitor(scopeDoc) {
     if (!scopeDoc) return;
+    const state = readSessionMonitorDisplayState(scopeDoc);
+    syncWorkingChatTitle(scopeDoc, state);
     const root = findLiveComposerRoot(scopeDoc);
     const composerDock = findComposerDock(root);
     const chatPane = composerDock || findChatPane(root)
@@ -373,7 +561,6 @@ function Get-CodexContextBadgePayload {
       chatPane.appendChild(panel);
     }
 
-    const state = readSessionMonitorDisplayState(scopeDoc);
     const flags = Array.isArray(state.activeFlags) ? state.activeFlags : [];
     const nextText = [
       'nativeThreadRowStatusState: ' + formatSessionMonitorObject(state.nativeThreadRowStatusState),
@@ -897,6 +1084,9 @@ function Get-CodexContextBadgePayload {
   const BADGE_RELEVANT_SELECTOR = [
     TOOLTIP_TRIGGER_SELECTOR,
     TITLE_SELECTOR,
+    CHAT_TITLE_BUTTON_SELECTOR,
+    USER_MESSAGE_SELECTOR,
+    COMPOSER_ROOT_SELECTOR,
     '.app-header-tint',
     NEW_WINDOW_BUTTON_SELECTOR,
     WINDOW_CONTROL_SELECTOR,
@@ -1051,6 +1241,7 @@ function Get-CodexContextBadgePayload {
     const attemptingRecovery = phase === 'recovery-attempt';
     const recoveryFailed = phase === 'recovery-failed';
     const incidentId = String(detail.incident_id || 'unknown');
+    const applicationError = String(detail.reason || '') === 'snag-page' || String(detail.target_status || '') === 'responsive-snag';
     const recoveryAttempt = detail.recovery_attempt || {};
     const recoveryFailure = detail.recovery_failure || {};
     const recovery = detail.recovery || {};
@@ -1074,9 +1265,20 @@ function Get-CodexContextBadgePayload {
       ? targetResults.map((target) => [
         String(target.status || 'unknown'),
         String(target.target_url || target.target_id || 'unknown'),
+        target.target_id ? 'target=' + String(target.target_id) : '',
         target.duration_ms !== undefined ? String(target.duration_ms) + 'ms' : ''
       ].filter(Boolean).join(' | '))
       : ['No per-target result was available.'];
+    const snagEvidenceLines = applicationError
+      ? [
+        'Snag marker found: ' + String(detail.snag_marker_found ?? 'unknown'),
+        'Retry marker found: ' + String(detail.retry_marker_found ?? 'unknown'),
+        'Snag marker visible: ' + String(detail.snag_marker_visible ?? 'unknown'),
+        'Retry marker visible: ' + String(detail.retry_marker_visible ?? 'unknown'),
+        'Captured body length: ' + String(detail.body_text_length ?? 'unknown'),
+        detail.snag_match_context ? 'Snag match context: ' + String(detail.snag_match_context) : ''
+      ].filter(Boolean)
+      : [];
     const fullText = [
       'Incident: ' + incidentId,
       'Detected: ' + String(detail.detected_at || 'unknown'),
@@ -1090,8 +1292,10 @@ function Get-CodexContextBadgePayload {
       'Recovery attempt: ' + String(recoveryAttempt.result || 'none'),
       'Recovery observed: ' + String(recovery.observed_at || 'not yet'),
       'CDP endpoint reachable: ' + String(cdp.endpoint_reachable ?? 'unknown'),
-      'CDP targets: ' + String(cdp.codex_page_count ?? cdp.target_count ?? 'unknown'),
+      'CDP targets: ' + String(cdp.target_count ?? 'unknown') + ' (Codex pages: ' + String(cdp.codex_page_count ?? 'unknown') + ')',
+      applicationError ? 'Automatic action: none (responsive application error page; window kept open)' : '',
       'Target results:\n' + targetLines.join('\n'),
+      ...snagEvidenceLines,
       'Renderer diagnostics:\n' + rendererLines.join('\n'),
       detail.body_text ? 'Captured page text: ' + String(detail.body_text) : ''
     ].filter(Boolean).join('\n');
@@ -1103,21 +1307,29 @@ function Get-CodexContextBadgePayload {
     alert.setAttribute('aria-label', 'Codex page health notice');
     const title = document.createElement('div');
     title.textContent = recovered
-      ? 'Codex recovered a window problem'
-      : attemptingRecovery
-        ? 'Codex is recovering a window problem'
-        : recoveryFailed
-          ? 'Codex could not recover a window problem'
-          : 'Codex detected a window problem';
+      ? applicationError
+        ? 'Codex page error cleared'
+        : 'Codex recovered a window problem'
+      : applicationError
+        ? 'Codex found a page error (window kept open)'
+        : attemptingRecovery
+          ? 'Codex is recovering a window problem'
+          : recoveryFailed
+            ? 'Codex could not recover a window problem'
+            : 'Codex detected a window problem';
     title.style.fontWeight = '700';
     const summary = document.createElement('div');
     summary.textContent = recovered
-      ? 'The replacement window is responding. The original diagnosis is retained below.'
-      : attemptingRecovery
-        ? 'A recovery action was started. The original diagnosis is retained below.'
-        : recoveryFailed
-          ? 'The recovery action did not produce a responsive document. Open Details to see the exact failure.'
-          : 'Diagnostics were captured before recovery. Open Details to see what failed.';
+      ? applicationError
+        ? 'The page is responding again. The original application-error diagnosis is retained below.'
+        : 'The replacement window is responding. The original diagnosis is retained below.'
+      : applicationError
+        ? 'The page responded to diagnostics, so Codex kept this window open and did not replace it.'
+        : attemptingRecovery
+          ? 'A recovery action was started. The original diagnosis is retained below.'
+          : recoveryFailed
+            ? 'The recovery action did not produce a responsive document. Open Details to see the exact failure.'
+            : 'Diagnostics were captured before recovery. Open Details to see what failed.';
     summary.style.marginTop = '6px';
     const details = document.createElement('pre');
     details.textContent = fullText;
