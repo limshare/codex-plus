@@ -634,6 +634,7 @@ function Start-CodexPlusGlobalManager {
                             page_health_scan_timeout_count = [int]$instance.PageHealthScanTimeoutCount
                             page_health_active_target = $instance.PageHealthActiveTarget
                             page_health_target_results = @($instance.PageHealthTargetResults.Values)
+                            page_health_active_snags = @($instance.PageHealthSnagStates.Values)
                             page_health_incident_count = [int]$instance.PageHealthIncidentCount
                             page_health_last_incident = $instance.PageHealthLastIncident
                             page_health_last_recovery_attempt = $instance.PageHealthLastRecoveryAttempt
@@ -834,7 +835,13 @@ function Start-CodexPlusGlobalManager {
             }
 
             $notice = switch ($Phase) {
-                'incident' { '[Codex Plus: window problem]' }
+                'incident' {
+                    if ($Instance.PageHealthLastIncident -and [string]$Instance.PageHealthLastIncident.reason -eq 'snag-page') {
+                        '[Codex Plus: page error]'
+                    } else {
+                        '[Codex Plus: window problem]'
+                    }
+                }
                 'recovery-attempt' { '[Codex Plus: recovering window]' }
                 'recovery-failed' { '[Codex Plus: window recovery failed]' }
                 'recovered' { '[Codex Plus: window recovered]' }
@@ -965,8 +972,15 @@ function Start-CodexPlusGlobalManager {
                 }
                 $targets = @($targets | ForEach-Object { $_ })
                 $diagnostic.target_count = @($targets).Count
-                $diagnostic.codex_page_count = @($targets | Where-Object { Test-CodexDevToolsTarget -Target $_ }).Count
-                $diagnostic.target_urls = @($targets | ForEach-Object { [string]$_.url } | Where-Object { $_ } | Select-Object -First 20)
+                $diagnostic.codex_page_count = @($targets | Where-Object {
+                    $isLiveCodexTarget = $false
+                    try { $isLiveCodexTarget = [bool](Test-CodexDevToolsTarget -Target $_) } catch { }
+                    $isKnownCodexTarget = [string]$_.target_type -eq 'page' -and [string]$_.target_url -like 'app://*'
+                    $isLiveCodexTarget -or $isKnownCodexTarget
+                }).Count
+                $diagnostic.target_urls = @($targets | ForEach-Object {
+                    if ($_.url) { [string]$_.url } else { [string]$_.target_url }
+                } | Where-Object { $_ } | Select-Object -First 20)
             } catch {
                 if ([string]::IsNullOrWhiteSpace($diagnostic.error)) { $diagnostic.error = $_.Exception.Message }
             }
@@ -1310,126 +1324,6 @@ try {
             }
         }
 
-        function Close-CodexDevToolsTarget {
-            param(
-                [Parameter(Mandatory)][int]$Port,
-                [Parameter(Mandatory)][string]$TargetId,
-                [string]$WebSocketDebuggerUrl
-            )
-
-            foreach ($base in @("http://127.0.0.1:$Port", "http://[::1]:$Port")) {
-                try {
-                    $response = Invoke-WebRequest `
-                        -Uri ("{0}/json/close/{1}" -f $base, $TargetId) `
-                        -UseBasicParsing `
-                        -TimeoutSec 2
-                    if ([int]$response.StatusCode -ge 200 -and [int]$response.StatusCode -lt 300) {
-                        return $true
-                    }
-                } catch {
-                }
-            }
-
-            if (-not [string]::IsNullOrWhiteSpace($WebSocketDebuggerUrl)) {
-                try {
-                    $response = Invoke-CodexCdpCommand `
-                        -WebSocketDebuggerUrl $WebSocketDebuggerUrl `
-                        -Command (New-CodexCdpCommand -Id 7101 -Method 'Target.closeTarget' -Params @{ targetId = $TargetId }) `
-                        -TimeoutMilliseconds 2000
-                    $responseText = @($response | Where-Object { $_ -is [string] } | Select-Object -Last 1)
-                    if ($responseText.Count -eq 0) { return $false }
-                    $result = $responseText[0] | ConvertFrom-Json
-                    if ([bool]$result.result.success) { return $true }
-                } catch {
-                }
-            }
-
-            return $false
-        }
-
-        function Replace-ManagerSnaggedWindow {
-            param(
-                [Parameter(Mandatory)]$Instance,
-                [Parameter(Mandatory)][string]$TargetId,
-                [string]$TargetUrl,
-                [string]$TargetWebSocketDebuggerUrl,
-                [string]$BodyText,
-                [string]$IncidentId
-            )
-
-            if (-not $Instance -or [string]::IsNullOrWhiteSpace($TargetId)) { return }
-            if ($Instance.SnagRecoveryTargets.ContainsKey($TargetId)) { return }
-            $Instance.SnagRecoveryTargets[$TargetId] = [DateTimeOffset]::UtcNow
-
-            Write-ManagerLog -Event 'snag-window-replacement-started' -Fields @{
-                launcher_key=$Instance.Key
-                port=$Instance.Port
-                target_id=$TargetId
-                target_url=$TargetUrl
-                body_text=$BodyText
-                incident_id=$IncidentId
-            }
-
-            $replacementOpened = $false
-            try {
-                # Open first so a single-window session is not left without a
-                # usable Codex surface if closing the broken target succeeds.
-                $replacementOpened = [bool](Open-CodexNativeNewWindow -Port $Instance.Port -Path '/' -LauncherKey $Instance.Key -AgentTitle ([string]$Instance.AgentTitle) -StartMinimized)
-            } catch {
-                Write-ManagerLog -Event 'snag-window-replacement-open-error' -Fields @{
-                    launcher_key=$Instance.Key
-                    port=$Instance.Port
-                    target_id=$TargetId
-                    incident_id=$IncidentId
-                    error=$_.Exception.Message
-                }
-                Record-PageHealthRecoveryAttempt -Instance $Instance -IncidentId $IncidentId -TargetId $TargetId -Result 'replacement-open-error' -ErrorMessage $_.Exception.Message | Out-Null
-            }
-
-            if (-not $replacementOpened) {
-                $Instance.SnagRecoveryTargets.Remove($TargetId)
-                Write-ManagerLog -Event 'snag-window-replacement-skipped' -Fields @{
-                    launcher_key=$Instance.Key
-                    port=$Instance.Port
-                    target_id=$TargetId
-                    incident_id=$IncidentId
-                    reason='replacement-window-not-opened'
-                }
-                Record-PageHealthRecoveryAttempt -Instance $Instance -IncidentId $IncidentId -TargetId $TargetId -Result 'replacement-window-not-opened' | Out-Null
-                return
-            }
-
-            $closed = Close-CodexDevToolsTarget `
-                -Port $Instance.Port `
-                -TargetId $TargetId `
-                -WebSocketDebuggerUrl $TargetWebSocketDebuggerUrl
-            if ($closed) {
-                Add-EventCount 'snag_window_replaced'
-                Write-ManagerLog -Event 'snag-window-replaced' -Fields @{
-                    launcher_key=$Instance.Key
-                    port=$Instance.Port
-                    target_id=$TargetId
-                    incident_id=$IncidentId
-                    replacement_opened=$replacementOpened
-                    recovery_result='target-replaced'
-                }
-                Record-PageHealthRecoveryAttempt -Instance $Instance -IncidentId $IncidentId -TargetId $TargetId -Result 'target-replaced' | Out-Null
-                Set-ManagerTask -Key ("target-reconcile:$($Instance.Key):snag") -DelayMilliseconds 250 -Kind 'target-reconcile' -Data $Instance.Key
-                Set-ManagerTask -Key ("refresh:$($Instance.Key)") -DelayMilliseconds 500 -Kind 'refresh' -Data $Instance.Key
-            } else {
-                $Instance.SnagRecoveryTargets.Remove($TargetId)
-                Write-ManagerLog -Event 'snag-window-replacement-close-error' -Fields @{
-                    launcher_key=$Instance.Key
-                    port=$Instance.Port
-                    target_id=$TargetId
-                    incident_id=$IncidentId
-                    replacement_opened=$replacementOpened
-                    recovery_result='target-close-error'
-                }
-                Record-PageHealthRecoveryAttempt -Instance $Instance -IncidentId $IncidentId -TargetId $TargetId -Result 'target-close-error' | Out-Null
-            }
-        }
-
         function Stop-PageHealthScanWorker {
             param($Instance)
             if (-not $Instance) { return }
@@ -1471,10 +1365,62 @@ try {
     $probeExpression = @"
 (() => {
   const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
-  const documentUrl = String(location.href || '');
+  const snagMatch = /ChatGPT\s+hit\s+a\s+snag/i.exec(text);
+  const retryMatch = /Try\s+again\s+to\s+continue/i.exec(text);
+  let visibleSnagMarker = false;
+  let visibleRetryMarker = false;
+  if (snagMatch || retryMatch) {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode() && (!visibleSnagMarker || !visibleRetryMarker)) {
+      const node = walker.currentNode;
+      const parent = node.parentElement;
+      if (!parent) continue;
+      const parentText = String(parent.textContent || '').replace(/\s+/g, ' ').trim();
+      const hasSnagMarker = /ChatGPT\s+hit\s+a\s+snag/i.test(parentText);
+      const hasRetryMarker = /Try\s+again\s+to\s+continue/i.test(parentText);
+      if (!hasSnagMarker && !hasRetryMarker) continue;
+      let element = parent;
+      let visible = false;
+      while (element && element !== document.body) {
+        const style = getComputedStyle(element);
+        const rect = element.getBoundingClientRect();
+        const opacity = Number.parseFloat(style.opacity || '1');
+        if (style.display !== 'none'
+          && style.visibility !== 'hidden'
+          && opacity > 0
+          && rect.width > 0
+          && rect.height > 0
+          && rect.bottom > 0
+          && rect.right > 0
+          && rect.top < window.innerHeight
+          && rect.left < window.innerWidth) {
+          visible = true;
+          break;
+        }
+        element = element.parentElement;
+      }
+      if (visible) {
+        visibleSnagMarker = visibleSnagMarker || hasSnagMarker;
+        visibleRetryMarker = visibleRetryMarker || hasRetryMarker;
+      }
+    }
+  }
+  const firstMatchIndex = [snagMatch ? snagMatch.index : -1, retryMatch ? retryMatch.index : -1]
+    .filter((index) => index >= 0)
+    .sort((a, b) => a - b)[0];
+  const matchContext = firstMatchIndex === undefined
+    ? ''
+    : text.slice(Math.max(0, firstMatchIndex - 80), Math.min(text.length, firstMatchIndex + 280));
+    const documentUrl = String(location.href || '');
   const readyState = String(document.readyState || '');
   return JSON.stringify({
-    snag: /ChatGPT\s+hit\s+a\s+snag/i.test(text) && /Try\s+again\s+to\s+continue/i.test(text),
+    snag: Boolean(snagMatch && retryMatch && visibleSnagMarker && visibleRetryMarker),
+    snag_marker_found: Boolean(snagMatch),
+    retry_marker_found: Boolean(retryMatch),
+    snag_marker_visible: visibleSnagMarker,
+    retry_marker_visible: visibleRetryMarker,
+    text_length: text.length,
+    match_context: matchContext,
     text: text.slice(0, 240),
     document_url: documentUrl,
     document_ready_state: readyState,
@@ -1498,6 +1444,14 @@ try {
         $documentPresent = $false
         $payloadVersion = ''
         $pageHealthListener = $false
+        $snagDetected = $false
+        $snagBodyText = ''
+        $snagBodyTextLength = 0
+        $snagMatchContext = ''
+        $snagMarkerFound = $false
+        $retryMarkerFound = $false
+        $snagMarkerVisible = $false
+        $retryMarkerVisible = $false
         [void]$Shared.Queue.Enqueue([pscustomobject]@{
             kind='page-health-target-started'
             launcher_key=$LauncherKey
@@ -1533,25 +1487,25 @@ try {
             $documentPresent = [bool]$health.document_present
             $payloadVersion = [string]$health.payload_version
             $pageHealthListener = [bool]$health.page_health_listener
+            $snagDetected = [bool]$health.snag
+            $snagBodyText = [string]$health.text
+            $snagBodyTextLength = [int]$health.text_length
+            $snagMatchContext = [string]$health.match_context
+            $snagMarkerFound = [bool]$health.snag_marker_found
+            $retryMarkerFound = [bool]$health.retry_marker_found
+            $snagMarkerVisible = [bool]$health.snag_marker_visible
+            $retryMarkerVisible = [bool]$health.retry_marker_visible
             if (-not $documentPresent -or [string]::IsNullOrWhiteSpace($documentUrl)) {
                 $targetStatus = 'document-not-created'
             } elseif ($documentReadyState -eq 'loading') {
                 $targetStatus = 'document-loading'
+            } elseif ($snagDetected) {
+                # The renderer answered and produced a document. A visible
+                # ChatGPT error page is application content, not evidence that
+                # the native window or renderer must be replaced.
+                $targetStatus = 'responsive-snag'
             } else {
                 $targetStatus = 'responsive'
-            }
-            if ([bool]$health.snag) {
-                [void]$Shared.Queue.Enqueue([pscustomobject]@{
-                    kind='page-health-snag'
-                    launcher_key=$LauncherKey
-                    port=$Port
-                    run_id=$RunId
-                    target_id=[string]$target.id
-                    target_type=[string]$target.type
-                    target_url=[string]$target.url
-                    target_websocket_debugger_url=[string]$target.webSocketDebuggerUrl
-                    body_text=[string]$health.text
-                })
             }
         } catch {
             $targetError = $_.Exception.Message
@@ -1571,10 +1525,41 @@ try {
                 document_present=$documentPresent
                 payload_version=$payloadVersion
                 page_health_listener=$pageHealthListener
+                snag=$snagDetected
+                body_text=$snagBodyText
+                body_text_length=$snagBodyTextLength
+                snag_marker_found=$snagMarkerFound
+                retry_marker_found=$retryMarkerFound
+                snag_marker_visible=$snagMarkerVisible
+                retry_marker_visible=$retryMarkerVisible
+                snag_match_context=$snagMatchContext
                 status=$targetStatus
                 duration_ms=[int]$targetStopwatch.Elapsed.TotalMilliseconds
                 error=$targetError
             })
+            if ($snagDetected) {
+                # Publish the complete target result first. The coordinator
+                # can then build an incident from the real probe outcome
+                # instead of replacing a target from body text alone while
+                # the probe is still finishing.
+                [void]$Shared.Queue.Enqueue([pscustomobject]@{
+                    kind='page-health-snag'
+                    launcher_key=$LauncherKey
+                    port=$Port
+                    run_id=$RunId
+                    target_id=[string]$target.id
+                    target_type=[string]$target.type
+                    target_url=[string]$target.url
+                    target_websocket_debugger_url=[string]$target.webSocketDebuggerUrl
+                    body_text=$snagBodyText
+                    body_text_length=$snagBodyTextLength
+                    snag_marker_found=$snagMarkerFound
+                    retry_marker_found=$retryMarkerFound
+                    snag_marker_visible=$snagMarkerVisible
+                    retry_marker_visible=$retryMarkerVisible
+                    snag_match_context=$snagMatchContext
+                })
+            }
             [void]$Shared.Signal.Set()
         }
     }
@@ -1641,6 +1626,14 @@ try {
                         document_present = $_.document_present
                         payload_version = [string]$_.payload_version
                         page_health_listener = $_.page_health_listener
+                        snag = [bool]$_.snag
+                        body_text = [string]$_.body_text
+                        body_text_length = $_.body_text_length
+                        snag_marker_found = [bool]$_.snag_marker_found
+                        retry_marker_found = [bool]$_.retry_marker_found
+                        snag_marker_visible = [bool]$_.snag_marker_visible
+                        retry_marker_visible = [bool]$_.retry_marker_visible
+                        snag_match_context = [string]$_.snag_match_context
                         status = [string]$_.status
                         duration_ms = $_.duration_ms
                         error = [string]$_.error
@@ -1666,6 +1659,12 @@ try {
                 target_url = [string]$incident.target_url
                 target_status = [string]$incident.target_status
                 body_text = [string]$incident.body_text
+                body_text_length = $incident.body_text_length
+                snag_marker_found = [bool]$incident.snag_marker_found
+                retry_marker_found = [bool]$incident.retry_marker_found
+                snag_marker_visible = [bool]$incident.snag_marker_visible
+                retry_marker_visible = [bool]$incident.retry_marker_visible
+                snag_match_context = [string]$incident.snag_match_context
                 renderer_diagnostics = $rendererDiagnostics
                 target_results = $targetResults
                 cdp_snapshot = $cdpSnapshot
@@ -1701,14 +1700,19 @@ try {
         function Publish-CodexPageHealthNotice {
             param(
                 [Parameter(Mandatory)]$Instance,
-                [Parameter(Mandatory)][ValidateSet('incident','recovery-attempt','recovery-failed','recovered')][string]$Phase
+                [Parameter(Mandatory)][ValidateSet('incident','recovery-attempt','recovery-failed','recovered')][string]$Phase,
+                [string]$TargetId = ''
             )
 
             if (-not $Instance -or -not $Instance.PageHealthLastIncident) { return }
             $noticeDetail = Get-PageHealthNoticeDetail -Instance $Instance -Phase $Phase
             if (-not $noticeDetail) { return }
             $publishedCount = 0
-            foreach ($target in @(Get-CodexDevToolsTargets -Port ([int]$Instance.Port) | Where-Object { Test-CodexDevToolsTarget -Target $_ })) {
+            $targets = @(Get-CodexDevToolsTargets -Port ([int]$Instance.Port) | Where-Object { Test-CodexDevToolsTarget -Target $_ })
+            if (-not [string]::IsNullOrWhiteSpace($TargetId)) {
+                $targets = @($targets | Where-Object { [string]$_.id -eq [string]$TargetId })
+            }
+            foreach ($target in $targets) {
                 if (Publish-CodexPageHealthNoticeToTarget -Target $target -NoticeDetail $noticeDetail) {
                     $publishedCount++
                 }
@@ -1719,6 +1723,8 @@ try {
                 port=$Instance.Port
                 phase=$Phase
                 incident_id=[string]$noticeDetail.incident_id
+                target_id=$TargetId
+                target_scope=if ([string]::IsNullOrWhiteSpace($TargetId)) { 'instance' } else { 'target' }
                 target_count=$publishedCount
             }
         }
@@ -1755,7 +1761,13 @@ try {
                 [string]$BodyText,
                 $ActiveTarget,
                 [object[]]$TargetResults = @(),
-                [object[]]$KnownTargets = @()
+                [object[]]$KnownTargets = @(),
+                [int]$BodyTextLength = 0,
+                [string]$SnagMatchContext = '',
+                [bool]$SnagMarkerFound = $false,
+                [bool]$RetryMarkerFound = $false,
+                [bool]$SnagMarkerVisible = $false,
+                [bool]$RetryMarkerVisible = $false
             )
 
             if (-not $Instance) { return $null }
@@ -1788,6 +1800,12 @@ try {
                 target_url = $TargetUrl
                 target_status = $TargetStatus
                 body_text = $bodySummary
+                body_text_length = $BodyTextLength
+                snag_marker_found = $SnagMarkerFound
+                retry_marker_found = $RetryMarkerFound
+                snag_marker_visible = $SnagMarkerVisible
+                retry_marker_visible = $RetryMarkerVisible
+                snag_match_context = $SnagMatchContext
                 active_target = $ActiveTarget
                 known_targets = @($KnownTargets | Select-Object -First 20)
                 target_results = @($TargetResults | Select-Object -First 20)
@@ -1803,8 +1821,10 @@ try {
             $Instance.PageHealthLastRecovery = $null
             Add-EventCount 'page_health_incident'
             Write-ManagerLog -Event 'page-health-incident' -Fields $incidentFields
-            Set-ManagerNativePageHealthNotice -Instance $Instance -Phase 'incident' -IncidentId $incidentId
-            Publish-CodexPageHealthNotice -Instance $Instance -Phase 'incident'
+            if ($Reason -ne 'snag-page') {
+                Set-ManagerNativePageHealthNotice -Instance $Instance -Phase 'incident' -IncidentId $incidentId
+            }
+            Publish-CodexPageHealthNotice -Instance $Instance -Phase 'incident' -TargetId $TargetId
             return $Instance.PageHealthLastIncident
         }
 
@@ -1843,7 +1863,7 @@ try {
             $failedResults = @('reload-command-timeout','reload-command-error','replacement-open-error','replacement-window-not-opened','target-close-error','recovery-error')
             $phase = if ($failedResults -contains $Result) { 'recovery-failed' } else { 'recovery-attempt' }
             Set-ManagerNativePageHealthNotice -Instance $Instance -Phase $phase -IncidentId $IncidentId
-            Publish-CodexPageHealthNotice -Instance $Instance -Phase $phase
+            Publish-CodexPageHealthNotice -Instance $Instance -Phase $phase -TargetId $TargetId
             return $Instance.PageHealthLastRecoveryAttempt
         }
 
@@ -1883,7 +1903,7 @@ try {
                 target_result=$TargetResult
             }
             Set-ManagerNativePageHealthNotice -Instance $Instance -Phase 'recovery-failed' -IncidentId $IncidentId
-            Publish-CodexPageHealthNotice -Instance $Instance -Phase 'recovery-failed'
+            Publish-CodexPageHealthNotice -Instance $Instance -Phase 'recovery-failed' -TargetId $TargetId
             return $Instance.PageHealthLastRecoveryFailure
         }
 
@@ -1916,8 +1936,13 @@ try {
                 target_results=$targetResults
                 recovery_attempt=$Instance.PageHealthLastRecoveryAttempt
             }
-            Publish-CodexPageHealthNotice -Instance $Instance -Phase 'recovered'
-            Set-ManagerNativePageHealthNotice -Instance $Instance -Phase 'recovered' -IncidentId ([string]$recovery.incident_id)
+            Publish-CodexPageHealthNotice `
+                -Instance $Instance `
+                -Phase 'recovered' `
+                -TargetId ([string]$Instance.PageHealthLastIncident.target_id)
+            if ([string]$Instance.PageHealthLastIncident.reason -ne 'snag-page') {
+                Set-ManagerNativePageHealthNotice -Instance $Instance -Phase 'recovered' -IncidentId ([string]$recovery.incident_id)
+            }
             return $Instance.PageHealthLastRecovery
         }
 
@@ -3218,6 +3243,7 @@ try {
                         PageHealthScanTimeoutCount = 0
                         PageHealthActiveTarget = $null
                         PageHealthTargetResults = [hashtable]::Synchronized(@{})
+                        PageHealthSnagStates = [hashtable]::Synchronized(@{})
                         PageHealthIncidentCount = 0
                         PageHealthLastIncident = $null
                         PageHealthLastRecoveryAttempt = $null
@@ -3227,7 +3253,6 @@ try {
                         PageHealthNativeNoticePhase = ''
                         PageHealthNativeNoticeIncidentId = ''
                         PageHealthReloadCooldownUntil = [DateTime]::MinValue
-                        SnagRecoveryTargets = [hashtable]::Synchronized(@{})
                         Payload = $null
                         LastRefresh = $null
                         RefreshPowerShell = $null
@@ -3586,7 +3611,8 @@ try {
                             $instance.KnownTargetUrls.Remove($targetId)
                             $instance.InjectedTargetIds.Remove($targetId)
                             $instance.InjectingTargetIds.Remove($targetId)
-                            $instance.SnagRecoveryTargets.Remove($targetId)
+                            $instance.PageHealthTargetResults.Remove($targetId)
+                            $instance.PageHealthSnagStates.Remove($targetId)
                         }
                         return
                     }
@@ -3627,7 +3653,9 @@ try {
                             $instance.LastError = $null
                             $instance.InjectedTargetIds[$targetId] = $true
                             Write-ManagerLog -Event 'cdp-injected' -Fields @{ launcher_key=$key; target_id=$targetId }
-                            if ($instance.PageHealthLastIncident) {
+                            $lastIncidentTargetId = if ($instance.PageHealthLastIncident) { [string]$instance.PageHealthLastIncident.target_id } else { '' }
+                            if ($instance.PageHealthLastIncident -and
+                                (-not $lastIncidentTargetId -or $lastIncidentTargetId -eq $targetId)) {
                                 $noticePhase = if ($instance.PageHealthLastRecovery) {
                                     'recovered'
                                 } elseif ($instance.PageHealthLastRecoveryAttempt) {
@@ -3653,49 +3681,91 @@ try {
                         $instance = $resolved.Instance
                         $key = $resolved.Key
                         if (-not $Message.run_id -or [string]$Message.run_id -eq [string]$instance.PageHealthScanRunId) {
+                            $targetId = [string]$Message.target_id
+                            $snagState = if ($instance.PageHealthSnagStates.ContainsKey($targetId)) {
+                                $instance.PageHealthSnagStates[$targetId]
+                            } else { $null }
+                            $duplicateSnag = $snagState -and [bool]$snagState.active
+                            if ($duplicateSnag) {
+                                $snagState.last_seen_at = [DateTimeOffset]::UtcNow.ToString('o')
+                                $snagState.last_run_id = [string]$Message.run_id
+                                Write-ManagerLog -Event 'page-health-snag-repeat' -Fields @{
+                                    launcher_key=$key
+                                    port=[int]$Message.port
+                                    run_id=[string]$Message.run_id
+                                    target_id=$targetId
+                                    target_url=[string]$Message.target_url
+                                    action='observe-only'
+                                }
+                                break
+                            }
+
                             $knownTargets = @(
-                                foreach ($targetId in @($instance.KnownTargetUrls.Keys)) {
+                                foreach ($knownTargetId in @($instance.KnownTargetUrls.Keys)) {
                                     [ordered]@{
-                                        target_id = [string]$targetId
+                                        target_id = [string]$knownTargetId
                                         target_type = 'page'
-                                        target_url = [string]$instance.KnownTargetUrls[$targetId]
+                                        target_url = [string]$instance.KnownTargetUrls[$knownTargetId]
                                     }
                                 }
                             )
+                            $targetResult = $instance.PageHealthTargetResults[$targetId]
+                            $targetStatus = if ($targetResult) { [string]$targetResult.status } else { 'responsive-snag' }
+                            $bodyText = if ($targetResult) { [string]$targetResult.body_text } else { [string]$Message.body_text }
+                            $bodyTextLength = if ($targetResult) { [int]$targetResult.body_text_length } else { [int]$Message.body_text_length }
+                            $snagMatchContext = if ($targetResult) { [string]$targetResult.snag_match_context } else { [string]$Message.snag_match_context }
+                            $snagMarkerFound = if ($targetResult) { [bool]$targetResult.snag_marker_found } else { [bool]$Message.snag_marker_found }
+                            $retryMarkerFound = if ($targetResult) { [bool]$targetResult.retry_marker_found } else { [bool]$Message.retry_marker_found }
+                            $snagMarkerVisible = if ($targetResult) { [bool]$targetResult.snag_marker_visible } else { [bool]$Message.snag_marker_visible }
+                            $retryMarkerVisible = if ($targetResult) { [bool]$targetResult.retry_marker_visible } else { [bool]$Message.retry_marker_visible }
                             $snagTarget = [ordered]@{
-                                target_id = [string]$Message.target_id
+                                target_id = $targetId
                                 target_type = [string]$Message.target_type
                                 target_url = [string]$Message.target_url
-                                status = 'snag'
+                                status = $targetStatus
+                                body_text = $bodyText
+                                body_text_length = $bodyTextLength
+                                snag_marker_found = $snagMarkerFound
+                                retry_marker_found = $retryMarkerFound
+                                snag_marker_visible = $snagMarkerVisible
+                                retry_marker_visible = $retryMarkerVisible
+                                snag_match_context = $snagMatchContext
                             }
+                            $incidentTargetResults = if ($targetResult) { @($targetResult) } else { @($snagTarget) }
                             $incident = Record-PageHealthIncident `
                                 -Instance $instance `
                                 -Reason 'snag-page' `
                                 -RunId ([string]$Message.run_id) `
-                                -TargetId ([string]$Message.target_id) `
+                                -TargetId $targetId `
                                 -TargetUrl ([string]$Message.target_url) `
-                                -TargetStatus 'snag' `
-                                -BodyText ([string]$Message.body_text) `
+                                -TargetStatus $targetStatus `
+                                -BodyText $bodyText `
                                 -ActiveTarget $snagTarget `
-                                -TargetResults @($snagTarget) `
-                                -KnownTargets $knownTargets
-                            try {
-                                Replace-ManagerSnaggedWindow `
-                                    -Instance $instance `
-                                    -TargetId ([string]$Message.target_id) `
-                                    -TargetUrl ([string]$Message.target_url) `
-                                    -TargetWebSocketDebuggerUrl ([string]$Message.target_websocket_debugger_url) `
-                                    -BodyText ([string]$Message.body_text) `
-                                    -IncidentId ([string]$incident.incident_id)
-                            } catch {
-                                Write-ManagerLog -Event 'snag-window-replacement-error' -Fields @{
-                                    launcher_key=$key
-                                    port=[int]$Message.port
-                                    incident_id=[string]$incident.incident_id
-                                    target_id=[string]$Message.target_id
-                                    error=$_.Exception.ToString()
-                                }
-                                Record-PageHealthRecoveryAttempt -Instance $instance -IncidentId ([string]$incident.incident_id) -TargetId ([string]$Message.target_id) -Result 'recovery-error' -ErrorMessage $_.Exception.Message | Out-Null
+                                -TargetResults $incidentTargetResults `
+                                -KnownTargets $knownTargets `
+                                -BodyTextLength $bodyTextLength `
+                                -SnagMatchContext $snagMatchContext `
+                                -SnagMarkerFound $snagMarkerFound `
+                                -RetryMarkerFound $retryMarkerFound `
+                                -SnagMarkerVisible $snagMarkerVisible `
+                                -RetryMarkerVisible $retryMarkerVisible
+                            $instance.PageHealthSnagStates[$targetId] = [pscustomobject]@{
+                                active = $true
+                                target_id = $targetId
+                                target_url = [string]$Message.target_url
+                                incident_id = [string]$incident.incident_id
+                                first_seen_at = [string]$incident.detected_at
+                                last_seen_at = [string]$incident.detected_at
+                                last_run_id = [string]$Message.run_id
+                            }
+                            Write-ManagerLog -Event 'page-health-recovery-skipped' -Fields @{
+                                launcher_key=$key
+                                port=[int]$Message.port
+                                incident_id=[string]$incident.incident_id
+                                target_id=$targetId
+                                action='observe-snag-page'
+                                result='not-attempted'
+                                reason='responsive-application-error-page'
                             }
                         } else {
                             Write-ManagerLog -Event 'page-health-snag-stale' -Fields @{
@@ -3749,11 +3819,31 @@ try {
                             document_present = [bool]$Message.document_present
                             payload_version = [string]$Message.payload_version
                             page_health_listener = [bool]$Message.page_health_listener
+                            snag = [bool]$Message.snag
+                            body_text = [string]$Message.body_text
+                            body_text_length = [int]$Message.body_text_length
+                            snag_marker_found = [bool]$Message.snag_marker_found
+                            retry_marker_found = [bool]$Message.retry_marker_found
+                            snag_marker_visible = [bool]$Message.snag_marker_visible
+                            retry_marker_visible = [bool]$Message.retry_marker_visible
+                            snag_match_context = [string]$Message.snag_match_context
                             status = [string]$Message.status
                             duration_ms = [int]$Message.duration_ms
                             error = [string]$Message.error
                         }
                         $resolved.Instance.PageHealthTargetResults[$targetId] = $result
+                        if ([string]$Message.status -ne 'responsive-snag' -and $resolved.Instance.PageHealthSnagStates.ContainsKey($targetId)) {
+                            $previousSnag = $resolved.Instance.PageHealthSnagStates[$targetId]
+                            $resolved.Instance.PageHealthSnagStates.Remove($targetId)
+                            Write-ManagerLog -Event 'page-health-snag-cleared' -Fields @{
+                                launcher_key=$resolved.Key
+                                port=[int]$Message.port
+                                run_id=[string]$Message.run_id
+                                target_id=$targetId
+                                previous_incident_id=[string]$previousSnag.incident_id
+                                status=[string]$Message.status
+                            }
+                        }
                         if ($resolved.Instance.PageHealthActiveTarget -and [string]$resolved.Instance.PageHealthActiveTarget.target_id -eq $targetId) {
                             $resolved.Instance.PageHealthActiveTarget = $null
                         }
