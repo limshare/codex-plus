@@ -1459,17 +1459,32 @@ function Get-CodexPlusAgentTaskbarIconHandle {
     param(
         [AllowEmptyString()][string]$AgentSeed = 'codex-agent',
         [IntPtr]$BaseIconHandle = [IntPtr]::Zero,
-        [switch]$InitializeOnly
+        [switch]$InitializeOnly,
+        [switch]$NeedsInput,
+        [switch]$NoAgentAccent,
+        [switch]$OverlayOnly,
+        [ValidateRange(16,256)][int]$IconSize = 32
     )
 
     # Keep generated HICONs alive for the lifetime of the launcher/manager.
     # WM_SETICON stores the handle on the native window, so it must remain
-    # valid while the Agent window is alive. The seed selects a stable color.
+    # valid while the Codex window is alive. The seed selects a stable color;
+    # the optional NeedsInput variant adds the question badge to the HICON.
     if (-not $script:CodexPlusAgentTaskbarIconHandles) { $script:CodexPlusAgentTaskbarIconHandles = @{} }
     $seed = ([string]$AgentSeed).Trim()
     if (-not $seed) { $seed = 'codex-agent' }
-    if ($script:CodexPlusAgentTaskbarIconHandles.ContainsKey($seed)) {
-        return [IntPtr]$script:CodexPlusAgentTaskbarIconHandles[$seed]
+    $iconTheme = 'light'
+    try {
+        if ((Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name SystemUsesLightTheme -ErrorAction Stop) -eq 0) { $iconTheme = 'dark' }
+    } catch { }
+    $cacheKey = $seed
+    if ($NoAgentAccent) { $cacheKey = '{0}|base' -f $cacheKey }
+    if ($NeedsInput) { $cacheKey = '{0}|needs-input-v7' -f $cacheKey }
+    if ($OverlayOnly) { $cacheKey = '{0}|overlay' -f $cacheKey }
+    $cacheKey = '{0}|{1}' -f $cacheKey, $iconTheme
+    $cacheKey = '{0}|size-{1}' -f $cacheKey, $IconSize
+    if ($script:CodexPlusAgentTaskbarIconHandles.ContainsKey($cacheKey)) {
+        return [IntPtr]$script:CodexPlusAgentTaskbarIconHandles[$cacheKey]
     }
 
     try {
@@ -1485,8 +1500,64 @@ public static class CodexPlusNativeTaskbarIcon {
     private const uint WM_GETICON = 0x007F;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, IntPtr> CachedIcons = new System.Collections.Concurrent.ConcurrentDictionary<string, IntPtr>();
 
+    [ComImport, Guid("EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ITaskbarList3 {
+        void HrInit();
+        void AddTab(IntPtr hwnd);
+        void DeleteTab(IntPtr hwnd);
+        void ActivateTab(IntPtr hwnd);
+        void SetActiveAlt(IntPtr hwnd);
+        void MarkFullscreenWindow(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool full);
+        void SetProgressValue(IntPtr hwnd, ulong completed, ulong total);
+        void SetProgressState(IntPtr hwnd, uint flags);
+        void RegisterTab(IntPtr tab, IntPtr mdi);
+        void UnregisterTab(IntPtr tab);
+        void SetTabOrder(IntPtr tab, IntPtr before);
+        void SetTabActive(IntPtr tab, IntPtr mdi, uint reserved);
+        void ThumbBarAddButtons(IntPtr hwnd, uint count, IntPtr buttons);
+        void ThumbBarUpdateButtons(IntPtr hwnd, uint count, IntPtr buttons);
+        void ThumbBarSetImageList(IntPtr hwnd, IntPtr images);
+        void SetOverlayIcon(IntPtr hwnd, IntPtr icon, [MarshalAs(UnmanagedType.LPWStr)] string description);
+    }
+
+    public static bool ClearTaskbarOverlay(IntPtr hwnd) {
+        object taskbar = null;
+        try {
+            taskbar = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11D0-958A-006097C9A090")));
+            var api = (ITaskbarList3)taskbar;
+            api.HrInit();
+            // Never display a Windows taskbar overlay. Needs-input is baked
+            // into our HICON; this only removes overlays left by older builds.
+            api.SetOverlayIcon(hwnd, IntPtr.Zero, "");
+            return true;
+        } catch (COMException) { return false; }
+        finally { if (taskbar != null) Marshal.FinalReleaseComObject(taskbar); }
+    }
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "PrivateExtractIconsW")]
+    private static extern uint PrivateExtractIcons(string file, int index, int width, int height, IntPtr[] icons, uint[] ids, uint count, uint flags);
+
+    public static int GetWindowIconSize(IntPtr hwnd, bool large) {
+        uint dpi = GetDpiForWindow(hwnd);
+        if (dpi == 0) dpi = 96;
+        return Math.Max(16, GetSystemMetricsForDpi(large ? 11 : 49, dpi));
+    }
+
+    public static IntPtr LoadIconAtSize(string path, int index, int size) {
+        string key = "source|" + path + "|" + index + "|" + size;
+        IntPtr cached = GetCachedIcon(key);
+        if (cached != IntPtr.Zero) return cached;
+        var icons = new IntPtr[1];
+        var ids = new uint[1];
+        if (PrivateExtractIcons(path, index, size, size, icons, ids, 1, 0) != 1) return IntPtr.Zero;
+        CacheIcon(key, icons[0]);
+        return icons[0];
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct ICONINFO {
@@ -1519,10 +1590,13 @@ public static class CodexPlusNativeTaskbarIcon {
     }
 
     public static IntPtr GetWindowIcon(IntPtr hwnd) {
+        return GetWindowIcon(hwnd, true);
+    }
+
+    public static IntPtr GetWindowIcon(IntPtr hwnd, bool large) {
         if (hwnd == IntPtr.Zero) return IntPtr.Zero;
-        var icon = SendMessage(hwnd, WM_GETICON, new IntPtr(2), IntPtr.Zero);
-        if (icon == IntPtr.Zero) icon = SendMessage(hwnd, WM_GETICON, IntPtr.Zero, IntPtr.Zero);
-        if (icon == IntPtr.Zero) icon = SendMessage(hwnd, WM_GETICON, new IntPtr(1), IntPtr.Zero);
+        var icon = SendMessage(hwnd, WM_GETICON, new IntPtr(large ? 1 : 0), IntPtr.Zero);
+        if (icon == IntPtr.Zero) icon = SendMessage(hwnd, WM_GETICON, new IntPtr(large ? 0 : 2), IntPtr.Zero);
         return icon;
     }
 
@@ -1537,10 +1611,13 @@ public static class CodexPlusNativeTaskbarIcon {
     }
 
     public static bool SetWindowIcon(IntPtr hwnd, IntPtr icon) {
-        if (hwnd == IntPtr.Zero || icon == IntPtr.Zero) return false;
-        SendMessage(hwnd, WM_SETICON, new IntPtr(2), icon);
-        SendMessage(hwnd, WM_SETICON, IntPtr.Zero, icon);
-        SendMessage(hwnd, WM_SETICON, new IntPtr(1), icon);
+        return SetWindowIcons(hwnd, icon, icon);
+    }
+
+    public static bool SetWindowIcons(IntPtr hwnd, IntPtr small, IntPtr large) {
+        if (hwnd == IntPtr.Zero || small == IntPtr.Zero || large == IntPtr.Zero) return false;
+        SendMessage(hwnd, WM_SETICON, IntPtr.Zero, small);
+        SendMessage(hwnd, WM_SETICON, new IntPtr(1), large);
         return true;
     }
 }
@@ -1549,16 +1626,36 @@ public static class CodexPlusNativeTaskbarIcon {
 
         if ($InitializeOnly) { return [IntPtr]::Zero }
 
-        $nativeCachedIcon = [CodexPlusNativeTaskbarIcon]::GetCachedIcon($seed)
+        $nativeCachedIcon = [CodexPlusNativeTaskbarIcon]::GetCachedIcon($cacheKey)
         if ($nativeCachedIcon -ne [IntPtr]::Zero) {
-            $script:CodexPlusAgentTaskbarIconHandles[$seed] = $nativeCachedIcon
+            $script:CodexPlusAgentTaskbarIconHandles[$cacheKey] = $nativeCachedIcon
             return $nativeCachedIcon
         }
 
         $baseIcon = $null
         $baseIconOwned = $false
-        if ($BaseIconHandle -ne [IntPtr]::Zero) {
-            try { $baseIcon = [System.Drawing.Icon]::FromHandle($BaseIconHandle) } catch { $baseIcon = $null }
+        # Use Codex's theme-aware application artwork, as the packaged/pinned
+        # button does. The EXE/launcher resource has different padding and colors.
+        # Scaling ICON_SMALL2 into ICON_BIG also shrinks/blurs secondary buttons.
+        try {
+            $installInfo = Get-CodexInstallInfo
+            $iconLocation = Join-Path (Split-Path -Parent $installInfo.AppExe) "resources\chatgpt-app-$iconTheme.ico"
+            if (-not (Test-Path -LiteralPath $iconLocation)) { $iconLocation = Get-CodexIconLocation -InstallInfo $installInfo }
+            $iconPath = $iconLocation
+            $iconIndex = 0
+            if ($iconLocation -match '^(.*),\s*(-?\d+)$') { $iconPath=$matches[1]; $iconIndex=[int]$matches[2] }
+            $sourceIcon = [CodexPlusNativeTaskbarIcon]::LoadIconAtSize($iconPath.Trim('"'), $iconIndex, $IconSize)
+            if ($sourceIcon -ne [IntPtr]::Zero) { $baseIcon = [System.Drawing.Icon]::FromHandle($sourceIcon) }
+        } catch { }
+        if (-not $baseIcon -and $BaseIconHandle -ne [IntPtr]::Zero) {
+            try {
+                $baseIcon = [System.Drawing.Icon]::FromHandle($BaseIconHandle)
+                # FromHandle accepts a dangling HICON after a manager refresh.
+                # Validate it before drawing; fall back to the packaged icon
+                # when its previous owner has already exited.
+                $probeBitmap = $baseIcon.ToBitmap()
+                $probeBitmap.Dispose()
+            } catch { $baseIcon = $null }
         }
         try {
             if (-not $baseIcon) {
@@ -1577,47 +1674,83 @@ public static class CodexPlusNativeTaskbarIcon {
         if (-not $baseIcon) {
             $baseIcon = [System.Drawing.SystemIcons]::Application
         }
-        $iconDimension = 32
-        try {
-            if ($baseIcon.Width -ge 16 -and $baseIcon.Width -le 64) { $iconDimension = [int]$baseIcon.Width }
-        } catch {
-        }
+        $iconDimension = $IconSize
         $bitmap = [System.Drawing.Bitmap]::new($iconDimension, $iconDimension, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $dotFill = $null
+        $badgeFill = $null
+        $badgeOutline = $null
+        $badgeTextFill = $null
+        $badgeFont = $null
+        $badgeFormat = $null
+        $iconHandle = [IntPtr]::Zero
         $hash = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))
         $palette = @('#F97316', '#06B6D4', '#22C55E', '#EAB308', '#EC4899', '#8B5CF6', '#EF4444', '#3B82F6')
         $accent = [System.Drawing.ColorTranslator]::FromHtml($palette[[int]$hash[0] % $palette.Count])
-        $dotFill = [System.Drawing.SolidBrush]::new($accent)
+        if (-not $NoAgentAccent) {
+            $dotFill = [System.Drawing.SolidBrush]::new($accent)
+        }
         try {
             $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
             $graphics.Clear([System.Drawing.Color]::Transparent)
-            $graphics.DrawIcon($baseIcon, [System.Drawing.Rectangle]::new(0, 0, $iconDimension, $iconDimension))
-            $dotDiameter = [Math]::Max(5, [int][Math]::Round($iconDimension * 0.20))
-            # Center the dot in the actual native icon canvas. The icon can
-            # be 32x32, 40x40, or another shell-selected size, so do not use
-            # a fixed rasterization offset.
-            $iconCanvasCenter = $iconDimension / 2.0
-            $dotX = $iconCanvasCenter - ($dotDiameter / 2.0)
-            $dotY = $iconCanvasCenter - ($dotDiameter / 2.0)
-            # Explicit symmetric pixel coverage avoids GDI+ ellipse sampling
-            # bias. Pixel centers are x+0.5/y+0.5 in canvas coordinates.
-            $graphics.Flush()
-            $dotRadius = $dotDiameter / 2.0
-            for ($py = [int][Math]::Floor($dotY - 1); $py -le [Math]::Ceiling($dotY + $dotDiameter); $py++) {
-                for ($px = [int][Math]::Floor($dotX - 1); $px -le [Math]::Ceiling($dotX + $dotDiameter); $px++) {
-                    if ($px -lt 0 -or $py -lt 0 -or $px -ge $iconDimension -or $py -ge $iconDimension) { continue }
-                    $dx = $px + 0.5 - $iconCanvasCenter
-                    $dy = $py + 0.5 - $iconCanvasCenter
-                    $coverage = [Math]::Min(1.0, [Math]::Max(0.0, $dotRadius + 0.5 - [Math]::Sqrt($dx * $dx + $dy * $dy)))
-                    if ($coverage -le 0) { continue }
-                    $under = $bitmap.GetPixel($px, $py)
-                    $underWeight = ($under.A / 255.0) * (1.0 - $coverage)
-                    $alpha = $coverage + $underWeight
-                    $red = [int][Math]::Round(($accent.R * $coverage + $under.R * $underWeight) / $alpha)
-                    $green = [int][Math]::Round(($accent.G * $coverage + $under.G * $underWeight) / $alpha)
-                    $blue = [int][Math]::Round(($accent.B * $coverage + $under.B * $underWeight) / $alpha)
-                    $bitmap.SetPixel($px, $py, [System.Drawing.Color]::FromArgb([int][Math]::Round(255 * $alpha), $red, $green, $blue))
+            if (-not $OverlayOnly) { $graphics.DrawIcon($baseIcon, [System.Drawing.Rectangle]::new(0, 0, $iconDimension, $iconDimension)) }
+            if (-not $NoAgentAccent -and -not $OverlayOnly) {
+                $dotDiameter = [Math]::Max(5, [int][Math]::Round($iconDimension * 0.20))
+                # Center the dot in the actual native icon canvas. The icon can
+                # be 32x32, 40x40, or another shell-selected size, so do not use
+                # a fixed rasterization offset.
+                $iconCanvasCenter = $iconDimension / 2.0
+                $dotX = $iconCanvasCenter - ($dotDiameter / 2.0)
+                $dotY = $iconCanvasCenter - ($dotDiameter / 2.0)
+                # Explicit symmetric pixel coverage avoids GDI+ ellipse sampling
+                # bias. Pixel centers are x+0.5/y+0.5 in canvas coordinates.
+                $graphics.Flush()
+                $dotRadius = $dotDiameter / 2.0
+                for ($py = [int][Math]::Floor($dotY - 1); $py -le [Math]::Ceiling($dotY + $dotDiameter); $py++) {
+                    for ($px = [int][Math]::Floor($dotX - 1); $px -le [Math]::Ceiling($dotX + $dotDiameter); $px++) {
+                        if ($px -lt 0 -or $py -lt 0 -or $px -ge $iconDimension -or $py -ge $iconDimension) { continue }
+                        $dx = $px + 0.5 - $iconCanvasCenter
+                        $dy = $py + 0.5 - $iconCanvasCenter
+                        $coverage = [Math]::Min(1.0, [Math]::Max(0.0, $dotRadius + 0.5 - [Math]::Sqrt($dx * $dx + $dy * $dy)))
+                        if ($coverage -le 0) { continue }
+                        $under = $bitmap.GetPixel($px, $py)
+                        $underWeight = ($under.A / 255.0) * (1.0 - $coverage)
+                        $alpha = $coverage + $underWeight
+                        $red = [int][Math]::Round(($accent.R * $coverage + $under.R * $underWeight) / $alpha)
+                        $green = [int][Math]::Round(($accent.G * $coverage + $under.G * $underWeight) / $alpha)
+                        $blue = [int][Math]::Round(($accent.B * $coverage + $under.B * $underWeight) / $alpha)
+                        $bitmap.SetPixel($px, $py, [System.Drawing.Color]::FromArgb([int][Math]::Round(255 * $alpha), $red, $green, $blue))
+                    }
                 }
+            }
+
+            if ($NeedsInput) {
+                # Keep the Plus artwork at its original size. The taskbar's
+                # outer button padding is not part of the HICON, so place the
+                # badge over the upper-left corner rather than shrinking art.
+                $badgeDiameter = [Math]::Max(8, [int][Math]::Round($iconDimension * 20.0 / 37.0))
+                if ($OverlayOnly) {
+                    $badgeDiameter = $iconDimension
+                    $badgeX = 0.0
+                    $badgeY = 0.0
+                } else {
+                    $badgeX = 0.0
+                    $badgeY = 0.0
+                }
+                $badgeRect = [System.Drawing.RectangleF]::new($badgeX, $badgeY, [float]($badgeDiameter - 1), [float]($badgeDiameter - 1))
+                $badgeFill = [System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml('#2563EB'))
+                $badgeOutline = [System.Drawing.Pen]::new([System.Drawing.Color]::White, 1.0)
+                $badgeTextFill = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::White)
+                # Draw a larger, bolder-looking glyph relative to the badge.
+                # Small taskbar HICONs have only 7-9 pixels for the circle, so
+                # the old 0.67 em size made the question mark look undersized.
+                $badgeFont = [System.Drawing.Font]::new('Segoe UI', [float][Math]::Max(7, [Math]::Round($badgeDiameter * 0.95)), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+                $badgeFormat = [System.Drawing.StringFormat]::new()
+                $badgeFormat.Alignment = [System.Drawing.StringAlignment]::Center
+                $badgeFormat.LineAlignment = [System.Drawing.StringAlignment]::Center
+                $graphics.FillEllipse($badgeFill, $badgeRect)
+                $graphics.DrawEllipse($badgeOutline, $badgeRect)
+                $graphics.DrawString('?', $badgeFont, $badgeTextFill, $badgeRect, $badgeFormat)
             }
 
             # CreateIconIndirect returns an independent native HICON. This
@@ -1634,10 +1767,15 @@ public static class CodexPlusNativeTaskbarIcon {
                 $maskBitmap.Dispose()
             }
             $iconHandle = [CodexPlusNativeTaskbarIcon]::CreateIndependentIcon($colorBitmapHandle, $maskBitmapHandle)
-            [CodexPlusNativeTaskbarIcon]::CacheIcon($seed, $iconHandle)
-            $script:CodexPlusAgentTaskbarIconHandles[$seed] = $iconHandle
+            [CodexPlusNativeTaskbarIcon]::CacheIcon($cacheKey, $iconHandle)
+            $script:CodexPlusAgentTaskbarIconHandles[$cacheKey] = $iconHandle
         } finally {
-            $dotFill.Dispose()
+            if ($dotFill) { $dotFill.Dispose() }
+            if ($badgeFill) { $badgeFill.Dispose() }
+            if ($badgeOutline) { $badgeOutline.Dispose() }
+            if ($badgeTextFill) { $badgeTextFill.Dispose() }
+            if ($badgeFont) { $badgeFont.Dispose() }
+            if ($badgeFormat) { $badgeFormat.Dispose() }
             $graphics.Dispose()
             $bitmap.Dispose()
             if ($baseIconOwned -and $baseIcon -is [System.IDisposable]) {
@@ -1654,31 +1792,66 @@ function Set-CodexNativeWindowTaskbarIcon {
     param(
         [Parameter(Mandatory)][IntPtr]$WindowHandle,
         [switch]$AgentWindow,
-        [AllowEmptyString()][string]$AgentSeed = 'codex-agent'
+        [AllowEmptyString()][string]$AgentSeed = 'codex-agent',
+        [switch]$NeedsInput,
+        [switch]$ClearNeedsInput,
+        [hashtable]$StateMap = $null
     )
 
-    if ($WindowHandle -eq [IntPtr]::Zero -or -not $AgentWindow) {
+    if ($WindowHandle -eq [IntPtr]::Zero) {
         return $false
     }
 
+    if (-not $StateMap) {
+        if (-not $script:CodexPlusNativeTaskbarWindowStates) { $script:CodexPlusNativeTaskbarWindowStates = @{} }
+        $StateMap = $script:CodexPlusNativeTaskbarWindowStates
+    }
     $normalizedSeed = ([string]$AgentSeed).Trim()
     if (-not $normalizedSeed) { $normalizedSeed = 'codex-agent' }
-    $iconHandle = [IntPtr]::Zero
-    if ('CodexPlusNativeTaskbarIcon' -as [type]) {
-        $iconHandle = [CodexPlusNativeTaskbarIcon]::GetCachedIcon($normalizedSeed)
+    $stateKey = [string][int64]$WindowHandle
+    $desiredState = if ($AgentWindow) {
+        if ($NeedsInput) { 'agent-needs-input' } else { 'agent' }
+    } elseif ($NeedsInput) {
+        'needs-input'
+    } elseif ($ClearNeedsInput) {
+        'base'
+    } else {
+        ''
     }
-    if ($iconHandle -eq [IntPtr]::Zero) {
-        if (-not ('CodexPlusNativeTaskbarIcon' -as [type])) {
-            Get-CodexPlusAgentTaskbarIconHandle -AgentSeed $normalizedSeed -InitializeOnly | Out-Null
-        }
-        $originalIconHandle = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle)
-        $iconHandle = Get-CodexPlusAgentTaskbarIconHandle -AgentSeed $normalizedSeed -BaseIconHandle $originalIconHandle
+    if (-not $desiredState) { return $false }
+    $noAgentAccent = -not [bool]$AgentWindow
+    if (-not ('CodexPlusNativeTaskbarIcon' -as [type])) {
+        Get-CodexPlusAgentTaskbarIconHandle -AgentSeed $normalizedSeed -InitializeOnly | Out-Null
     }
-    if ($iconHandle -eq [IntPtr]::Zero) {
+    $largeSize = [CodexPlusNativeTaskbarIcon]::GetWindowIconSize($WindowHandle, $true)
+    $smallSize = [CodexPlusNativeTaskbarIcon]::GetWindowIconSize($WindowHandle, $false)
+    $iconHandles = @{}
+    foreach ($size in @($smallSize, $largeSize) | Select-Object -Unique) {
+        $iconHandles[$size] = Get-CodexPlusAgentTaskbarIconHandle `
+            -AgentSeed $normalizedSeed `
+            -NoAgentAccent:$noAgentAccent `
+            -NeedsInput:$NeedsInput `
+            -IconSize $size
+    }
+    $iconHandle = [IntPtr]$iconHandles[$largeSize]
+    $smallIconHandle = [IntPtr]$iconHandles[$smallSize]
+    if ($iconHandle -eq [IntPtr]::Zero -or $smallIconHandle -eq [IntPtr]::Zero) {
         return $false
     }
 
-    return [CodexPlusNativeTaskbarIcon]::SetWindowIcon($WindowHandle, $iconHandle)
+    # Electron can replace WM_SETICON after our last update. The cached state
+    # alone is not proof that the window still has the requested native icon.
+    $applied = $false
+    if ([CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $true) -ne $iconHandle -or
+        [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $false) -ne $smallIconHandle) {
+        $applied = [CodexPlusNativeTaskbarIcon]::SetWindowIcons($WindowHandle, $smallIconHandle, $iconHandle)
+    }
+    # Always clear Explorer's separate overlay slot. We only show the
+    # question mark drawn into the custom HICON above, never a shell overlay.
+    $overlayCleared = [CodexPlusNativeTaskbarIcon]::ClearTaskbarOverlay($WindowHandle)
+    if ($overlayCleared) { $StateMap[$stateKey] = $desiredState }
+    $applied = $applied -or $overlayCleared
+    return $applied
 }
 
 function Set-CodexNativeWindowTitleForProcessWindow {
@@ -1688,6 +1861,7 @@ function Set-CodexNativeWindowTitleForProcessWindow {
         [Parameter(Mandatory)][IntPtr]$PrimaryWindowHandle,
         [int]$ProcessOrdinal = 0,
         [switch]$AgentWindow,
+        [switch]$NeedsInput,
         [AllowEmptyString()][string]$AgentTitle = '',
         [AllowEmptyString()][string]$AgentSeed = 'codex-agent'
     )
@@ -1706,7 +1880,12 @@ function Set-CodexNativeWindowTitleForProcessWindow {
         -PrimaryWindowHandle $PrimaryWindowHandle `
         -ProcessOrdinal $ProcessOrdinal
     $desiredTitle = Get-CodexDesiredWindowTitle -Ordinal $windowOrdinal -AgentTitle $AgentTitle
-    Set-CodexNativeWindowTaskbarIcon -WindowHandle $WindowHandle -AgentWindow:$AgentWindow -AgentSeed $AgentSeed | Out-Null
+    Set-CodexNativeWindowTaskbarIcon `
+        -WindowHandle $WindowHandle `
+        -AgentWindow:$AgentWindow `
+        -NeedsInput:$NeedsInput `
+        -ClearNeedsInput:(-not $NeedsInput -and -not $AgentWindow) `
+        -AgentSeed $AgentSeed | Out-Null
     if ((Get-CodexNativeWindowTitle -WindowHandle $WindowHandle) -eq $desiredTitle) {
         return $false
     }
@@ -1805,6 +1984,9 @@ public static class CodexPlusNativeWindows {
         if (!IsApplicationTopLevelWindow(hWnd, processId) || !IsWindowVisible(hWnd)) {
             return false;
         }
+        // Minimized application windows still own taskbar buttons. Windows
+        // gives them a tiny/off-screen rectangle, which must not exclude them.
+        if (IsIconic(hWnd)) return true;
         RECT r;
         if (GetWindowRect(hWnd, out r)) {
             int w = r.Right - r.Left;
@@ -2370,7 +2552,8 @@ function Maximize-CodexPlusWindows {
     param(
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
-        [AllowEmptyString()][string]$AgentTitle = ''
+        [AllowEmptyString()][string]$AgentTitle = '',
+        [switch]$NeedsInput
     )
 
     $matchingProcesses = @(
@@ -2412,6 +2595,7 @@ function Maximize-CodexPlusWindows {
                 -PrimaryWindowHandle $primaryWindowHandle `
                 -ProcessOrdinal $processOrdinal `
                 -AgentWindow:$isAgentLauncher `
+                -NeedsInput:$NeedsInput `
                 -AgentTitle $AgentTitle `
                 -AgentSeed $agentSeed | Out-Null
             if ($isAgentLauncher) {
@@ -2468,7 +2652,8 @@ function Update-CodexWindowTitles {
     param(
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
-        [AllowEmptyString()][string]$AgentTitle = ''
+        [AllowEmptyString()][string]$AgentTitle = '',
+        [switch]$NeedsInput
     )
 
     $matchingProcesses = @(
@@ -2681,6 +2866,8 @@ function Update-CodexWindowTitles {
                 Set-CodexNativeWindowTaskbarIcon `
                     -WindowHandle ([IntPtr]$windowHandle) `
                     -AgentWindow:$isAgentLauncher `
+                    -NeedsInput:$NeedsInput `
+                    -ClearNeedsInput:(-not $NeedsInput -and -not $isAgentLauncher) `
                     -AgentSeed $agentSeed | Out-Null
                 if ((Get-CodexNativeWindowTitle -WindowHandle $windowHandle) -ne $desiredTitle) {
                     if (Set-CodexNativeWindowTitle -WindowHandle $windowHandle -Title $desiredTitle) {

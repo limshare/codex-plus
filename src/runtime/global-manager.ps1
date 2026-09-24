@@ -562,6 +562,10 @@ function Start-CodexPlusGlobalManager {
         $eventSources = [Collections.ArrayList]::new()
         $nativeWindowWatcher = $null
         $pageHealthIntervalMilliseconds = 60000
+        # The question overlay is a native taskbar icon state, so sample the
+        # injected renderer independently of the slower page-health scan.
+        $taskbarNeedsInputIntervalMilliseconds = 30000
+        $taskbarNeedsInputProbeTimeoutMilliseconds = 750
         # A page-health probe is deliberately isolated from the manager's
         # event loop, but the worker itself still needs a hard upper bound.
         # A renderer that stops answering CDP must not leave the worker alive
@@ -642,6 +646,10 @@ function Start-CodexPlusGlobalManager {
                             page_health_last_recovery = $instance.PageHealthLastRecovery
                             page_health_native_notice = [string]$instance.PageHealthNativeNotice
                             page_health_reload_cooldown_until = if ($instance.PageHealthReloadCooldownUntil -and $instance.PageHealthReloadCooldownUntil -ne [DateTime]::MinValue) { $instance.PageHealthReloadCooldownUntil.ToString('o') } else { $null }
+                            taskbar_needs_input = [bool]$instance.TaskbarNeedsInput
+                            taskbar_needs_input_known = [bool]$instance.TaskbarNeedsInputKnown
+                            taskbar_needs_input_count = [int]$instance.TaskbarNeedsInputCount
+                            taskbar_needs_input_scan_running = [bool]$instance.TaskbarNeedsInputScanRunning
                             visible_window_seen = [bool]$instance.HasSeenWindow
                             browser_process_count = @($processDiagnostics | Where-Object { $_.process_role -eq 'browser' }).Count
                             visible_window_count = @($processDiagnostics | ForEach-Object { [int]$_.visible_window_count } | Measure-Object -Sum).Sum
@@ -803,10 +811,14 @@ function Start-CodexPlusGlobalManager {
             # All windows belonging to one registered agent share its stable
             # launcher key, regardless of their individual thread titles.
             $agentSeed = [string]$Instance.Key
+            $isAgentWindow = Test-CodexPlusAgentLauncherKey -LauncherKey $Instance.Key
             Set-CodexNativeWindowTaskbarIcon `
                 -WindowHandle ([IntPtr]$WindowHandle) `
-                -AgentWindow:(Test-CodexPlusAgentLauncherKey -LauncherKey $Instance.Key) `
-                -AgentSeed $agentSeed | Out-Null
+                -AgentWindow:$isAgentWindow `
+                -NeedsInput:([bool]$Instance.TaskbarNeedsInput) `
+                -ClearNeedsInput:(-not [bool]$Instance.TaskbarNeedsInput -and -not $isAgentWindow) `
+                -AgentSeed $agentSeed `
+                -StateMap $Instance.TaskbarWindowStates | Out-Null
             $changed = Set-CodexNativeWindowTitle -WindowHandle ([IntPtr]$WindowHandle) -Title $desiredTitle
             if ($changed) {
                 Write-ManagerLog -Event 'native-window-title-assigned' -Fields @{
@@ -819,6 +831,37 @@ function Start-CodexPlusGlobalManager {
                 }
             }
             return [bool]$changed
+        }
+
+        function Set-ManagerTaskbarNeedsInputState {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][bool]$NeedsInput,
+                [int]$NeedsInputCount = 0
+            )
+
+            if (-not $Instance) { return }
+            $previous = [bool]$Instance.TaskbarNeedsInput
+            $wasKnown = [bool]$Instance.TaskbarNeedsInputKnown
+            $Instance.TaskbarNeedsInput = $NeedsInput
+            $Instance.TaskbarNeedsInputKnown = $true
+            $Instance.TaskbarNeedsInputCount = [Math]::Max(0, [int]$NeedsInputCount)
+
+            foreach ($process in @(Get-ManagerMatchingProcesses -Instance $Instance)) {
+                foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId))) {
+                    Set-ManagerNativeWindowTitle `
+                        -Instance $Instance `
+                        -ProcessId ([int]$process.ProcessId) `
+                        -WindowHandle ([int64]$windowHandle) | Out-Null
+                }
+            }
+            if ($wasKnown -and $previous -eq $NeedsInput) { return }
+            Write-ManagerLog -Event 'taskbar-needs-input-state' -Fields @{
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                needs_input=$NeedsInput
+                needs_input_count=$Instance.TaskbarNeedsInputCount
+            }
         }
 
         function Set-ManagerNativePageHealthNotice {
@@ -1324,6 +1367,276 @@ try {
             }
         }
 
+        function Update-ManagerTaskbarReportedState {
+            param($Instance)
+            $count = 0
+            foreach ($report in @($Instance.TaskbarTargetStates.Values)) {
+                $count = [Math]::Max($count, [int]$report.Count)
+            }
+            Set-ManagerTaskbarNeedsInputState -Instance $Instance -NeedsInput:($count -gt 0) -NeedsInputCount $count
+        }
+
+        function Receive-ManagerTaskbarReport {
+            param($Instance, [string]$TargetId, $State)
+            $count = 0
+            if (-not $Instance.KnownTargetUrls.ContainsKey($TargetId) -or
+                -not [int]::TryParse([string]$State.needs_input_count, [ref]$count) -or
+                $count -lt 0 -or $count -gt 100000 -or
+                $State.needs_input -isnot [bool] -or
+                [bool]$State.needs_input -ne ($count -gt 0)) { return $false }
+            $Instance.TaskbarTargetStates[$TargetId] = @{ Count=$count; UpdatedAt=[DateTime]::UtcNow }
+            Update-ManagerTaskbarReportedState -Instance $Instance
+            return $true
+        }
+
+        function Stop-TaskbarStateReporter {
+            param($Instance, [string]$TargetId)
+            $reporter = $Instance.TaskbarReporters[$TargetId]
+            if (-not $reporter) { return }
+            try { $reporter.Cancellation.Cancel() } catch { }
+            try { $reporter.Worker.Dispose() } catch { }
+            try { $reporter.Cancellation.Dispose() } catch { }
+            $Instance.TaskbarReporters.Remove($TargetId)
+        }
+
+        function Start-TaskbarStateReporter {
+            param($Instance, [string]$TargetId)
+            $existing = $Instance.TaskbarReporters[$TargetId]
+            if ($existing -and -not $existing.Async.IsCompleted) { return }
+            Stop-TaskbarStateReporter -Instance $Instance -TargetId $TargetId
+            $cancellation = [Threading.CancellationTokenSource]::new()
+            $worker = [PowerShell]::Create()
+            $generation = [guid]::NewGuid().ToString('N')
+            $workerScript = @'
+param($Shared, [int]$Port, [string]$LauncherKey, [string]$TargetId, [string]$Generation, $Cancellation)
+$client = [Net.WebSockets.ClientWebSocket]::new()
+function Send($Value) {
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth 12 -Compress))
+    $client.SendAsync([ArraySegment[byte]]::new($bytes), [Net.WebSockets.WebSocketMessageType]::Text, $true, $Cancellation.Token).GetAwaiter().GetResult()
+}
+try {
+    $connect = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($Cancellation.Token)
+    try {
+        $connect.CancelAfter(3000)
+        $client.ConnectAsync([Uri]"ws://127.0.0.1:$Port/devtools/page/$TargetId", $connect.Token).GetAwaiter().GetResult()
+    } finally { $connect.Dispose() }
+    # Attach only to this injected app page. Never use browser-wide auto-attach,
+    # which interferes with the debugger owned by Codex's browser annotation UI.
+    $install = @"
+(() => {
+  if (!location.href.startsWith('app://-/')) return;
+  {
+    if (window.__codexPlusTaskbarReporter) window.removeEventListener('codex-plus-taskbar-state', window.__codexPlusTaskbarReporter);
+    window.__codexPlusTaskbarObserver?.disconnect();
+    window.__codexPlusTaskbarObserver = null;
+    window.__codexPlusTaskbarReporter = () => {
+      try {
+        if (typeof window.__codexPlusReportTaskbar !== 'function') return;
+        const api = window.__CODEX_PLUS_SIDEBAR_PAGING;
+        const count = typeof api?.getTaskbarNeedsInputCount === 'function'
+          ? api.getTaskbarNeedsInputCount()
+          : document.querySelectorAll('[data-codex-plus-thread-needs-input="true"]').length;
+        const state = JSON.stringify({needs_input:count>0, needs_input_count:count});
+        if (window.__codexPlusTaskbarReporter.last === state) return;
+        window.__codexPlusReportTaskbar(state);
+        window.__codexPlusTaskbarReporter.last = state;
+      } catch {}
+    };
+    window.addEventListener('codex-plus-taskbar-state', window.__codexPlusTaskbarReporter);
+    // Pages opened before this runtime version do not emit the change event.
+    // Observe only marker changes/removal there, coalescing reconciliation bursts.
+    const observe = () => {
+      if (!document.documentElement || window.__codexPlusTaskbarObserver) return;
+      let pending = false;
+      const selector = '[data-codex-plus-thread-needs-input]';
+      window.__codexPlusTaskbarObserver = new MutationObserver(records => {
+        const changed = records.some(record => record.type === 'attributes' ||
+          [...record.addedNodes, ...record.removedNodes].some(node =>
+            node.nodeType === 1 && (node.matches(selector) || node.querySelector(selector))));
+        if (!changed || pending) return;
+        pending = true;
+        setTimeout(() => { pending=false; window.__codexPlusTaskbarReporter(); }, 0);
+      });
+      window.__codexPlusTaskbarObserver.observe(document.documentElement, {
+        subtree:true, childList:true, attributes:true, attributeFilter:['data-codex-plus-thread-needs-input']
+      });
+    };
+    observe();
+    if (!document.documentElement) document.addEventListener('DOMContentLoaded', observe, {once:true});
+  }
+  window.__codexPlusTaskbarReporter.last = null;
+  window.__codexPlusTaskbarReporter();
+})()
+"@
+    Send @{ id=1; method='Runtime.addBinding'; params=@{ name='__codexPlusReportTaskbar' } }
+    Send @{ id=2; method='Page.addScriptToEvaluateOnNewDocument'; params=@{ source=$install } }
+    Send @{ id=3; method='Runtime.evaluate'; params=@{ expression=$install } }
+    $buffer = New-Object byte[] 65536
+    while (-not $Cancellation.IsCancellationRequested -and $client.State -eq [Net.WebSockets.WebSocketState]::Open) {
+        $bytes = [Collections.Generic.List[byte]]::new()
+        do {
+            $result = $client.ReceiveAsync([ArraySegment[byte]]::new($buffer), $Cancellation.Token).GetAwaiter().GetResult()
+            if ($result.MessageType -eq [Net.WebSockets.WebSocketMessageType]::Close) { return }
+            if ($result.Count -gt 0) { $bytes.AddRange([byte[]]$buffer[0..($result.Count-1)]) }
+            if ($bytes.Count -gt 1048576) { throw 'Taskbar report exceeds message limit.' }
+        } while (-not $result.EndOfMessage)
+        $message = [Text.Encoding]::UTF8.GetString($bytes.ToArray()) | ConvertFrom-Json
+        if ($message.error) { throw ($message.error | ConvertTo-Json -Compress) }
+        if ($message.method -eq 'Runtime.bindingCalled' -and $message.params.name -eq '__codexPlusReportTaskbar') {
+            try { $state = $message.params.payload | ConvertFrom-Json } catch { continue }
+            [void]$Shared.Queue.Enqueue([pscustomobject]@{
+                kind='taskbar-state-reported'; launcher_key=$LauncherKey; target_id=$TargetId
+                generation=$Generation; state=$state
+            })
+            [void]$Shared.Signal.Set()
+        }
+    }
+} catch {
+    if (-not $Cancellation.IsCancellationRequested) {
+        [void]$Shared.Queue.Enqueue([pscustomobject]@{
+            kind='taskbar-reporter-error'; launcher_key=$LauncherKey; target_id=$TargetId; error=$_.Exception.Message
+        })
+        [void]$Shared.Signal.Set()
+    }
+} finally { $client.Dispose() }
+'@
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([int]$Instance.Port).AddArgument([string]$Instance.Key).AddArgument($TargetId).AddArgument($generation).AddArgument($cancellation)
+            $Instance.TaskbarReporters[$TargetId] = @{ Worker=$worker; Cancellation=$cancellation; Generation=$generation; Async=$worker.BeginInvoke() }
+        }
+
+        function Stop-TaskbarNeedsInputScanWorker {
+            param($Instance)
+            if (-not $Instance) { return }
+            try {
+                if ($Instance.TaskbarNeedsInputScanPowerShell -and
+                    $Instance.TaskbarNeedsInputScanAsync -and
+                    -not $Instance.TaskbarNeedsInputScanAsync.IsCompleted) {
+                    $Instance.TaskbarNeedsInputScanPowerShell.Stop()
+                }
+            } catch { }
+            try { if ($Instance.TaskbarNeedsInputScanPowerShell) { $Instance.TaskbarNeedsInputScanPowerShell.Dispose() } } catch { }
+            $Instance.TaskbarNeedsInputScanPowerShell = $null
+            $Instance.TaskbarNeedsInputScanAsync = $null
+            $Instance.TaskbarNeedsInputScanRunning = $false
+            $Instance.TaskbarNeedsInputScanPending = $false
+            $Instance.TaskbarNeedsInputScanStartedAt = [DateTime]::MinValue
+            $Instance.TaskbarNeedsInputScanRunId = ''
+        }
+
+        function Start-TaskbarNeedsInputScan {
+            param($Instance)
+            if (-not $Instance) { return }
+            foreach ($targetId in @($Instance.InjectedTargetIds.Keys)) {
+                Start-TaskbarStateReporter -Instance $Instance -TargetId ([string]$targetId)
+            }
+            if ($Instance.TaskbarNeedsInputScanRunning -and
+                $Instance.TaskbarNeedsInputScanAsync -and
+                -not $Instance.TaskbarNeedsInputScanAsync.IsCompleted) {
+                $Instance.TaskbarNeedsInputScanPending = $true
+                return
+            }
+            Stop-TaskbarNeedsInputScanWorker -Instance $Instance
+            $runId = [guid]::NewGuid().ToString('N')
+            $worker = [PowerShell]::Create()
+            $workerScript = @'
+param($Shared, [string]$LauncherKey, [int]$Port, [string]$RunId, [string]$PatchScript, [object[]]$KnownTargetIds, [int]$ProbeTimeoutMilliseconds)
+$errorMessage = $null
+$needsInput = $false
+$needsInputCount = 0
+$targetStates = @{}
+$scanStartedAt = [DateTime]::UtcNow
+$targetCount = 0
+$responsiveTargetCount = 0
+try {
+    . $PatchScript -SkipMain
+    $knownTargetIdMap = @{}
+    foreach ($knownTargetId in @($KnownTargetIds)) {
+        if (-not [string]::IsNullOrWhiteSpace([string]$knownTargetId)) {
+            $knownTargetIdMap[[string]$knownTargetId] = $true
+        }
+    }
+    $probeExpression = @"
+(() => {
+  const api = window.__CODEX_PLUS_SIDEBAR_PAGING;
+  let count = 0;
+  try {
+    if (api && typeof api.getTaskbarNeedsInputCount === 'function') {
+      count = Number(api.getTaskbarNeedsInputCount() || 0);
+    }
+  } catch {}
+  if (!Number.isFinite(count) || count < 0) count = 0;
+  if (count === 0) {
+    count = document.querySelectorAll('[data-codex-plus-thread-needs-input="true"]').length;
+  }
+  return JSON.stringify({ needs_input: count > 0, needs_input_count: count });
+})()
+"@
+    foreach ($target in @(Get-CodexDevToolsTargets -Port $Port | Where-Object {
+        $_.type -eq 'page' -and $_.webSocketDebuggerUrl -and (
+            ([string]$_.url -like 'app://*') -or
+            ([string]::IsNullOrWhiteSpace([string]$_.url) -and $knownTargetIdMap.ContainsKey([string]$_.id))
+        )
+    })) {
+        $targetCount++
+        try {
+            $response = Invoke-CodexCdpCommand `
+                -WebSocketDebuggerUrl $target.webSocketDebuggerUrl `
+                -Command (New-CodexCdpCommand -Id 7301 -Method 'Runtime.evaluate' -Params @{
+                    expression = $probeExpression
+                    returnByValue = $true
+                }) `
+                -TimeoutMilliseconds $ProbeTimeoutMilliseconds
+            $responseText = @($response | Where-Object { $_ -is [string] } | Select-Object -Last 1)
+            if ($responseText.Count -eq 0) { continue }
+            $payload = $responseText[0] | ConvertFrom-Json
+            $value = [string]$payload.result.result.value
+            if ([string]::IsNullOrWhiteSpace($value)) { continue }
+            $state = $value | ConvertFrom-Json
+            $responsiveTargetCount++
+            $count = [Math]::Max(0, [int]$state.needs_input_count)
+            $targetStates[[string]$target.id] = $count
+            if ($count -gt $needsInputCount) { $needsInputCount = $count }
+            if ([bool]$state.needs_input) { $needsInput = $true }
+        } catch {
+        }
+    }
+} catch {
+    $errorMessage = $_.Exception.Message
+}
+if (-not $errorMessage -and $targetCount -eq 0) { $errorMessage = 'no-page-targets' }
+if (-not $errorMessage -and $targetCount -gt 0 -and $responsiveTargetCount -eq 0) { $errorMessage = 'no-responsive-targets' }
+[void]$Shared.Queue.Enqueue([pscustomobject]@{
+    kind='taskbar-needs-input-scan-complete'
+    launcher_key=$LauncherKey
+    port=$Port
+    run_id=$RunId
+    needs_input=$needsInput
+    needs_input_count=$needsInputCount
+    target_states=$targetStates
+    started_at=$scanStartedAt
+    target_count=$targetCount
+    responsive_target_count=$responsiveTargetCount
+    error=$errorMessage
+})
+[void]$Shared.Signal.Set()
+'@
+            $patchScript = Join-Path $runtimeRoot 'patch.ps1'
+            $knownTargetIds = @($Instance.KnownTargetUrls.Keys | ForEach-Object { [string]$_ })
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($runId).AddArgument($patchScript).AddArgument($knownTargetIds).AddArgument($taskbarNeedsInputProbeTimeoutMilliseconds)
+            $Instance.TaskbarNeedsInputScanPowerShell = $worker
+            $Instance.TaskbarNeedsInputScanRunId = $runId
+            $Instance.TaskbarNeedsInputScanStartedAt = [DateTime]::UtcNow
+            $Instance.TaskbarNeedsInputScanRunning = $true
+            $Instance.TaskbarNeedsInputScanPending = $false
+            $Instance.TaskbarNeedsInputScanAsync = $worker.BeginInvoke()
+            Add-EventCount 'taskbar_needs_input_scan_started'
+            Set-ManagerTask `
+                -Key ("taskbar-needs-input:$($Instance.Key)") `
+                -DelayMilliseconds $taskbarNeedsInputIntervalMilliseconds `
+                -Kind 'taskbar-needs-input-scan' `
+                -Data $Instance.Key
+        }
+
         function Stop-PageHealthScanWorker {
             param($Instance)
             if (-not $Instance) { return }
@@ -1726,6 +2039,72 @@ try {
                 target_id=$TargetId
                 target_scope=if ([string]::IsNullOrWhiteSpace($TargetId)) { 'instance' } else { 'target' }
                 target_count=$publishedCount
+            }
+        }
+
+        function Invoke-PageHealthSnagRetry {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][string]$TargetId
+            )
+
+            $target = @(Get-CodexDevToolsTargets -Port ([int]$Instance.Port) | Where-Object {
+                [string]$_.id -eq $TargetId -and [string]$_.url -eq 'app://-/index.html'
+            } | Select-Object -First 1)
+            if ($target.Count -eq 0) { return 'target-not-found' }
+
+            $expression = @'
+(() => {
+  const visible = (element) => {
+    if (!element || element.disabled) return false;
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return style.display !== 'none' && style.visibility !== 'hidden'
+      && Number.parseFloat(style.opacity || '1') > 0
+      && rect.width > 0 && rect.height > 0;
+  };
+  const buttons = Array.from(document.querySelectorAll('button,[role="button"]'));
+  const retry = buttons.find((button) => visible(button)
+    && /^try again$/i.test(String(button.innerText || button.textContent || '').replace(/\s+/g, ' ').trim()));
+  if (!retry) return 'retry-button-not-found';
+  retry.click();
+  return 'retry-clicked';
+})()
+'@
+            try {
+                $response = Invoke-CodexCdpCommand `
+                    -WebSocketDebuggerUrl ([string]$target[0].webSocketDebuggerUrl) `
+                    -Command (New-CodexCdpCommand -Id 9201 -Method 'Runtime.evaluate' -Params @{
+                        expression = $expression
+                        returnByValue = $true
+                    }) `
+                    -TimeoutMilliseconds 2000
+                $responseText = @($response | Where-Object { $_ -is [string] } | Select-Object -Last 1)
+                if ($responseText.Count -eq 0) { return 'retry-no-response' }
+                $payload = $responseText[0] | ConvertFrom-Json
+                if ($payload.exceptionDetails) { return 'retry-error' }
+                return [string]$payload.result.result.value
+            } catch {
+                return 'retry-error: {0}' -f $_.Exception.Message
+            }
+        }
+
+        function Open-PageHealthReplacementWindow {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][string]$TargetId
+            )
+
+            try {
+                # Use Codex's native new-window bridge and home route, keeping
+                # the snagged window available for the user's recovery.
+                Open-CodexNativeNewWindow `
+                    -Port ([int]$Instance.Port) `
+                    -Path '/' `
+                    -LauncherKey ([string]$Instance.Key) | Out-Null
+                return 'replacement-window-opened'
+            } catch {
+                return 'replacement-open-error: {0}' -f $_.Exception.Message
             }
         }
 
@@ -2158,6 +2537,7 @@ try {
     $script:CodexPlusWindowProjectNames = $Instance.WindowProjectNames
     $script:CodexPlusWindowTitleOrdinals = $Instance.WindowTitleOrdinals
     $script:CodexPlusWindowOrdinalCandidates = $Instance.WindowOrdinalCandidates
+    $script:CodexPlusNativeTaskbarWindowStates = $Instance.TaskbarWindowStates
     $script:CodexPlusProjectWindowOrder = @($Instance.ProjectWindowOrder)
 
     $expectedUserDataDir = Normalize-CodexPlusMatchPath -Path $Instance.UserDataDirectory
@@ -2197,8 +2577,8 @@ try {
     # Page injection is owned by the persistent CDP worker. Ordinary refreshes
     # only reconcile native process/window state. A usage refresh also publishes
     # the new cached title to every live Codex page so the header is not stale.
-    Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key -AgentTitle ([string]$Instance.AgentTitle) | Out-Null
-    Update-CodexWindowTitles -Port $Instance.Port -LauncherKey $Instance.Key -AgentTitle ([string]$Instance.AgentTitle) | Out-Null
+    Maximize-CodexPlusWindows -Port $Instance.Port -LauncherKey $Instance.Key -AgentTitle ([string]$Instance.AgentTitle) -NeedsInput:([bool]$Instance.TaskbarNeedsInput) | Out-Null
+    Update-CodexWindowTitles -Port $Instance.Port -LauncherKey $Instance.Key -AgentTitle ([string]$Instance.AgentTitle) -NeedsInput:([bool]$Instance.TaskbarNeedsInput) | Out-Null
 
     # Discovered target injection remains owned by the persistent browser CDP
     # session. It opens a bounded page socket only for the injection itself; the
@@ -2261,6 +2641,8 @@ try {
             $instance.InjectionWorkers.Clear()
             $instance.InjectingTargetIds.Clear()
             Stop-RefreshWorker -Instance $instance
+            Stop-TaskbarNeedsInputScanWorker -Instance $instance
+            foreach ($targetId in @($instance.TaskbarReporters.Keys)) { Stop-TaskbarStateReporter -Instance $instance -TargetId $targetId }
             Stop-PageHealthScanWorker -Instance $instance
             Stop-CdpWorker -Instance $instance
             $instances.Remove($Key)
@@ -3112,6 +3494,10 @@ try {
                     visible_window_seen = [bool]$instance.HasSeenWindow
                     process_ids = @($instance.SeenProcessIds.Keys | ForEach-Object { [int]$_ })
                     injected_target_count = $instance.InjectedTargetIds.Count
+                    taskbar_needs_input = [bool]$instance.TaskbarNeedsInput
+                    taskbar_needs_input_known = [bool]$instance.TaskbarNeedsInputKnown
+                    taskbar_needs_input_count = [int]$instance.TaskbarNeedsInputCount
+                    taskbar_window_states = $instance.TaskbarWindowStates
                     last_refresh = if ($instance.LastRefresh) { $instance.LastRefresh.ToString('o') } else { $null }
                 }
             }
@@ -3142,6 +3528,12 @@ try {
             param($Request)
             switch ([string]$Request.action) {
                 'status' { return Get-ManagerStatus }
+                'report-taskbar-state' {
+                    $key = [string]$Request.launcher_key
+                    if (-not $instances.ContainsKey($key)) { return @{ ok=$false; error='instance-not-registered' } }
+                    $accepted = Receive-ManagerTaskbarReport -Instance $instances[$key] -TargetId ([string]$Request.target_id) -State $Request
+                    return @{ ok=$accepted; error=if ($accepted) { $null } else { 'invalid-taskbar-report' } }
+                }
                 'register' {
                     $key = [string]$Request.launcher_key
                     if ([string]::IsNullOrWhiteSpace($key)) { $key = 'shared' }
@@ -3231,8 +3623,20 @@ try {
                         WindowTitleOrdinals = [hashtable]::Synchronized(@{})
                         WindowOrdinalCandidates = [hashtable]::Synchronized(@{})
                         TitleSettleCandidates = [hashtable]::Synchronized(@{})
+                        TaskbarWindowStates = [hashtable]::Synchronized(@{})
                         KnownTargetUrls = [hashtable]::Synchronized(@{})
                         ProjectWindowOrder = @()
+                        TaskbarNeedsInput = $false
+                        TaskbarNeedsInputKnown = $false
+                        TaskbarNeedsInputCount = 0
+                        TaskbarTargetStates = @{}
+                        TaskbarReporters = @{}
+                        TaskbarNeedsInputScanPowerShell = $null
+                        TaskbarNeedsInputScanAsync = $null
+                        TaskbarNeedsInputScanRunning = $false
+                        TaskbarNeedsInputScanPending = $false
+                        TaskbarNeedsInputScanStartedAt = [DateTime]::MinValue
+                        TaskbarNeedsInputScanRunId = ''
                         PageHealthScanPowerShell = $null
                         PageHealthScanAsync = $null
                         PageHealthScanRunning = $false
@@ -3266,6 +3670,7 @@ try {
                     Start-CdpWorker -Instance $instance
                     Set-ManagerTask -Key ("refresh:$key") -DelayMilliseconds 100 -Kind 'refresh' -Data $key
                     Set-ManagerTask -Key ("page-health:$key") -DelayMilliseconds 3000 -Kind 'page-health-scan' -Data $key
+                    Set-ManagerTask -Key ("taskbar-needs-input:$key") -DelayMilliseconds 1500 -Kind 'taskbar-needs-input-scan' -Data $key
                     Set-ManagerTask -Key ("startup:$key") -DelayMilliseconds 30000 -Kind 'close-check' -Data $key
                     # Usage Dashboard disabled: Start-ManagerDashboard
                     Add-EventCount 'instance_registered'
@@ -3608,6 +4013,9 @@ try {
                     if ($method -eq 'Target.targetDestroyed') {
                         $targetId = [string]$Message.params.targetId
                         if ($targetId) {
+                            Stop-TaskbarStateReporter -Instance $instance -TargetId $targetId
+                            $instance.TaskbarTargetStates.Remove($targetId)
+                            Update-ManagerTaskbarReportedState -Instance $instance
                             $instance.KnownTargetUrls.Remove($targetId)
                             $instance.InjectedTargetIds.Remove($targetId)
                             $instance.InjectingTargetIds.Remove($targetId)
@@ -3652,6 +4060,7 @@ try {
                         } else {
                             $instance.LastError = $null
                             $instance.InjectedTargetIds[$targetId] = $true
+                            Start-TaskbarStateReporter -Instance $instance -TargetId $targetId
                             Write-ManagerLog -Event 'cdp-injected' -Fields @{ launcher_key=$key; target_id=$targetId }
                             $lastIncidentTargetId = if ($instance.PageHealthLastIncident) { [string]$instance.PageHealthLastIncident.target_id } else { '' }
                             if ($instance.PageHealthLastIncident -and
@@ -3689,13 +4098,42 @@ try {
                             if ($duplicateSnag) {
                                 $snagState.last_seen_at = [DateTimeOffset]::UtcNow.ToString('o')
                                 $snagState.last_run_id = [string]$Message.run_id
+                                if (-not [bool]$snagState.replacement_window_opened) {
+                                    $retryAttempts = [int]$snagState.retry_attempts
+                                    if ($retryAttempts -lt 3) {
+                                        $retryAttempts++
+                                        $snagState.retry_attempts = $retryAttempts
+                                        $retryResult = Invoke-PageHealthSnagRetry -Instance $instance -TargetId $targetId
+                                        Write-ManagerLog -Event 'page-health-snag-retry' -Fields @{
+                                            launcher_key=$key
+                                            port=[int]$Message.port
+                                            incident_id=[string]$snagState.incident_id
+                                            target_id=$targetId
+                                            attempt=$retryAttempts
+                                            result=$retryResult
+                                        }
+                                        Set-ManagerTask -Key ("page-health:$key") -DelayMilliseconds 10000 -Kind 'page-health-scan' -Data $key
+                                    } else {
+                                        $replacementResult = Open-PageHealthReplacementWindow -Instance $instance -TargetId $targetId
+                                        $snagState.replacement_window_opened = $replacementResult -eq 'replacement-window-opened'
+                                        $snagState.replacement_result = $replacementResult
+                                        Write-ManagerLog -Event 'page-health-snag-replacement' -Fields @{
+                                            launcher_key=$key
+                                            port=[int]$Message.port
+                                            incident_id=[string]$snagState.incident_id
+                                            target_id=$targetId
+                                            result=$replacementResult
+                                            retry_attempts=$retryAttempts
+                                        }
+                                    }
+                                }
                                 Write-ManagerLog -Event 'page-health-snag-repeat' -Fields @{
                                     launcher_key=$key
                                     port=[int]$Message.port
                                     run_id=[string]$Message.run_id
                                     target_id=$targetId
                                     target_url=[string]$Message.target_url
-                                    action='observe-only'
+                                    action=if ([bool]$snagState.replacement_window_opened) { 'replacement-already-opened' } else { 'retry-then-open-window' }
                                 }
                                 break
                             }
@@ -3757,16 +4195,20 @@ try {
                                 first_seen_at = [string]$incident.detected_at
                                 last_seen_at = [string]$incident.detected_at
                                 last_run_id = [string]$Message.run_id
+                                retry_attempts = 1
+                                replacement_window_opened = $false
+                                replacement_result = $null
                             }
-                            Write-ManagerLog -Event 'page-health-recovery-skipped' -Fields @{
+                            $retryResult = Invoke-PageHealthSnagRetry -Instance $instance -TargetId $targetId
+                            Write-ManagerLog -Event 'page-health-snag-retry' -Fields @{
                                 launcher_key=$key
                                 port=[int]$Message.port
                                 incident_id=[string]$incident.incident_id
                                 target_id=$targetId
-                                action='observe-snag-page'
-                                result='not-attempted'
-                                reason='responsive-application-error-page'
+                                attempt=1
+                                result=$retryResult
                             }
+                            Set-ManagerTask -Key ("page-health:$key") -DelayMilliseconds 10000 -Kind 'page-health-scan' -Data $key
                         } else {
                             Write-ManagerLog -Event 'page-health-snag-stale' -Fields @{
                                 launcher_key=$key
@@ -3783,6 +4225,83 @@ try {
                             port=[int]$Message.port
                             target_id=[string]$Message.target_id
                             reason='instance-not-registered'
+                        }
+                    }
+                }
+                'taskbar-state-reported' {
+                    $instance = $instances[[string]$Message.launcher_key]
+                    if ($instance) {
+                        $reporter = $instance.TaskbarReporters[[string]$Message.target_id]
+                        if ($reporter -and $reporter.Generation -eq [string]$Message.generation) {
+                            [void](Receive-ManagerTaskbarReport -Instance $instance -TargetId ([string]$Message.target_id) -State $Message.state)
+                        }
+                    }
+                }
+                'taskbar-reporter-error' {
+                    Write-ManagerLog -Event 'taskbar-reporter-error' -Fields @{ launcher_key=$Message.launcher_key; target_id=$Message.target_id; error=$Message.error }
+                }
+                'taskbar-needs-input-scan-complete' {
+                    $key = [string]$Message.launcher_key
+                    $instance = $null
+                    if ($instances.ContainsKey($key)) {
+                        $instance = $instances[$key]
+                    } elseif ($Message.port) {
+                        $messagePort = 0
+                        [void][int]::TryParse([string]$Message.port, [ref]$messagePort)
+                        $portMatches = @($instances.Values | Where-Object { [int]$_.Port -eq $messagePort })
+                        if ($portMatches.Count -eq 1) {
+                            $instance = $portMatches[0]
+                            $key = [string]$instance.Key
+                        }
+                    }
+                    if ($instance) {
+                        if ($Message.run_id -and [string]$Message.run_id -ne [string]$instance.TaskbarNeedsInputScanRunId) {
+                            Write-ManagerLog -Event 'taskbar-needs-input-scan-stale-complete' -Fields @{
+                                launcher_key=$key
+                                port=[int]$Message.port
+                                run_id=[string]$Message.run_id
+                                active_run_id=[string]$instance.TaskbarNeedsInputScanRunId
+                            }
+                            break
+                        }
+                        $pending = [bool]$instance.TaskbarNeedsInputScanPending
+                        try {
+                            if ($instance.TaskbarNeedsInputScanPowerShell -and $instance.TaskbarNeedsInputScanAsync) {
+                                $instance.TaskbarNeedsInputScanPowerShell.EndInvoke($instance.TaskbarNeedsInputScanAsync) | Out-Null
+                            }
+                        } catch { }
+                        Stop-TaskbarNeedsInputScanWorker -Instance $instance
+                        Add-EventCount 'taskbar_needs_input_scan_completed'
+                        if ($Message.error) {
+                            Write-ManagerLog -Event 'taskbar-needs-input-scan-error' -Fields @{
+                                launcher_key=$key
+                                port=[int]$Message.port
+                                error=[string]$Message.error
+                                target_count=[int]$Message.target_count
+                                responsive_target_count=[int]$Message.responsive_target_count
+                            }
+                        } else {
+                            foreach ($targetId in @($Message.target_states.Keys)) {
+                                $previousReport = $instance.TaskbarTargetStates[$targetId]
+                                # An in-flight fallback must not overwrite a newer push.
+                                if ($previousReport -and $previousReport.UpdatedAt -gt $Message.started_at) { continue }
+                                if (-not $instance.KnownTargetUrls.ContainsKey($targetId)) { continue }
+                                $instance.TaskbarTargetStates[$targetId] = @{ Count=[int]$Message.target_states[$targetId]; UpdatedAt=$Message.started_at }
+                            }
+                            Update-ManagerTaskbarReportedState -Instance $instance
+                        }
+                        if ($pending) {
+                            Set-ManagerTask `
+                                -Key ("taskbar-needs-input:$key") `
+                                -DelayMilliseconds 0 `
+                                -Kind 'taskbar-needs-input-scan' `
+                                -Data $key
+                        } else {
+                            Set-ManagerTask `
+                                -Key ("taskbar-needs-input:$key") `
+                                -DelayMilliseconds $taskbarNeedsInputIntervalMilliseconds `
+                                -Kind 'taskbar-needs-input-scan' `
+                                -Data $key
                         }
                     }
                 }
@@ -3997,6 +4516,7 @@ try {
                 }
                 'refresh' { if ($instances.ContainsKey([string]$Task.Data)) { Refresh-ManagerInstance -Instance $instances[[string]$Task.Data] } }
                 'page-health-scan' { if ($instances.ContainsKey([string]$Task.Data)) { Start-PageHealthScan -Instance $instances[[string]$Task.Data] } }
+                'taskbar-needs-input-scan' { if ($instances.ContainsKey([string]$Task.Data)) { Start-TaskbarNeedsInputScan -Instance $instances[[string]$Task.Data] } }
                 'page-health-watchdog' { if ($instances.ContainsKey([string]$Task.Data)) { Invoke-PageHealthScanWatchdog -Instance $instances[[string]$Task.Data] } }
                 'close-check' { if ($instances.ContainsKey([string]$Task.Data)) { Test-ManagerInstanceClosed -Instance $instances[[string]$Task.Data] } }
                 'manager-heartbeat' { Write-ManagerHeartbeat }
@@ -4227,6 +4747,8 @@ try {
         try {
             foreach ($instance in @($instances.Values)) {
                 Stop-RefreshWorker -Instance $instance
+                Stop-TaskbarNeedsInputScanWorker -Instance $instance
+                foreach ($targetId in @($instance.TaskbarReporters.Keys)) { Stop-TaskbarStateReporter -Instance $instance -TargetId $targetId }
                 Stop-CdpWorker -Instance $instance
             }
         } catch { }

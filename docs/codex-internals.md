@@ -17,6 +17,8 @@ User-launched Codex Plus windows use one shared Electron profile, a loopback por
 
 The port and profile must be paired because multiple Codex processes may be running. User-launched Plus windows reuse the shared process/profile and ask Codex's native `electronBridge.sendMessageFromView({ type: 'open-in-new-window', path })` bridge to create another renderer window. Codex-launched verification windows use `Launch-CodexAgentWindow`, which allocates a fresh port and an isolated `profile\agent-*` directory so the user's shared session is never reused. The repository ASAR helpers in `src/shared/asar.ps1` read archive entries without unpacking or modifying the application.
 
+The manager watches the visible `ChatGPT hit a snag` / `Try again to continue` page. It clicks the page's `Try again` control up to three times, checking again after each click; if the snag remains, it opens one home-route window through Codex's native bridge and leaves the original window open. Recovery attempts and the replacement result are recorded in the manager log.
+
 Important shipped assets included:
 
 ```text
@@ -141,7 +143,7 @@ data-codex-plus-thread-wired
 
 They can contain cloned or wrapped native row markup. Nested native attributes may therefore describe a different original row than the outer synthetic target. The outer synthetic row's thread ID is the intended target.
 
-The handler stops the synthetic event from being treated as a click on the nested native row, hydrates the conversation through Codex's mounted manager, and performs direct Codex navigation. It does not fall back to clicking the source row, because that changes the project UI and defeats the purpose of Recents.
+The handler stops the synthetic event from being treated as a click on the nested native row, starts conversation hydration through Codex's mounted manager, and performs direct Codex navigation immediately. History hydration completes in the background and wakes the mounted view when the canonical turns arrive. It does not fall back to clicking the source row, because that changes the project UI and defeats the purpose of Recents.
 
 ## Current direct algorithm
 
@@ -151,9 +153,9 @@ The handler stops the synthetic event from being treated as a click on the neste
 3. Find the app scope from React hooks.
 4. Find the mounted React Router navigator in fiber props.
 5. Get the local app-server manager.
-6. Hydrate the full conversation through `hydrateBackgroundThreads(..., { includeTurns: true })` when it is not already in the conversation store.
-7. Activate the thread summary.
-8. Push /local/<conversation-id> through React Router.
+6. Start `hydrateBackgroundThreads(..., { includeTurns: true })` when the conversation is not already in the store.
+7. Push /local/<conversation-id> through React Router without awaiting full history.
+8. Wake the mounted view after background history materializes.
 9. Update Codex sidebar route/location state.
 ```
 
