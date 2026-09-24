@@ -1,5 +1,5 @@
 function Get-CodexPlusPayloadBundle {
-    $payloadVersion = 'page-health-state-machine-20260921.3'
+    $payloadVersion = 'wide-scrollbars-20260923.1'
     $payloadVersionLiteral = $payloadVersion | ConvertTo-Json -Compress
     return @(
         "(function(){window.__CODEX_PLUS_PAYLOAD_VERSION=$payloadVersionLiteral;})();"

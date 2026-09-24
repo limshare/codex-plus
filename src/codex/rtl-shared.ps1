@@ -1,6 +1,20 @@
 function Get-CodexPlusSharedPayload {
     @'
 (function () {
+  const SCROLLBAR_STYLE_ID = 'codex-plus-wide-scrollbars';
+
+  function installWideScrollbarStyle() {
+    if (document.getElementById(SCROLLBAR_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = SCROLLBAR_STYLE_ID;
+    style.textContent = [
+      '::-webkit-scrollbar { width: 16px !important; height: 16px !important; }'
+    ].join('');
+    (document.head || document.documentElement)?.appendChild(style);
+  }
+
+  installWideScrollbarStyle();
+
   const RTL_RE = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/g;
   const LTR_RE = /[A-Za-z\u00C0-\u024F]/g;
   const STRONG_RE = /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFFA-Za-z\u00C0-\u024F]/;

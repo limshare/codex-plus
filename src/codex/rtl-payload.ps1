@@ -1,5 +1,5 @@
 function Get-CodexPlusRtlPayloadVersion {
-    '2026.09.21.1'
+    '2026.09.22.4'
 }
 
 function Get-CodexPlusPayload {

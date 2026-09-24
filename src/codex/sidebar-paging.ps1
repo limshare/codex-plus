@@ -32,9 +32,10 @@ function Get-CodexSidebarPagingPayload {
   const THREAD_RENDER_RECOVERY_REMOUNT_DELAY_MS = 100;
   const THREAD_PRELOAD_TIMEOUT_MS = 15000;
   const THREAD_PRELOAD_START_DELAY_MS = 500;
-  // Hydrate visible synthetic Recents after startup so opening one does not
-  // need to wait for the full conversation history to arrive.
-  const THREAD_PRELOAD_ENABLED = true;
+  // Full-history startup preload serializes app-server reads and can make a
+  // user click wait behind unrelated Recents rows. Synthetic navigation now
+  // routes first and hydrates the selected thread in the background instead.
+  const THREAD_PRELOAD_ENABLED = false;
   const NATIVE_PROJECT_PAGER_MAX_EXPANSIONS = 8;
   const SIDEBAR_REFRESH_DEBOUNCE_MS = 250;
   const SIDEBAR_NAVIGATION_REFRESH_RETRY_MS = 100;
@@ -73,6 +74,7 @@ function Get-CodexSidebarPagingPayload {
   const startupThreadPreloadActiveIds = new Set();
   const startupThreadPreloadCompletedIds = new Set();
   const startupThreadPreloadFailedIds = new Set();
+  const threadNavigationHydrationPromises = new Map();
   const startupThreadPreloadState = {
     phase: 'idle',
     batchSize: 0,
@@ -143,8 +145,45 @@ function Get-CodexSidebarPagingPayload {
     return getTaskbarUnreadThreadIds().size;
   }
 
+  function getTaskbarNeedsInputThreadIds() {
+    const needsInputThreadIds = new Set();
+    // Include unmounted/paged-out tasks as well as the rendered sidebar rows.
+    for (const record of (liveCatalogCache?.records?.values?.() || [])) {
+      if (isNeedsInputStatus(record.threadRuntimeStatus)) {
+        const id = normalizeThreadId(record.id);
+        if (id) needsInputThreadIds.add(id);
+      }
+    }
+    let fallbackIndex = 0;
+    const needsInputElements = document.querySelectorAll(
+      '[' + THREAD_NEEDS_INPUT_ATTR + '="true"]'
+    );
+    for (const element of Array.from(needsInputElements)) {
+      const row = element.closest?.(
+        '[' + SYNTHETIC_ROW_ATTR + '="threads"], [data-app-action-sidebar-thread-row], [data-app-action-sidebar-thread-id]'
+      ) || element;
+      const threadId = normalizeThreadId(
+        row.getAttribute?.('data-codex-plus-thread-id') || getThreadIdForRow(row)
+      );
+      // Keep a truthy fallback for a partially-mounted native row. The native
+      // marker still represents actionable input even before Codex exposes its
+      // thread id to the DOM.
+      needsInputThreadIds.add(threadId || ('unknown-' + String(fallbackIndex++)));
+    }
+    return needsInputThreadIds;
+  }
+
+  function getTaskbarNeedsInputCount() {
+    return getTaskbarNeedsInputThreadIds().size;
+  }
+
+  function hasTaskbarNeedsInput() {
+    return getTaskbarNeedsInputCount() > 0;
+  }
+
   function updateCodexTaskbarBadge() {
     taskbarBadgeUpdateScheduled = false;
+    reportTaskbarNeedsInput();
     const badgeApi = navigator;
     if (!badgeApi || typeof badgeApi.setAppBadge !== 'function') return;
     let unreadCount = 0;
@@ -170,6 +209,15 @@ function Get-CodexSidebarPagingPayload {
     // which is required for a taskbar badge whose only purpose is to update
     // while the app is not in the foreground.
     window.setTimeout(updateCodexTaskbarBadge, 0);
+  }
+
+  let lastReportedTaskbarNeedsInput = '';
+  function reportTaskbarNeedsInput() {
+    const count = getTaskbarNeedsInputCount();
+    const state = JSON.stringify({ needs_input: count > 0, needs_input_count: count });
+    if (state === lastReportedTaskbarNeedsInput) return;
+    lastReportedTaskbarNeedsInput = state;
+    window.dispatchEvent(new CustomEvent('codex-plus-taskbar-state', { detail: state }));
   }
   const nativeThreadWorkingCache = new Set();
   const projectClosedSuppressedThreadIds = new Set();
@@ -1847,20 +1895,40 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function getActiveThreadId() {
-    const activeRows = Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'));
-    const activeRow = activeRows.find((row) => !row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]'))
-      || activeRows[0];
-    const activeId = normalizeThreadId(activeRow?.getAttribute('data-app-action-sidebar-thread-id'));
-    if (activeId) return activeId;
+    // A synthetic click changes the route before Codex has reconciled the
+    // cloned native row. During that gap the clone can still expose the
+    // previous native thread's active attributes. Keep the clicked synthetic
+    // row selected until the route/native state catches up.
+    const pendingSyntheticThreadId = normalizeThreadId(syntheticNavigationReveal?.threadId);
+    if (
+      pendingSyntheticThreadId
+      && Number(syntheticNavigationReveal?.expiresAt || 0) > Date.now()
+    ) {
+      return pendingSyntheticThreadId;
+    }
 
     const pathname = String(getReactRouterLocationFromSidebar()?.pathname || '');
     const match = pathname.match(/^\/local\/([^/?#]+)/i);
-    if (!match) return '';
-    try {
-      return normalizeThreadId(decodeURIComponent(match[1]));
-    } catch {
-      return normalizeThreadId(match[1]);
+    if (match) {
+      try {
+        return normalizeThreadId(decodeURIComponent(match[1]));
+      } catch {
+        return normalizeThreadId(match[1]);
+      }
     }
+
+    const activeRows = Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-active="true"]'));
+    const activeRow = activeRows.find((row) => {
+      const syntheticRow = row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]');
+      // A native descendant can be restored inside a synthetic clone during
+      // React reconciliation. Treat only the synthetic row itself as a
+      // synthetic active marker; ignore that stale native descendant.
+      return !syntheticRow || row === syntheticRow;
+    })
+      || activeRows[0];
+    const activeId = normalizeThreadId(activeRow?.getAttribute('data-app-action-sidebar-thread-id'));
+    if (activeId) return activeId;
+    return '';
   }
 
   function getMainSurface() {
@@ -2514,6 +2582,37 @@ function Get-CodexSidebarPagingPayload {
       || row;
   }
 
+  function getSyntheticThreadActiveBackgroundTargets(row) {
+    if (!row) return [];
+
+    const targets = new Set([row]);
+    const preferredButton = getSyntheticThreadButton(row);
+    if (preferredButton) targets.add(preferredButton);
+
+    // A cloned native row can contain more than one role=button element after
+    // React restores its own thread metadata. Apply the owned active class to
+    // every visible button so a stale nested native marker cannot hide the
+    // selection background from the actual synthetic row.
+    for (const candidate of Array.from(row.querySelectorAll('[role="button"]'))) {
+      const rect = candidate.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) targets.add(candidate);
+    }
+
+    return Array.from(targets).filter((target) => target?.classList);
+  }
+
+  function syncSyntheticThreadActiveBackground(row, active) {
+    for (const target of getSyntheticThreadActiveBackgroundTargets(row)) {
+      // Match the direct class Codex uses on a selected native thread. The
+      // hover token is present on synthetic templates, but its plain utility
+      // is not guaranteed to be emitted by the current Tailwind build, so it
+      // cannot be the only persistent selection marker after the pointer
+      // leaves the row.
+      target.classList.toggle('bg-primary-ghost-hover', active);
+      target.classList.toggle('bg-token-list-hover-background', active);
+    }
+  }
+
   function getThreadUnreadIndicator(row) {
     if (!row) return null;
 
@@ -2725,6 +2824,7 @@ function Get-CodexSidebarPagingPayload {
       || hasNeedsInputMarker(nativeRow)
     );
     row.setAttribute(THREAD_NEEDS_INPUT_ATTR, needsInput ? 'true' : 'false');
+    scheduleCodexTaskbarBadgeUpdate();
 
     if (!needsInput) {
       if (existing) existing.remove();
@@ -3026,8 +3126,7 @@ function Get-CodexSidebarPagingPayload {
         row.removeAttribute('aria-current');
       }
 
-      const button = getSyntheticThreadButton(row);
-      button.classList.toggle('bg-token-list-hover-background', active);
+      syncSyntheticThreadActiveBackground(row, active);
       syncThreadSpinner(row, working, false);
       syncThreadTimestampVisibility(row);
     }
@@ -3169,12 +3268,12 @@ function Get-CodexSidebarPagingPayload {
       ? manager.getConversation(threadId)
       : null;
     // A collapsed project may not have mounted its native thread row yet.
-    // Hydrate through Codex's mounted manager before changing the route so the
-    // synthetic row can open the conversation without activating the native
-    // summary (which would expand the source project).
+    // Hydrate through Codex's mounted manager without activating the native
+    // summary (which would expand the source project). The caller starts this
+    // work before routing but deliberately does not await it.
     // A registered conversation with an empty turns array is only a metadata
-    // placeholder. Do not route to it yet: the native view treats that state
-    // as loaded and renders a blank transcript instead of fetching history.
+    // placeholder. The route may render that placeholder briefly; the
+    // background history path below fills it before render recovery settles.
     if (existingConversation && hasUsableConversationHistory(existingConversation)) {
       return existingConversation;
     }
@@ -3200,7 +3299,7 @@ function Get-CodexSidebarPagingPayload {
     // `hydrateBackgroundThreads` intentionally preserves a resumed local
     // conversation as a metadata-only placeholder on recent builds. This
     // follow-up uses the manager's normal background-history path, which
-    // applies canonical turns to the mounted store before the route changes.
+    // applies canonical turns to the mounted store after the route changes.
     if (
       !hasUsableConversationHistory(existingConversation)
       && typeof manager.loadBackgroundThreadHistoryPage === 'function'
@@ -3218,8 +3317,8 @@ function Get-CodexSidebarPagingPayload {
 
     // Newer Codex builds keep hydrated history in the normalized turn store
     // while leaving conversation.turns empty. Materialize the canonical turn
-    // list before routing, otherwise the route changes but the view can keep
-    // rendering the previously selected conversation.
+    // list in the mounted store. The caller wakes the view after this finishes
+    // so the route can change without waiting for the complete history read.
     let completeTurns = null;
     let completeTurnsError = null;
     if (typeof manager.getCompleteConversationTurns === 'function') {
@@ -3243,6 +3342,26 @@ function Get-CodexSidebarPagingPayload {
       throw completeTurnsError || new Error('Thread navigation hydration did not populate the conversation store');
     }
     return hydratedConversation;
+  }
+
+  function startThreadNavigationHydration(manager, threadId) {
+    const normalizedThreadId = normalizeThreadId(threadId);
+    if (!normalizedThreadId) return Promise.resolve(null);
+
+    const pendingNavigation = threadNavigationHydrationPromises.get(normalizedThreadId);
+    if (pendingNavigation) return pendingNavigation;
+
+    // Reuse a startup preload if an older payload or a future compatibility
+    // path has already started one. The route must still be allowed to render
+    // while that promise finishes.
+    const pendingPreload = startupThreadPreloadPromises.get(normalizedThreadId);
+    if (pendingPreload) return pendingPreload;
+
+    const hydration = Promise.resolve()
+      .then(() => hydrateThreadForNavigation(manager, normalizedThreadId))
+      .finally(() => threadNavigationHydrationPromises.delete(normalizedThreadId));
+    threadNavigationHydrationPromises.set(normalizedThreadId, hydration);
+    return hydration;
   }
 
   function updateStartupThreadPreloadState(patch) {
@@ -3596,7 +3715,12 @@ function Get-CodexSidebarPagingPayload {
       // Native active-task effects can expand Tasks during hydration as well
       // as routing. Keep the user's collapsed state throughout both phases.
       preserveCollapsedTasksForNavigation();
-      await hydrateThreadForNavigation(manager, threadId);
+
+      // Start the expensive history work before routing, but do not make the
+      // click wait for it. This matches native thread activation: the main
+      // route changes immediately and the conversation store fills in behind
+      // the new view.
+      const hydrationPromise = startThreadNavigationHydration(manager, threadId);
       syntheticNavigationReveal = { threadId, expiresAt: Date.now() + THREAD_NAVIGATION_TIMEOUT_MS };
       routerNavigator.push('/local/' + threadId);
       syncSyntheticThreadActiveState();
@@ -3604,6 +3728,24 @@ function Get-CodexSidebarPagingPayload {
       window.setTimeout(syncSyntheticThreadActiveState, 250);
       stabilizeSuppressedProjectState(sourceProjectId, sourceProjectWasClosed);
       stabilizeSuppressedProjectsSection(projectsSectionWasClosed);
+
+      void hydrationPromise.then(() => {
+        if (normalizeThreadId(getActiveThreadId()) !== threadId) return;
+        // Hydration can finish after the route has mounted. Wake the mounted
+        // conversation view so a canonical history update is rendered without
+        // requiring another click or a route remount.
+        notifyThreadRenderSnapshot(manager, threadId);
+        window.dispatchEvent(new Event('resize'));
+        syncSyntheticThreadActiveState();
+        scheduleThreadRenderRecovery(0, true);
+      }).catch(() => {
+        // The route is already useful even when history hydration fails. The
+        // normal render-recovery monitor keeps the bounded retry behavior and
+        // the loading overlay reports the unresolved state to the user.
+        if (normalizeThreadId(getActiveThreadId()) === threadId) {
+          scheduleThreadRenderRecovery(THREAD_RENDER_RECOVERY_RETRY_MS, true);
+        }
+      });
       return true;
     } catch {
       if (syntheticNavigationReveal?.threadId === threadId) syntheticNavigationReveal = null;
@@ -6122,7 +6264,9 @@ function Get-CodexSidebarPagingPayload {
     preload: startupThreadPreloadState,
     getSessionMonitorState,
     getNativeThreadRowStatusState,
-    getTaskbarUnreadCount
+    getTaskbarUnreadCount,
+    getTaskbarNeedsInputCount,
+    hasTaskbarNeedsInput
   };
   // Seed the badge independently of the first full sidebar reconciliation.
   // Startup can temporarily fail to finish while Codex is hydrating a large
