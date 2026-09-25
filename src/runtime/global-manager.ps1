@@ -393,11 +393,26 @@ function Ensure-CodexPlusGlobalManager {
     }
 
     $managerExecutablePath = Get-CodexPlusManagerExecutablePath
-    if (Test-Path -LiteralPath $managerExecutablePath -PathType Leaf) {
-        Start-Process -FilePath $managerExecutablePath -WindowStyle Hidden -WorkingDirectory (Get-CodexPlusRuntimeRoot) -ArgumentList @('-ManagerKey', $identity.ManagerKey) | Out-Null
-    } else {
+    $managerBackend = [string]$env:CODEX_PLUS_MANAGER_BACKEND
+    $forcePowerShellManager = $managerBackend -match '^(?i:ps|powershell)$'
+    $usePowerShellManager = $forcePowerShellManager -or -not (Test-Path -LiteralPath $managerExecutablePath -PathType Leaf)
+    if (-not $usePowerShellManager) {
+        try {
+            Start-Process -FilePath $managerExecutablePath -WindowStyle Hidden -WorkingDirectory (Get-CodexPlusRuntimeRoot) -ArgumentList @('-ManagerKey', $identity.ManagerKey) | Out-Null
+        } catch {
+            $usePowerShellManager = $true
+            Write-CodexPlusManagerClientLog -Event 'manager-executable-launch-fallback' -Fields @{
+                manager_key = $identity.ManagerKey
+                executable = $managerExecutablePath
+                error = $_.Exception.Message
+                fallback = 'powershell'
+            } -ManagerKey $identity.ManagerKey
+        }
+    }
+    if ($usePowerShellManager) {
         # Keep source-tree and older installations usable until the next
-        # runtime sync has staged the named executable.
+        # runtime sync has staged the named executable, and allow callers to
+        # recover when application control refuses to start that executable.
         $scriptPath = Get-CodexPlusPatchScriptPath
         $arguments = @(
             '-NoProfile',
@@ -816,7 +831,7 @@ function Start-CodexPlusGlobalManager {
                 -WindowHandle ([IntPtr]$WindowHandle) `
                 -AgentWindow:$isAgentWindow `
                 -NeedsInput:([bool]$Instance.TaskbarNeedsInput) `
-                -ClearNeedsInput:(-not [bool]$Instance.TaskbarNeedsInput -and -not $isAgentWindow) `
+                -ClearNeedsInput:([bool]$Instance.TaskbarNeedsInputKnown -and -not [bool]$Instance.TaskbarNeedsInput) `
                 -AgentSeed $agentSeed `
                 -StateMap $Instance.TaskbarWindowStates | Out-Null
             $changed = Set-CodexNativeWindowTitle -WindowHandle ([IntPtr]$WindowHandle) -Title $desiredTitle

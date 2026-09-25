@@ -1462,14 +1462,12 @@ function Get-CodexPlusAgentTaskbarIconHandle {
         [switch]$InitializeOnly,
         [switch]$NeedsInput,
         [switch]$NoAgentAccent,
-        [switch]$OverlayOnly,
         [ValidateRange(16,256)][int]$IconSize = 32
     )
 
     # Keep generated HICONs alive for the lifetime of the launcher/manager.
     # WM_SETICON stores the handle on the native window, so it must remain
-    # valid while the Codex window is alive. The seed selects a stable color;
-    # the optional NeedsInput variant adds the question badge to the HICON.
+    # valid while the Codex window is alive. The seed selects a stable color.
     if (-not $script:CodexPlusAgentTaskbarIconHandles) { $script:CodexPlusAgentTaskbarIconHandles = @{} }
     $seed = ([string]$AgentSeed).Trim()
     if (-not $seed) { $seed = 'codex-agent' }
@@ -1479,8 +1477,7 @@ function Get-CodexPlusAgentTaskbarIconHandle {
     } catch { }
     $cacheKey = $seed
     if ($NoAgentAccent) { $cacheKey = '{0}|base' -f $cacheKey }
-    if ($NeedsInput) { $cacheKey = '{0}|needs-input-v7' -f $cacheKey }
-    if ($OverlayOnly) { $cacheKey = '{0}|overlay' -f $cacheKey }
+    if ($NeedsInput) { $cacheKey = '{0}|needs-input-variant7' -f $cacheKey }
     $cacheKey = '{0}|{1}' -f $cacheKey, $iconTheme
     $cacheKey = '{0}|size-{1}' -f $cacheKey, $IconSize
     if ($script:CodexPlusAgentTaskbarIconHandles.ContainsKey($cacheKey)) {
@@ -1499,40 +1496,6 @@ public static class CodexPlusNativeTaskbarIcon {
     private const uint WM_SETICON = 0x0080;
     private const uint WM_GETICON = 0x007F;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, IntPtr> CachedIcons = new System.Collections.Concurrent.ConcurrentDictionary<string, IntPtr>();
-
-    [ComImport, Guid("EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ITaskbarList3 {
-        void HrInit();
-        void AddTab(IntPtr hwnd);
-        void DeleteTab(IntPtr hwnd);
-        void ActivateTab(IntPtr hwnd);
-        void SetActiveAlt(IntPtr hwnd);
-        void MarkFullscreenWindow(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool full);
-        void SetProgressValue(IntPtr hwnd, ulong completed, ulong total);
-        void SetProgressState(IntPtr hwnd, uint flags);
-        void RegisterTab(IntPtr tab, IntPtr mdi);
-        void UnregisterTab(IntPtr tab);
-        void SetTabOrder(IntPtr tab, IntPtr before);
-        void SetTabActive(IntPtr tab, IntPtr mdi, uint reserved);
-        void ThumbBarAddButtons(IntPtr hwnd, uint count, IntPtr buttons);
-        void ThumbBarUpdateButtons(IntPtr hwnd, uint count, IntPtr buttons);
-        void ThumbBarSetImageList(IntPtr hwnd, IntPtr images);
-        void SetOverlayIcon(IntPtr hwnd, IntPtr icon, [MarshalAs(UnmanagedType.LPWStr)] string description);
-    }
-
-    public static bool ClearTaskbarOverlay(IntPtr hwnd) {
-        object taskbar = null;
-        try {
-            taskbar = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11D0-958A-006097C9A090")));
-            var api = (ITaskbarList3)taskbar;
-            api.HrInit();
-            // Never display a Windows taskbar overlay. Needs-input is baked
-            // into our HICON; this only removes overlays left by older builds.
-            api.SetOverlayIcon(hwnd, IntPtr.Zero, "");
-            return true;
-        } catch (COMException) { return false; }
-        finally { if (taskbar != null) Marshal.FinalReleaseComObject(taskbar); }
-    }
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
@@ -1677,12 +1640,8 @@ public static class CodexPlusNativeTaskbarIcon {
         $iconDimension = $IconSize
         $bitmap = [System.Drawing.Bitmap]::new($iconDimension, $iconDimension, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $needsInputImage = $null
         $dotFill = $null
-        $badgeFill = $null
-        $badgeOutline = $null
-        $badgeTextFill = $null
-        $badgeFont = $null
-        $badgeFormat = $null
         $iconHandle = [IntPtr]::Zero
         $hash = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))
         $palette = @('#F97316', '#06B6D4', '#22C55E', '#EAB308', '#EC4899', '#8B5CF6', '#EF4444', '#3B82F6')
@@ -1692,9 +1651,18 @@ public static class CodexPlusNativeTaskbarIcon {
         }
         try {
             $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
             $graphics.Clear([System.Drawing.Color]::Transparent)
-            if (-not $OverlayOnly) { $graphics.DrawIcon($baseIcon, [System.Drawing.Rectangle]::new(0, 0, $iconDimension, $iconDimension)) }
-            if (-not $NoAgentAccent -and -not $OverlayOnly) {
+            if ($NeedsInput) {
+                $needsInputImagePath = Join-Path (Get-CodexPlusRuntimeRoot) 'src\runtime\assets\codex-plus-needs-input.png'
+                if (-not (Test-Path -LiteralPath $needsInputImagePath)) { throw "Needs-input taskbar icon asset is missing: $needsInputImagePath" }
+                $needsInputImage = [System.Drawing.Image]::FromFile($needsInputImagePath)
+                $graphics.DrawImage($needsInputImage, [System.Drawing.Rectangle]::new(0, 0, $iconDimension, $iconDimension))
+            } else {
+                $graphics.DrawIcon($baseIcon, [System.Drawing.Rectangle]::new(0, 0, $iconDimension, $iconDimension))
+            }
+            if (-not $NeedsInput -and -not $NoAgentAccent) {
                 $dotDiameter = [Math]::Max(5, [int][Math]::Round($iconDimension * 0.20))
                 # Center the dot in the actual native icon canvas. The icon can
                 # be 32x32, 40x40, or another shell-selected size, so do not use
@@ -1724,35 +1692,6 @@ public static class CodexPlusNativeTaskbarIcon {
                 }
             }
 
-            if ($NeedsInput) {
-                # Keep the Plus artwork at its original size. The taskbar's
-                # outer button padding is not part of the HICON, so place the
-                # badge over the upper-left corner rather than shrinking art.
-                $badgeDiameter = [Math]::Max(8, [int][Math]::Round($iconDimension * 20.0 / 37.0))
-                if ($OverlayOnly) {
-                    $badgeDiameter = $iconDimension
-                    $badgeX = 0.0
-                    $badgeY = 0.0
-                } else {
-                    $badgeX = 0.0
-                    $badgeY = 0.0
-                }
-                $badgeRect = [System.Drawing.RectangleF]::new($badgeX, $badgeY, [float]($badgeDiameter - 1), [float]($badgeDiameter - 1))
-                $badgeFill = [System.Drawing.SolidBrush]::new([System.Drawing.ColorTranslator]::FromHtml('#2563EB'))
-                $badgeOutline = [System.Drawing.Pen]::new([System.Drawing.Color]::White, 1.0)
-                $badgeTextFill = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::White)
-                # Draw a larger, bolder-looking glyph relative to the badge.
-                # Small taskbar HICONs have only 7-9 pixels for the circle, so
-                # the old 0.67 em size made the question mark look undersized.
-                $badgeFont = [System.Drawing.Font]::new('Segoe UI', [float][Math]::Max(7, [Math]::Round($badgeDiameter * 0.95)), [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
-                $badgeFormat = [System.Drawing.StringFormat]::new()
-                $badgeFormat.Alignment = [System.Drawing.StringAlignment]::Center
-                $badgeFormat.LineAlignment = [System.Drawing.StringAlignment]::Center
-                $graphics.FillEllipse($badgeFill, $badgeRect)
-                $graphics.DrawEllipse($badgeOutline, $badgeRect)
-                $graphics.DrawString('?', $badgeFont, $badgeTextFill, $badgeRect, $badgeFormat)
-            }
-
             # CreateIconIndirect returns an independent native HICON. This
             # avoids both GDI+ transparent-pixel noise and a handle lifetime
             # tied to a managed Icon object in a refresh runspace.
@@ -1770,12 +1709,8 @@ public static class CodexPlusNativeTaskbarIcon {
             [CodexPlusNativeTaskbarIcon]::CacheIcon($cacheKey, $iconHandle)
             $script:CodexPlusAgentTaskbarIconHandles[$cacheKey] = $iconHandle
         } finally {
+            if ($needsInputImage) { $needsInputImage.Dispose() }
             if ($dotFill) { $dotFill.Dispose() }
-            if ($badgeFill) { $badgeFill.Dispose() }
-            if ($badgeOutline) { $badgeOutline.Dispose() }
-            if ($badgeTextFill) { $badgeTextFill.Dispose() }
-            if ($badgeFont) { $badgeFont.Dispose() }
-            if ($badgeFormat) { $badgeFormat.Dispose() }
             $graphics.Dispose()
             $bitmap.Dispose()
             if ($baseIconOwned -and $baseIcon -is [System.IDisposable]) {
@@ -1809,16 +1744,27 @@ function Set-CodexNativeWindowTaskbarIcon {
     $normalizedSeed = ([string]$AgentSeed).Trim()
     if (-not $normalizedSeed) { $normalizedSeed = 'codex-agent' }
     $stateKey = [string][int64]$WindowHandle
-    $desiredState = if ($AgentWindow) {
-        if ($NeedsInput) { 'agent-needs-input' } else { 'agent' }
-    } elseif ($NeedsInput) {
-        'needs-input'
-    } elseif ($ClearNeedsInput) {
-        'base'
-    } else {
-        ''
+    $hasTrackedState = $StateMap.ContainsKey($stateKey)
+    if (-not $NeedsInput -and -not $ClearNeedsInput -and -not $hasTrackedState) {
+        # A title-only refresh can arrive before the manager has an
+        # authoritative taskbar state. Leave the window's current icon alone.
+        return $false
     }
-    if (-not $desiredState) { return $false }
+    $previousNeedsInput = $hasTrackedState -and ([string]$StateMap[$stateKey] -match 'needs-input')
+    $effectiveNeedsInput = if ($NeedsInput) {
+        $true
+    } elseif ($ClearNeedsInput) {
+        $false
+    } else {
+        $previousNeedsInput
+    }
+    $desiredState = if ($AgentWindow) {
+        if ($effectiveNeedsInput) { 'agent-needs-input' } else { 'agent' }
+    } elseif ($effectiveNeedsInput) {
+        'needs-input'
+    } else {
+        'base'
+    }
     $noAgentAccent = -not [bool]$AgentWindow
     if (-not ('CodexPlusNativeTaskbarIcon' -as [type])) {
         Get-CodexPlusAgentTaskbarIconHandle -AgentSeed $normalizedSeed -InitializeOnly | Out-Null
@@ -1830,7 +1776,7 @@ function Set-CodexNativeWindowTaskbarIcon {
         $iconHandles[$size] = Get-CodexPlusAgentTaskbarIconHandle `
             -AgentSeed $normalizedSeed `
             -NoAgentAccent:$noAgentAccent `
-            -NeedsInput:$NeedsInput `
+            -NeedsInput:$effectiveNeedsInput `
             -IconSize $size
     }
     $iconHandle = [IntPtr]$iconHandles[$largeSize]
@@ -1846,11 +1792,7 @@ function Set-CodexNativeWindowTaskbarIcon {
         [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $false) -ne $smallIconHandle) {
         $applied = [CodexPlusNativeTaskbarIcon]::SetWindowIcons($WindowHandle, $smallIconHandle, $iconHandle)
     }
-    # Always clear Explorer's separate overlay slot. We only show the
-    # question mark drawn into the custom HICON above, never a shell overlay.
-    $overlayCleared = [CodexPlusNativeTaskbarIcon]::ClearTaskbarOverlay($WindowHandle)
-    if ($overlayCleared) { $StateMap[$stateKey] = $desiredState }
-    $applied = $applied -or $overlayCleared
+    $StateMap[$stateKey] = $desiredState
     return $applied
 }
 
@@ -1862,6 +1804,7 @@ function Set-CodexNativeWindowTitleForProcessWindow {
         [int]$ProcessOrdinal = 0,
         [switch]$AgentWindow,
         [switch]$NeedsInput,
+        [switch]$ClearNeedsInput,
         [AllowEmptyString()][string]$AgentTitle = '',
         [AllowEmptyString()][string]$AgentSeed = 'codex-agent'
     )
@@ -1884,7 +1827,7 @@ function Set-CodexNativeWindowTitleForProcessWindow {
         -WindowHandle $WindowHandle `
         -AgentWindow:$AgentWindow `
         -NeedsInput:$NeedsInput `
-        -ClearNeedsInput:(-not $NeedsInput -and -not $AgentWindow) `
+        -ClearNeedsInput:$ClearNeedsInput `
         -AgentSeed $AgentSeed | Out-Null
     if ((Get-CodexNativeWindowTitle -WindowHandle $WindowHandle) -eq $desiredTitle) {
         return $false
@@ -2553,7 +2496,8 @@ function Maximize-CodexPlusWindows {
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
         [AllowEmptyString()][string]$AgentTitle = '',
-        [switch]$NeedsInput
+        [switch]$NeedsInput,
+        [switch]$ClearNeedsInput
     )
 
     $matchingProcesses = @(
@@ -2596,6 +2540,7 @@ function Maximize-CodexPlusWindows {
                 -ProcessOrdinal $processOrdinal `
                 -AgentWindow:$isAgentLauncher `
                 -NeedsInput:$NeedsInput `
+                -ClearNeedsInput:$ClearNeedsInput `
                 -AgentTitle $AgentTitle `
                 -AgentSeed $agentSeed | Out-Null
             if ($isAgentLauncher) {
@@ -2653,7 +2598,8 @@ function Update-CodexWindowTitles {
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
         [AllowEmptyString()][string]$AgentTitle = '',
-        [switch]$NeedsInput
+        [switch]$NeedsInput,
+        [switch]$ClearNeedsInput
     )
 
     $matchingProcesses = @(
@@ -2867,7 +2813,7 @@ function Update-CodexWindowTitles {
                     -WindowHandle ([IntPtr]$windowHandle) `
                     -AgentWindow:$isAgentLauncher `
                     -NeedsInput:$NeedsInput `
-                    -ClearNeedsInput:(-not $NeedsInput -and -not $isAgentLauncher) `
+                    -ClearNeedsInput:$ClearNeedsInput `
                     -AgentSeed $agentSeed | Out-Null
                 if ((Get-CodexNativeWindowTitle -WindowHandle $windowHandle) -ne $desiredTitle) {
                     if (Set-CodexNativeWindowTitle -WindowHandle $windowHandle -Title $desiredTitle) {
@@ -3433,6 +3379,7 @@ function Start-CodexWithRtlDebug {
                         Set-CodexNativeWindowTaskbarIcon `
                             -WindowHandle $windowHandle `
                             -AgentWindow:(Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey) `
+                            -ClearNeedsInput `
                             -AgentSeed $LauncherKey | Out-Null
                         break
                     }
@@ -3621,6 +3568,7 @@ function Open-CodexNativeNewWindow {
                 Set-CodexNativeWindowTaskbarIcon `
                     -WindowHandle ([IntPtr]$windowHandle) `
                     -AgentWindow:(Test-CodexPlusAgentLauncherKey -LauncherKey $LauncherKey) `
+                    -ClearNeedsInput `
                     -AgentSeed $LauncherKey | Out-Null
                 if ($StartMinimized) {
                     Set-CodexNativeWindowProgrammatic -WindowHandle ([IntPtr]$windowHandle) | Out-Null
