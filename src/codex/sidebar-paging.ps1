@@ -5754,6 +5754,7 @@ function Get-CodexSidebarPagingPayload {
         .map((entry) => normalizeThreadId(entry.id))
         .filter(Boolean)
     );
+    scheduleCodexTaskbarBadgeUpdate();
     return entries;
     });
   }

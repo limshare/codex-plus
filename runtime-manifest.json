@@ -21,6 +21,12 @@
       "sha256": "56b60f54c33d204eb6c0bfea1283fc3e82c0d3966d428fe98176a2335d2fe57c"
     },
     {
+      "path": "src/runtime/assets/codex-plus-needs-input.png",
+      "target": "src/runtime/assets/codex-plus-needs-input.png",
+      "size": 2668,
+      "sha256": "87b17f48f858d4747546bb2b98493a6711cb4107666ae3b1664ff131bd1b0b44"
+    },
+    {
       "path": "src/runtime/dashboard-server.ps1",
       "target": "src/runtime/dashboard-server.ps1",
       "size": 14721,
@@ -35,8 +41,8 @@
     {
       "path": "src/runtime/global-manager.ps1",
       "target": "src/runtime/global-manager.ps1",
-      "size": 262043,
-      "sha256": "ce5c31ba187a20c9cf44f0e6ef0725f346fbef3dd82237857bedda59a04e7821"
+      "size": 262836,
+      "sha256": "19953146db2dbb4e94519252a633168fb96aca99117cf38daaa7a61f417bac6c"
     },
     {
       "path": "src/shared/logging.ps1",
@@ -131,8 +137,8 @@
     {
       "path": "src/codex/sidebar-paging.ps1",
       "target": "src/codex/sidebar-paging.ps1",
-      "size": 254853,
-      "sha256": "103aca568859c6ac5a1408014ffbc12211d60eb5120f8f71d35d2c414e1b3538"
+      "size": 254892,
+      "sha256": "3d8c84c716413c858a3fdfd6c9ccdcc06c69a147245eee2c2a9ceeed6a1be428"
     },
     {
       "path": "src/codex/auto-continue.ps1",
@@ -149,20 +155,20 @@
     {
       "path": "src/runtime/agent-language.ps1",
       "target": "src/runtime/agent-language.ps1",
-      "size": 5310,
-      "sha256": "48a3aa651ddb8719ba18567e81545979ec9ad9c39d1dd4fd9ae51d4c9d3d6d4b"
+      "size": 5068,
+      "sha256": "5bc963c67a316b38e759574165b378021e4f4aa7e22bc720f676e97bd105bec9"
     },
     {
       "path": "src/runtime/files.ps1",
       "target": "src/runtime/files.ps1",
-      "size": 9911,
-      "sha256": "ce63c579e094a6c8abe3c1c06f2243402556d299dacff620b4f11ab8cc564c54"
+      "size": 9968,
+      "sha256": "be3dbe953704a74936de1f94ad2fef405acfbbb4897142bc2453dc80d606573f"
     },
     {
       "path": "src/runtime/launch.ps1",
       "target": "src/runtime/launch.ps1",
-      "size": 168464,
-      "sha256": "b4560ecaa0ba275a19c1dc6064e6944f2f5542bab29f177227ef260cdda68f31"
+      "size": 165348,
+      "sha256": "3b3e679e55f32ec3573b27d28d36e882813453398de8e620943bc754c2a2609c"
     },
     {
       "path": "src/runtime/patching.ps1",
