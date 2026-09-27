@@ -4,6 +4,7 @@ function Get-CodexPlusSharedPayload {
   const SCROLLBAR_STYLE_ID = 'codex-plus-wide-scrollbars';
 
   function installWideScrollbarStyle() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
     if (document.getElementById(SCROLLBAR_STYLE_ID)) return;
     const style = document.createElement('style');
     style.id = SCROLLBAR_STYLE_ID;

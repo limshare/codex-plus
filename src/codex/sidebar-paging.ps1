@@ -138,11 +138,86 @@ function Get-CodexSidebarPagingPayload {
       addThreadId(row.getAttribute?.('data-codex-plus-thread-id') || getThreadIdForRow(row));
     }
 
+    // Native row state is a fallback for catalogs that do not expose unread
+    // state yet. Once the live catalog reports a thread as read, discard any
+    // stale native/DOM cache entry so it cannot inflate the taskbar badge.
+    const authoritativeUnreadById = new Map();
+    for (const [threadKey, record] of (liveCatalogCache?.records?.entries?.() || [])) {
+      const threadId = normalizeThreadId(record?.id || threadKey);
+      if (!threadId) continue;
+
+      const attentionState = liveCatalogCache?.state?.threadAttentionStateByKey?.get?.(threadKey);
+      const unreadKnown = attentionState === 'unread'
+        || attentionState === 'read'
+        || record?.unreadStateKnown === true;
+      if (!unreadKnown) continue;
+
+      const isUnread = attentionState === 'unread'
+        || (attentionState !== 'read' && Boolean(
+          record?.hasUnreadTurn || Number(record?.unreadCount || 0) > 0
+        ));
+      if (isUnread || !authoritativeUnreadById.has(threadId)) {
+        authoritativeUnreadById.set(threadId, isUnread);
+      }
+    }
+    for (const threadId of Array.from(unreadThreadIds)) {
+      if (authoritativeUnreadById.get(threadId) === false) {
+        unreadThreadIds.delete(threadId);
+      }
+    }
+    // An opened thread has already been read. The conversation summary can
+    // retain its previous unread flag while Codex settles its attention state,
+    // so do not let that stale value inflate the taskbar badge.
+    const activeThreadId = normalizeThreadId(getActiveThreadId());
+    if (activeThreadId) unreadThreadIds.delete(activeThreadId);
+
     return unreadThreadIds;
   }
 
   function getTaskbarUnreadCount() {
     return getTaskbarUnreadThreadIds().size;
+  }
+
+  function getTaskbarUnreadDiagnostics() {
+    const taskbarUnreadThreadIds = getTaskbarUnreadThreadIds();
+    const candidateThreadIds = new Set([
+      ...taskbarUnreadThreadIds,
+      ...cachedTaskbarUnreadThreadIds,
+      ...nativeThreadUnreadStateCache
+    ]);
+    const domUnreadThreadIds = new Set();
+    for (const element of Array.from(document.querySelectorAll(
+      '[data-codex-plus-thread-unread="true"], [' + THREAD_UNREAD_INDICATOR_ATTR + ']'
+    ))) {
+      const row = element.closest?.(
+        '[' + SYNTHETIC_ROW_ATTR + '="threads"], [data-app-action-sidebar-thread-row], [data-app-action-sidebar-thread-id]'
+      ) || element;
+      const threadId = normalizeThreadId(
+        row.getAttribute?.('data-codex-plus-thread-id') || getThreadIdForRow(row)
+      );
+      if (threadId) domUnreadThreadIds.add(threadId);
+    }
+    const catalogRecords = [];
+    for (const [threadKey, record] of (liveCatalogCache?.records?.entries?.() || [])) {
+      const threadId = normalizeThreadId(record?.id || threadKey);
+      if (!threadId || !candidateThreadIds.has(threadId)) continue;
+      const attentionState = liveCatalogCache?.state?.threadAttentionStateByKey?.get?.(threadKey);
+      catalogRecords.push({
+        id: threadId,
+        attentionState: typeof attentionState === 'string' ? attentionState : null,
+        unreadStateKnown: record?.unreadStateKnown === true,
+        hasUnreadTurn: Boolean(record?.hasUnreadTurn),
+        unreadCount: Number(record?.unreadCount || 0)
+      });
+    }
+    return {
+      ids: Array.from(taskbarUnreadThreadIds),
+      activeThreadId: normalizeThreadId(getActiveThreadId()),
+      cachedIds: Array.from(cachedTaskbarUnreadThreadIds),
+      nativeIds: Array.from(nativeThreadUnreadStateCache),
+      domIds: Array.from(domUnreadThreadIds),
+      catalogRecords
+    };
   }
 
   function getTaskbarNeedsInputThreadIds() {
@@ -177,6 +252,79 @@ function Get-CodexSidebarPagingPayload {
     return getTaskbarNeedsInputThreadIds().size;
   }
 
+  function getTaskbarWorkingDiagnostics() {
+    const threadIds = getWorkingThreadIds();
+    const catalog = getLiveSidebarCatalog(true);
+    const manager = getThreadHydrationManager(catalog?.scope || getAppScopeFromSidebar());
+    const allThreadIds = Array.from(threadIds);
+    const candidateIds = allThreadIds.slice(0, 100);
+    const domWorkingIds = Array.from(document.querySelectorAll(
+      '[data-codex-plus-thread-working="true"]'
+    )).map((row) => normalizeThreadId(
+      row.getAttribute?.('data-codex-plus-thread-id') || getThreadIdForRow(row)
+    )).filter(Boolean).slice(0, 100);
+    const threads = [];
+    let workingCount = 0;
+
+    // A live catalog can keep a conversation's runtime type at `active` after
+    // its response has stopped. Prefer the thread execution API when it has a
+    // definitive answer so that stale active summaries cannot hold the taskbar
+    // processing icon on. Keep the runtime-status result as a fallback for
+    // older Codex builds that do not expose execution state.
+    for (const threadId of allThreadIds) {
+      let executionState = null;
+      let executionKnown = false;
+      let isStreaming = null;
+      let streamingKnown = false;
+      try {
+        executionState = manager?.getThreadExecutionState?.(threadId) || null;
+        if (typeof executionState?.inProgress === 'boolean') {
+          executionKnown = true;
+        } else if (typeof manager?.isConversationStreaming === 'function') {
+          const streaming = manager.isConversationStreaming(threadId);
+          if (typeof streaming === 'boolean') {
+            isStreaming = streaming;
+            streamingKnown = true;
+          }
+        }
+      } catch {
+      }
+      const known = executionKnown || streamingKnown;
+      const working = executionKnown
+        ? executionState.inProgress === true
+        : streamingKnown
+          ? isStreaming === true
+          : true;
+      if (working) workingCount++;
+      const liveRecord = getLiveThreadRecordById(catalog, threadId);
+      const liveStatus = getLiveThreadStatus(liveRecord);
+      if (threads.length < 100) {
+        threads.push({
+          id: threadId,
+          known,
+          effective_working: working,
+          execution_in_progress: executionKnown ? executionState.inProgress : null,
+          streaming: streamingKnown ? isStreaming : null,
+          runtime_status_type: typeof liveStatus?.type === 'string' ? liveStatus.type : null,
+          native_marker: domWorkingIds.includes(threadId)
+        });
+      }
+    }
+
+    return {
+      working_count: workingCount,
+      candidate_count: threadIds.size,
+      candidate_ids: candidateIds,
+      dom_working_ids: domWorkingIds,
+      manager_available: Boolean(manager),
+      threads
+    };
+  }
+
+  function getTaskbarWorkingThreadCount() {
+    return getTaskbarWorkingDiagnostics().working_count;
+  }
+
   function hasTaskbarNeedsInput() {
     return getTaskbarNeedsInputCount() > 0;
   }
@@ -184,21 +332,6 @@ function Get-CodexSidebarPagingPayload {
   function updateCodexTaskbarBadge() {
     taskbarBadgeUpdateScheduled = false;
     reportTaskbarNeedsInput();
-    const badgeApi = navigator;
-    if (!badgeApi || typeof badgeApi.setAppBadge !== 'function') return;
-    let unreadCount = 0;
-    try {
-      unreadCount = getTaskbarUnreadCount();
-    } catch {
-      // A renderer can be between React tree replacements while the live
-      // catalog is being rebuilt. Keep the badge updater non-throwing and let
-      // the next reconciliation retry with the new tree.
-      unreadCount = document.querySelectorAll('[data-codex-plus-thread-unread="true"]').length;
-    }
-    const promise = unreadCount > 0
-      ? badgeApi.setAppBadge(Math.min(unreadCount, 99))
-      : (typeof badgeApi.clearAppBadge === 'function' ? badgeApi.clearAppBadge() : null);
-    if (promise?.catch) promise.catch(() => {});
   }
 
   function scheduleCodexTaskbarBadgeUpdate() {
@@ -211,12 +344,31 @@ function Get-CodexSidebarPagingPayload {
     window.setTimeout(updateCodexTaskbarBadge, 0);
   }
 
-  let lastReportedTaskbarNeedsInput = '';
+  let lastReportedTaskbarState = '';
   function reportTaskbarNeedsInput() {
-    const count = getTaskbarNeedsInputCount();
-    const state = JSON.stringify({ needs_input: count > 0, needs_input_count: count });
-    if (state === lastReportedTaskbarNeedsInput) return;
-    lastReportedTaskbarNeedsInput = state;
+    const needsInputCount = getTaskbarNeedsInputCount();
+    const workingDiagnostics = getTaskbarWorkingDiagnostics();
+    const workingCount = workingDiagnostics.working_count;
+    const unreadCount = getTaskbarUnreadCount();
+    const summary = JSON.stringify({
+      needs_input: needsInputCount > 0,
+      needs_input_count: needsInputCount,
+      working: workingCount > 0,
+      working_count: workingCount,
+      unread: unreadCount > 0,
+      unread_count: unreadCount
+    });
+    if (summary === lastReportedTaskbarState) return;
+    lastReportedTaskbarState = summary;
+    const state = JSON.stringify({
+      needs_input: needsInputCount > 0,
+      needs_input_count: needsInputCount,
+      working: workingCount > 0,
+      working_count: workingCount,
+      working_diagnostics: workingDiagnostics,
+      unread: unreadCount > 0,
+      unread_count: unreadCount
+    });
     window.dispatchEvent(new CustomEvent('codex-plus-taskbar-state', { detail: state }));
   }
   const nativeThreadWorkingCache = new Set();
@@ -2874,14 +3026,17 @@ function Get-CodexSidebarPagingPayload {
       ? Boolean(liveRecord?.hasUnreadTurn || Number(liveRecord?.unreadCount || 0) > 0)
       : null;
     const catalogUnread = typeof entryUnread === 'boolean' ? entryUnread : null;
+    const activeThread = Boolean(threadId && threadId === normalizeThreadId(getActiveThreadId()));
     // The live conversation catalog is the current source of truth. The native
     // sidebar row can briefly retain an old unread flag while Codex reconciles
     // the opened thread, which otherwise makes the dot flicker back on.
-    const authoritativeUnread = catalogUnread !== null
-      ? catalogUnread
-      : liveUnread !== null
-        ? liveUnread
-        : nativeUnread;
+    const authoritativeUnread = activeThread
+      ? false
+      : catalogUnread !== null
+        ? catalogUnread
+        : liveUnread !== null
+          ? liveUnread
+          : nativeUnread;
     if (threadId && nativeUnread !== null) {
       if (nativeUnread) {
         nativeThreadUnreadStateCache.add(threadId);
@@ -3130,6 +3285,7 @@ function Get-CodexSidebarPagingPayload {
       syncThreadSpinner(row, working, false);
       syncThreadTimestampVisibility(row);
     }
+    reportTaskbarNeedsInput();
   }
 
   function withThreadPreloadTimeout(operation, phase) {
@@ -6266,7 +6422,10 @@ function Get-CodexSidebarPagingPayload {
     getSessionMonitorState,
     getNativeThreadRowStatusState,
     getTaskbarUnreadCount,
+    getTaskbarUnreadDiagnostics,
     getTaskbarNeedsInputCount,
+    getTaskbarWorkingDiagnostics,
+    getTaskbarWorkingThreadCount,
     hasTaskbarNeedsInput
   };
   // Seed the badge independently of the first full sidebar reconciliation.
