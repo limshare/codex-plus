@@ -40,6 +40,8 @@ function Install-CodexPlusRuntimeFiles {
         'src/runtime/ChatGPT Codex Plus Manager.exe',
         'src/runtime/assets/codex-plus.ico',
         'src/runtime/assets/codex-plus-needs-input.png',
+        'src/runtime/assets/codex-plus-working.png',
+        'src/runtime/assets/codex-plus-working-gear.png',
         'src/runtime/dashboard-server.ps1',
         'src/runtime/dashboard/index.html',
         'src/runtime/global-manager.ps1',
