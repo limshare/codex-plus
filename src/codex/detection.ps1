@@ -38,11 +38,25 @@ function Get-CodexInstallInfo {
     $pkg = Get-AppxPackage OpenAI.Codex -ErrorAction SilentlyContinue | Select-Object -First 1
     $installLocation = if ($pkg) { $pkg.InstallLocation } else { $null }
     $appExe = Get-CodexAppExecutablePath -InstallLocation $installLocation
+    $applicationId = $null
+    if ($installLocation) {
+        $manifestPath = Join-Path $installLocation 'AppxManifest.xml'
+        if (Test-Path -LiteralPath $manifestPath) {
+            try {
+                [xml]$manifest = Get-Content -LiteralPath $manifestPath -Raw
+                $applicationId = [string](@($manifest.Package.Applications.Application) | Select-Object -First 1).Id
+            } catch { }
+        }
+    }
+    $packageFamilyName = if ($pkg) { [string]$pkg.PackageFamilyName } else { $null }
 
     [pscustomobject]@{
         PackageFound = [bool]$pkg
         PackageName = if ($pkg) { $pkg.Name } else { $null }
         PackageVersion = if ($pkg) { $pkg.Version.ToString() } else { $null }
+        PackageFamilyName = $packageFamilyName
+        ApplicationId = $applicationId
+        AppUserModelId = if ($packageFamilyName -and $applicationId) { "$packageFamilyName!$applicationId" } else { $null }
         InstallLocation = $installLocation
         AppExe = $appExe
     }

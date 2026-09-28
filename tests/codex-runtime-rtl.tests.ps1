@@ -170,6 +170,11 @@ Assert-True ($launchBody.Contains('Wait-CodexPlusManagerInstanceTarget')) 'Codex
 Assert-True ($launchBody.Contains('Wait-CodexPlusManagerInstanceInjection')) 'Codex launch should gate completion on renderer injection readiness.'
 Assert-True ($launchBody.Contains('using one-shot launch injection')) 'Codex launch should fall back to one-shot injection when manager readiness is lost.'
 Assert-True ($launchBody.Contains('Invoke-CodexPlusInjection -Port $port -LauncherKey $LauncherKey')) 'Codex launch should fall back to direct Plus injection when manager registration is unavailable.'
+$activationBody = (Get-Command -Name Start-CodexPlusApplication -CommandType Function).ScriptBlock.ToString()
+Assert-True ($activationBody.Contains('Invoke-CodexPlusAppxActivation')) 'Packaged Codex launches should use AppX activation instead of direct executable launch.'
+Assert-True ($activationBody.Contains('appx-activation-failed')) 'Packaged launch failures should be written to the diagnostic log.'
+$installInfoBody = (Get-Command -Name Get-CodexInstallInfo -CommandType Function).ScriptBlock.ToString()
+Assert-True ($installInfoBody.Contains('AppUserModelId')) 'Codex package detection should expose the AppUserModelId needed for package activation.'
 $agentLaunchBody = (Get-Command -Name Launch-CodexAgentWindow -CommandType Function).ScriptBlock.ToString()
 Assert-True ($agentLaunchBody.Contains('Get-CodexPlusAvailablePort')) 'Codex agent launch should allocate a fresh debug port.'
 Assert-True ($agentLaunchBody.Contains('Get-CodexPlusAgentUserDataDirectory')) 'Codex agent launch should allocate an isolated profile.'

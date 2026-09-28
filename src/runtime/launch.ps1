@@ -270,6 +270,137 @@ function Join-CodexPlusProcessArguments {
     return ($quoted -join ' ')
 }
 
+function Get-CodexPlusAppUserModelIdForExecutable {
+    param([AllowEmptyString()][string]$AppExe)
+
+    if ([string]::IsNullOrWhiteSpace($AppExe)) { return $null }
+    try {
+        $installInfo = Get-CodexInstallInfo
+        if ($installInfo.AppExe -and
+            ([System.IO.Path]::GetFullPath($installInfo.AppExe) -ieq [System.IO.Path]::GetFullPath($AppExe))) {
+            return [string]$installInfo.AppUserModelId
+        }
+    } catch {
+    }
+    return $null
+}
+
+function Invoke-CodexPlusAppxActivation {
+    param(
+        [Parameter(Mandatory)][string]$AppUserModelId,
+        [string[]]$Arguments = @()
+    )
+
+    if (-not ('CodexPlusApplicationActivation' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public enum CodexPlusActivateOptions {
+    None = 0,
+    DesignMode = 1,
+    NoErrorUI = 2,
+    NoSplashScreen = 4
+}
+
+[ComImport]
+[Guid("2e941141-7f97-4756-ba1d-9decde894a3d")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface CodexPlusIApplicationActivationManager {
+    int ActivateApplication(
+        [MarshalAs(UnmanagedType.LPWStr)] string appUserModelId,
+        [MarshalAs(UnmanagedType.LPWStr)] string arguments,
+        CodexPlusActivateOptions options,
+        out uint processId);
+}
+
+[ComImport]
+[Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C")]
+public class CodexPlusApplicationActivationManager {
+}
+
+public static class CodexPlusApplicationActivation {
+    public static uint Activate(string appUserModelId, string arguments) {
+        var manager = (CodexPlusIApplicationActivationManager)new CodexPlusApplicationActivationManager();
+        try {
+            uint processId;
+            int result = manager.ActivateApplication(
+                appUserModelId,
+                arguments ?? string.Empty,
+                CodexPlusActivateOptions.NoSplashScreen,
+                out processId);
+            if (result < 0) Marshal.ThrowExceptionForHR(result);
+            return processId;
+        } finally {
+            Marshal.FinalReleaseComObject(manager);
+        }
+    }
+}
+'@ -ErrorAction Stop
+    }
+
+    $argumentString = Join-CodexPlusProcessArguments -Arguments $Arguments
+    return [int][CodexPlusApplicationActivation]::Activate($AppUserModelId, $argumentString)
+}
+
+function Start-CodexPlusApplication {
+    param(
+        [Parameter(Mandatory)][string]$AppExe,
+        [string[]]$Arguments = @(),
+        [string]$WorkingDirectory
+    )
+
+    $appUserModelId = Get-CodexPlusAppUserModelIdForExecutable -AppExe $AppExe
+    if ($appUserModelId) {
+        $argumentString = Join-CodexPlusProcessArguments -Arguments $Arguments
+        try {
+            $processId = Invoke-CodexPlusAppxActivation -AppUserModelId $appUserModelId -Arguments $Arguments
+            if (Get-Command -Name Write-CodexPlusManagerClientLog -CommandType Function -ErrorAction SilentlyContinue) {
+                Write-CodexPlusManagerClientLog -Event 'appx-activation-succeeded' -Fields @{
+                    app_user_model_id=$appUserModelId
+                    app_exe=$AppExe
+                    arguments=$argumentString
+                    process_id=$processId
+                }
+            } elseif (Get-Command -Name Write-LogToFile -CommandType Function -ErrorAction SilentlyContinue) {
+                Write-LogToFile 'INFO' ("appx-activation-succeeded; app_user_model_id=$appUserModelId; process_id=$processId")
+            }
+            if ($processId -gt 0) {
+                return Get-Process -Id $processId -ErrorAction SilentlyContinue
+            }
+            return $null
+        } catch {
+            $message = $_.Exception.Message
+            if (Get-Command -Name Write-CodexPlusManagerClientLog -CommandType Function -ErrorAction SilentlyContinue) {
+                Write-CodexPlusManagerClientLog -Event 'appx-activation-failed' -Fields @{
+                    app_user_model_id=$appUserModelId
+                    app_exe=$AppExe
+                    arguments=$argumentString
+                    error=$message
+                }
+            } elseif (Get-Command -Name Write-LogToFile -CommandType Function -ErrorAction SilentlyContinue) {
+                Write-LogToFile 'ERROR' ("appx-activation-failed; app_user_model_id=$appUserModelId; error=$message")
+            }
+            throw
+        }
+    }
+
+    if (-not $WorkingDirectory) {
+        $WorkingDirectory = Split-Path -Parent $AppExe
+    }
+    if (@($Arguments).Count -gt 0) {
+        Start-Process `
+            -FilePath $AppExe `
+            -ArgumentList $Arguments `
+            -WorkingDirectory $WorkingDirectory `
+            -WindowStyle Normal `
+            -PassThru `
+            -ErrorAction Stop
+    } else {
+        Start-Process -FilePath $AppExe -WorkingDirectory $WorkingDirectory
+    }
+}
+
 function Test-CodexProcessHasRtlDebugPort {
     param(
         [Parameter(Mandatory)]$Process,
@@ -4045,7 +4176,7 @@ function Start-CodexWithRtlDebug {
         [switch]$StartMinimized
     )
 
-    $argList = Join-CodexPlusProcessArguments -Arguments (New-CodexPlusLaunchArguments -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $WindowTitleOrdinal -UserDataDirectory $UserDataDirectory)
+    $launchArguments = New-CodexPlusLaunchArguments -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $WindowTitleOrdinal -UserDataDirectory $UserDataDirectory
     $workingDir = Get-CodexPlusWorkingDirectory
     $userDataDir = if ([string]::IsNullOrWhiteSpace($UserDataDirectory)) {
         Get-CodexPlusUserDataDirectory -LauncherKey $LauncherKey
@@ -4058,8 +4189,7 @@ function Start-CodexWithRtlDebug {
     }
 
     try {
-        $windowStyle = if ($StartMinimized) { 'Minimized' } else { 'Normal' }
-        $startedProcess = Start-Process -FilePath $AppExe -ArgumentList $argList -WorkingDirectory $workingDir -WindowStyle $windowStyle -PassThru -ErrorAction SilentlyContinue
+        $startedProcess = Start-CodexPlusApplication -AppExe $AppExe -Arguments $launchArguments -WorkingDirectory $workingDir
         if ($startedProcess -and $WindowTitleOrdinal -gt 0) {
             # Apply the ordinal as soon as the native window exists. The
             # manager will later replace this provisional title with a
@@ -4095,7 +4225,7 @@ function Start-CodexWithRtlDebug {
 function Start-CodexNormally {
     param([Parameter(Mandatory)][string]$AppExe)
 
-    Start-Process -FilePath $AppExe -WorkingDirectory (Split-Path -Parent $AppExe) -WindowStyle Normal -ErrorAction SilentlyContinue | Out-Null
+    Start-CodexPlusApplication -AppExe $AppExe -WorkingDirectory (Split-Path -Parent $AppExe) | Out-Null
 }
 
 function Start-CodexForRtl {
