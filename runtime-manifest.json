@@ -10,7 +10,7 @@
                   },
                   {
                       "path":  "src/runtime/ChatGPT Codex Plus Manager.exe",
-                      "target":  "src/runtime/manager-host/2026.09.26.7/ChatGPT Codex Plus Manager.exe",
+                      "target":  "src/runtime/manager-host/2026.09.28.5/ChatGPT Codex Plus Manager.exe",
                       "size":  25600,
                       "sha256":  "e7fea272da65af9cd7f1cae0e43e92e4dad40f1edd2549979a7610fd812dd611"
                   },
@@ -101,8 +101,8 @@
                   {
                       "path":  "src/codex/rtl-payload.ps1",
                       "target":  "src/codex/rtl-payload.ps1",
-                      "size":  33719,
-                      "sha256":  "b8096071c9714106caf26c8b4aec3554e201211150401fad735463cdad9824cd"
+                      "size":  36635,
+                      "sha256":  "eec4cd30543e278a2431a9530d5ae63746179af8a9de72f76aba7d7c78d5be1b"
                   },
                   {
                       "path":  "src/codex/rtl-payload-Plan.ps1",
@@ -137,8 +137,8 @@
                   {
                       "path":  "src/codex/split-model-effort-selector.ps1",
                       "target":  "src/codex/split-model-effort-selector.ps1",
-                      "size":  27674,
-                      "sha256":  "7f6ff55358213c59870f1725447a5aca9a31388f0f817809567607ad010039f5"
+                      "size":  27892,
+                      "sha256":  "d73c85c41500225db74f6671bd42ade2bf87ee5a15f17d56fac45a85e94f7ea8"
                   },
                   {
                       "path":  "src/codex/project-selector-guard.ps1",

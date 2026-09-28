@@ -92,7 +92,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
       if (
         Array.isArray(props.models) &&
         typeof props.onSelectModel === 'function' &&
-        typeof props.onSelectReasoningEffort === 'function'
+        Array.isArray(props.powerSelections)
       ) {
         return props;
       }
@@ -177,6 +177,11 @@ function Get-CodexSplitModelEffortSelectorPayload {
     return (model && Array.isArray(model.supportedReasoningEfforts) ? model.supportedReasoningEfforts : [])
       .map((entry) => typeof entry === 'string' ? entry : entry.reasoningEffort)
       .filter(Boolean);
+  }
+
+  function selectModelAndEffort(controller, model, effort) {
+    if (!controller || typeof controller.onSelectModel !== 'function') return;
+    controller.onSelectModel(model, effort);
   }
 
   function syncButtonWidth(button, label) {
@@ -431,9 +436,8 @@ function Get-CodexSplitModelEffortSelectorPayload {
           ? latest.reasoningEffort
           : (model.defaultReasoningEffort || modelEfforts[0]);
         closeMenus();
-        latest.onSelectModel(model.model || model.id, nextEffort);
-        window.setTimeout(schedule, 0);
-        window.setTimeout(schedule, 120);
+        selectModelAndEffort(latest, model.model || model.id, nextEffort);
+        scheduleAfterSelection();
       }
     );
     replaceMenuOptions(
@@ -445,9 +449,8 @@ function Get-CodexSplitModelEffortSelectorPayload {
         const latest = getLiveController();
         if (!latest || latest.reasoningEffortDisabled) return;
         closeMenus();
-        latest.onSelectReasoningEffort(value);
-        window.setTimeout(schedule, 0);
-        window.setTimeout(schedule, 120);
+        selectModelAndEffort(latest, latest.model || selectedModelValue, value);
+        scheduleAfterSelection();
       }
     );
     modelButton.querySelector('[data-codex-plus-selector-label]').textContent = modelLabel(selectedModel);
@@ -499,8 +502,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
       const currentIndex = serviceTiers.findIndex((option) => option.nativeValue === (latest.selectedServiceTier == null ? null : latest.selectedServiceTier));
       const nextTier = serviceTiers[(currentIndex + 1 + serviceTiers.length) % serviceTiers.length] || serviceTiers[0];
       latest.onSelectServiceTier(nextTier.nativeValue);
-      window.setTimeout(schedule, 0);
-      window.setTimeout(schedule, 120);
+      scheduleAfterSelection();
     });
     document.addEventListener('pointerdown', (event) => {
       if (
@@ -551,6 +553,12 @@ function Get-CodexSplitModelEffortSelectorPayload {
       pending = false;
       apply();
     }, 40);
+  }
+
+  function scheduleAfterSelection() {
+    for (const delay of [0, 120, 400, 800, 1600]) {
+      window.setTimeout(schedule, delay);
+    }
   }
 
   function destroy() {

@@ -1,5 +1,5 @@
 function Get-CodexPlusRtlPayloadVersion {
-    '2026.09.26.7'
+    '2026.09.28.5'
 }
 
 function Get-CodexPlusPayload {
@@ -242,7 +242,7 @@ function Get-CodexPlusPayload {
       '[data-codex-rtl-fix="rtl"] li {',
       '  direction: rtl !important;',
       '  text-align: right !important;',
-      '  unicode-bidi: plaintext !important;',
+      '  unicode-bidi: isolate !important;',
       '}',
       '[' + REQUEST_CARD_DIRECTION_ATTRIBUTE + '="rtl"] {',
       '  direction: rtl !important;',
@@ -410,6 +410,7 @@ function Get-CodexPlusPayload {
       textPreserved: false,
       listRtl: false,
       itemRtl: false,
+      itemBidiIsolate: false,
       proseRtl: false,
       tailLtr: false,
       orderedMarker: false,
@@ -458,6 +459,7 @@ function Get-CodexPlusPayload {
         && getComputedStyle(list).direction === 'rtl';
       result.itemRtl = item?.getAttribute('dir') === 'rtl'
         && getComputedStyle(item).direction === 'rtl';
+      result.itemBidiIsolate = getComputedStyle(item).unicodeBidi === 'isolate';
       result.proseRtl = prose.getAttribute('dir') === 'rtl'
         && getComputedStyle(prose).direction === 'rtl';
       result.tailLtr = tail?.getAttribute('dir') === 'ltr'
@@ -468,7 +470,7 @@ function Get-CodexPlusPayload {
       result.punctuationAfterTail = Boolean(wordRect && periodRect
         && periodRect.right <= wordRect.left + 0.5);
       result.ok = result.textPreserved && result.listRtl && result.itemRtl
-        && result.proseRtl && result.tailLtr && result.orderedMarker
+        && result.itemBidiIsolate && result.proseRtl && result.tailLtr && result.orderedMarker
         && result.punctuationAfterTail;
     } catch (error) {
       result.error = String(error?.message || error);
@@ -762,13 +764,74 @@ function Get-CodexPlusPayload {
   }
 
   let pending = false;
+  let pendingSince = 0;
+  let scheduleGeneration = 0;
   let observing = false;
   let applying = false;
+  let applyingSince = 0;
+  let reconciliationTimer = 0;
+
+  function hasUnownedRtlConversationContent() {
+    for (const bubble of document.querySelectorAll(USER_BUBBLE_SELECTOR)) {
+      if (classifyProseDirection(bubble) === 'rtl'
+          && bubble.getAttribute('data-codex-rtl-fix') !== 'rtl') {
+        return true;
+      }
+
+      for (const list of bubble.querySelectorAll(LIST_CONTAINER_SELECTOR)) {
+        if (list.closest('pre, code, kbd, samp, [contenteditable="false"]')) continue;
+        if (classifyProseDirection(list) === 'rtl'
+            && list.getAttribute('data-codex-rtl-fix') !== 'rtl') {
+          return true;
+        }
+        for (const item of list.querySelectorAll(':scope > ' + LIST_ITEM_SELECTOR)) {
+          if (classifyProseDirection(item) === 'rtl'
+              && item.getAttribute('data-codex-rtl-fix') !== 'rtl') {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  const reconcileUnownedConversationContent = () => {
+    if (applying || pending || !document.body) return;
+    if (hasUnownedRtlConversationContent()) schedule();
+  };
+
+  const startReconciliationFallback = () => {
+    if (reconciliationTimer) return;
+    reconciliationTimer = window.setInterval(reconcileUnownedConversationContent, 1000);
+  };
+
+  const stopReconciliationFallback = () => {
+    if (!reconciliationTimer) return;
+    window.clearInterval(reconciliationTimer);
+    reconciliationTimer = 0;
+  };
+
   const schedule = () => {
-    if (pending || applying) return;
+    const now = Date.now();
+    // A document transition can interrupt the synchronous pass after the
+    // observer was disconnected. Do not let a stale applying flag suppress
+    // all subsequent conversation mutations.
+    if (applying && now - applyingSince >= 1000) {
+      applying = false;
+      applyingSince = 0;
+    }
+    if (applying) return;
+    // A navigation can tear down the page while the debounce timer is still
+    // pending. Recover instead of letting that stale flag suppress every
+    // later conversation mutation.
+    if (pending && now - pendingSince < 1000) return;
     pending = true;
+    pendingSince = now;
+    const generation = ++scheduleGeneration;
     window.setTimeout(() => {
+      if (generation !== scheduleGeneration) return;
       pending = false;
+      pendingSince = 0;
       apply();
     }, 50);
   };
@@ -791,11 +854,17 @@ function Get-CodexPlusPayload {
     schedule();
   });
   const observe = () => {
-    if (observing || !document.documentElement) return;
-    observer.observe(document.documentElement, {
+    if (observing || !document) return;
+    // Codex can replace the document element while navigating between cached
+    // conversations. Observe the document node so the RTL pass survives that
+    // replacement and also catches the late native `dir="auto"` assignment
+    // on markdown lists.
+    observer.observe(document, {
       childList: true,
       characterData: true,
-      subtree: true
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['dir']
     });
     observing = true;
   };
@@ -820,6 +889,7 @@ function Get-CodexPlusPayload {
     const wasObserving = observing;
     if (wasObserving) disconnect();
     applying = true;
+    applyingSince = Date.now();
     try {
       ensureInlineIslandsStyle();
       processTitles();
@@ -830,6 +900,7 @@ function Get-CodexPlusPayload {
       processConversationRoots();
     } finally {
       applying = false;
+      applyingSince = 0;
       if (wasObserving) observe();
     }
   }
@@ -841,10 +912,18 @@ function Get-CodexPlusPayload {
     const selfCheck = runRtlSelfCheck();
     if (!selfCheck.ok) console.warn('[Codex Plus] RTL self-check failed', selfCheck);
     observe();
+    startReconciliationFallback();
+    reconcileUnownedConversationContent();
   }
 
   function stop() {
     disconnect();
+    stopReconciliationFallback();
+    scheduleGeneration += 1;
+    pending = false;
+    pendingSince = 0;
+    applying = false;
+    applyingSince = 0;
     cleanupOwnedEngine();
   }
 
