@@ -20,11 +20,12 @@ $target = @($targets | Where-Object { $_.url -eq 'app://-/index.html' })[0]
 if (-not $target) { throw 'Main agent renderer unavailable.' }
 $nativeHandles = @()
 try {
-    foreach ($working in @($true,$false,$true)) {
+    foreach ($case in @(@{working=$true; unread=2}, @{working=$false; unread=2}, @{working=$true; unread=0}, @{working=$false; unread=0}, @{working=$true; unread=99}, @{working=$false; unread=99})) {
+        $working = $case.working
         $response = Send-CodexPlusManagerCommand -ManagerKey $testKey -Command @{
             action='report-taskbar-state'; launcher_key=$testKey; target_id=$target.id
             needs_input=$false; needs_input_count=0; working=$working; working_count=[int]$working
-            unread=$true; unread_count=2
+            unread=($case.unread -gt 0); unread_count=$case.unread
         }
         if (-not $response.ok) { throw 'Agent report rejected.' }
         $next = Send-CodexPlusManagerCommand -ManagerKey $testKey -Command @{action='status'}
@@ -37,6 +38,8 @@ try {
         foreach ($window in $windows) {
             $key = [string]$window.hwnd
             if ($nextInstance.taskbar_window_states.$key -ne $expectedState) { throw 'Native taskbar state mismatch.' }
+            $expectedOverlay = if ($working) { 'working-unread-' + $case.unread } elseif ($case.unread -gt 0) { 'unread-' + $case.unread } else { 'clear' }
+            if ($nextInstance.taskbar_window_states.('overlay:' + $key) -ne $expectedOverlay) { throw 'Working/unread overlay transition mismatch.' }
             $properties = $window.properties
             $fmt = '9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3:'
             if ($properties.($fmt+'5') -ne 'OpenAI.Codex.Plus' -or $properties.($fmt+'4') -ne 'Codex Plus' -or
@@ -46,11 +49,11 @@ try {
             Get-CodexPlusAgentTaskbarIconHandle -InitializeOnly | Out-Null
             $largeIcon = [int64][CodexPlusNativeTaskbarIcon]::GetWindowIcon([IntPtr]$window.hwnd,$true)
             $nativeHandles += $largeIcon
-            [ordered]@{state=$expectedState; hwnd=$window.hwnd; large_icon=$largeIcon; relaunch_properties_verified=$true; icon_resource=$resource} | ConvertTo-Json -Compress
+            [ordered]@{state=$expectedState; overlay=$expectedOverlay; hwnd=$window.hwnd; large_icon=$largeIcon; relaunch_properties_verified=$true; icon_resource=$resource} | ConvertTo-Json -Compress
         }
     }
-    if ($nativeHandles.Count -eq 3 -and ($nativeHandles[0] -eq $nativeHandles[1] -or $nativeHandles[0] -ne $nativeHandles[2])) {
-        throw 'Working and idle icons must differ and return to the same working icon.'
+    if (@($nativeHandles | Select-Object -Unique).Count -ne 1) {
+        throw 'Working/idle transitions must preserve the main icon; only the overlay changes.'
     }
 } finally {
     Send-CodexPlusManagerCommand -ManagerKey $testKey -Command @{

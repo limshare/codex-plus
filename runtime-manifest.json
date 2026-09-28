@@ -35,8 +35,8 @@
                   {
                       "path":  "src/runtime/assets/codex-plus-working-gear.png",
                       "target":  "src/runtime/assets/codex-plus-working-gear.png",
-                      "size":  483,
-                      "sha256":  "b449c2f6bb269ce2ac6d69919f951060d64d4a73d753b9298aa708fb864a6c68"
+                      "size":  1208,
+                      "sha256":  "fd1bed667c1846946e6316e98ac8b0e0ab37d1413cd5cc875d6c6446c7132859"
                   },
                   {
                       "path":  "src/runtime/dashboard-server.ps1",
@@ -149,8 +149,8 @@
                   {
                       "path":  "src/codex/sidebar-paging.ps1",
                       "target":  "src/codex/sidebar-paging.ps1",
-                      "size":  261352,
-                      "sha256":  "f035f02e97e590d74b0b10fc636d0c526a51621477206555421d131bc7a58977"
+                      "size":  263370,
+                      "sha256":  "393062d30de23daff5fb4721bdd275a748054ecb2b84172f8c69146a8601030c"
                   },
                   {
                       "path":  "src/codex/auto-continue.ps1",
@@ -179,8 +179,8 @@
                   {
                       "path":  "src/runtime/launch.ps1",
                       "target":  "src/runtime/launch.ps1",
-                      "size":  196182,
-                      "sha256":  "198b1b3758504074c3536b95a6bb4e51be555a1386a064772aa14e1a20a81f17"
+                      "size":  199817,
+                      "sha256":  "a4b20b145a10078accc87897736c777a157a06da43f572f9449630dc93776728"
                   },
                   {
                       "path":  "src/runtime/patching.ps1",

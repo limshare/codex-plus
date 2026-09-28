@@ -92,6 +92,7 @@ function Get-CodexSidebarPagingPayload {
   let liveCatalogCache = null;
   let liveCatalogThreadSignature = '';
   let liveCatalogLastRefreshMs = 0;
+  let appScopeFallbackLastScanAt = 0;
   let lastLiveSidebarCatalog = null;
   let lastLiveSidebarCatalogAt = 0;
   const LIVE_CATALOG_GAP_GRACE_MS = 2000;
@@ -138,25 +139,25 @@ function Get-CodexSidebarPagingPayload {
       addThreadId(row.getAttribute?.('data-codex-plus-thread-id') || getThreadIdForRow(row));
     }
 
-    // Native row state is a fallback for catalogs that do not expose unread
-    // state yet. Once the live catalog reports a thread as read, discard any
-    // stale native/DOM cache entry so it cannot inflate the taskbar badge.
+    // Include store state directly. DOM and Recents caches cannot see a thread
+    // whose source row is unmounted while the sidebar or its section is
+    // collapsed.
     const authoritativeUnreadById = new Map();
     for (const [threadKey, record] of (liveCatalogCache?.records?.entries?.() || [])) {
       const threadId = normalizeThreadId(record?.id || threadKey);
       if (!threadId) continue;
 
       const attentionState = liveCatalogCache?.state?.threadAttentionStateByKey?.get?.(threadKey);
+      const recordUnread = Boolean(record?.hasUnreadTurn || Number(record?.unreadCount || 0) > 0);
       const unreadKnown = attentionState === 'unread'
         || attentionState === 'read'
         || record?.unreadStateKnown === true;
-      if (!unreadKnown) continue;
-
       const isUnread = attentionState === 'unread'
-        || (attentionState !== 'read' && Boolean(
-          record?.hasUnreadTurn || Number(record?.unreadCount || 0) > 0
-        ));
-      if (isUnread || !authoritativeUnreadById.has(threadId)) {
+        || (attentionState !== 'read' && recordUnread);
+      if (isUnread) {
+        addThreadId(threadId);
+        authoritativeUnreadById.set(threadId, true);
+      } else if (unreadKnown && !authoritativeUnreadById.has(threadId)) {
         authoritativeUnreadById.set(threadId, isUnread);
       }
     }
@@ -256,6 +257,8 @@ function Get-CodexSidebarPagingPayload {
     const threadIds = getWorkingThreadIds();
     const catalog = getLiveSidebarCatalog(true);
     const manager = getThreadHydrationManager(catalog?.scope || getAppScopeFromSidebar());
+    // The catalog candidates are collected from Codex's store, not from the
+    // mounted sidebar rows, so collapsing the sidebar does not drop them.
     const allThreadIds = Array.from(threadIds);
     const candidateIds = allThreadIds.slice(0, 100);
     const domWorkingIds = Array.from(document.querySelectorAll(
@@ -290,11 +293,12 @@ function Get-CodexSidebarPagingPayload {
       } catch {
       }
       const known = executionKnown || streamingKnown;
+      const runtimeWorking = threadIds.has(threadId);
       const working = executionKnown
         ? executionState.inProgress === true
         : streamingKnown
           ? isStreaming === true
-          : true;
+          : runtimeWorking;
       if (working) workingCount++;
       const liveRecord = getLiveThreadRecordById(catalog, threadId);
       const liveStatus = getLiveThreadStatus(liveRecord);
@@ -313,7 +317,7 @@ function Get-CodexSidebarPagingPayload {
 
     return {
       working_count: workingCount,
-      candidate_count: threadIds.size,
+      candidate_count: allThreadIds.length,
       candidate_ids: candidateIds,
       dom_working_ids: domWorkingIds,
       manager_available: Boolean(manager),
@@ -345,10 +349,26 @@ function Get-CodexSidebarPagingPayload {
   }
 
   let lastReportedTaskbarState = '';
+  let taskbarWorkingCheckTimer = null;
+  function reconcileTaskbarWorkingCheck(workingCount) {
+    if (workingCount <= 0) {
+      if (taskbarWorkingCheckTimer !== null) window.clearTimeout(taskbarWorkingCheckTimer);
+      taskbarWorkingCheckTimer = null;
+      return;
+    }
+    if (taskbarWorkingCheckTimer !== null) return;
+    // Cancellation/error can change execution state without changing a sidebar
+    // binding or DOM marker. Re-read execution until the last task stops.
+    taskbarWorkingCheckTimer = window.setTimeout(() => {
+      taskbarWorkingCheckTimer = null;
+      reportTaskbarNeedsInput();
+    }, 1000);
+  }
   function reportTaskbarNeedsInput() {
     const needsInputCount = getTaskbarNeedsInputCount();
     const workingDiagnostics = getTaskbarWorkingDiagnostics();
     const workingCount = workingDiagnostics.working_count;
+    reconcileTaskbarWorkingCheck(workingCount);
     const unreadCount = getTaskbarUnreadCount();
     const summary = JSON.stringify({
       needs_input: needsInputCount > 0,
@@ -1225,6 +1245,32 @@ function Get-CodexSidebarPagingPayload {
     for (const candidate of candidates) {
       const scope = getAppScopeFromFiber(getReactFiberFromSubtree(candidate));
       if (scope) return scope;
+    }
+
+    // Keep using the store once found; Codex can remove the sidebar subtree
+    // when its navigation rail is collapsed.
+    if (
+      liveCatalogScope?.node?.store
+      && typeof liveCatalogScope.get === 'function'
+      && typeof liveCatalogScope.set === 'function'
+    ) {
+      return liveCatalogScope;
+    }
+
+    // A profile can start with the sidebar collapsed before this payload has
+    // discovered a store. In that case find the mounted app scope from any
+    // React-owned element in the renderer, with a short retry interval while
+    // the app is still mounting.
+    if (Date.now() - appScopeFallbackLastScanAt >= 2000) {
+      appScopeFallbackLastScanAt = Date.now();
+      const seenFibers = new Set();
+      for (const element of Array.from(document.querySelectorAll('*'))) {
+        const fiber = getReactFiberForElement(element);
+        if (!fiber || seenFibers.has(fiber)) continue;
+        seenFibers.add(fiber);
+        const scope = getAppScopeFromFiber(fiber);
+        if (scope) return scope;
+      }
     }
     return null;
   }

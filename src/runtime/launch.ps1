@@ -1671,7 +1671,6 @@ public static class CodexPlusNativeTaskbarIcon {
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
         $needsInputImage = $null
         $workingGearImage = $null
-        $workingRing = $null
         $dotFill = $null
         $iconHandle = [IntPtr]::Zero
         $hash = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($seed))
@@ -1695,23 +1694,28 @@ public static class CodexPlusNativeTaskbarIcon {
                 $workingGearPath = Join-Path (Get-CodexPlusRuntimeRoot) 'src\runtime\assets\codex-plus-working-gear.png'
                 if (-not (Test-Path -LiteralPath $workingGearPath)) { throw "Working gear taskbar asset is missing: $workingGearPath" }
                 $workingGearImage = [System.Drawing.Image]::FromFile($workingGearPath)
+                $gearLeft = $workingGearImage.Width
+                $gearTop = $workingGearImage.Height
+                $gearRight = -1
+                $gearBottom = -1
+                for ($gearScanY = 0; $gearScanY -lt $workingGearImage.Height; $gearScanY++) {
+                    for ($gearScanX = 0; $gearScanX -lt $workingGearImage.Width; $gearScanX++) {
+                        if ($workingGearImage.GetPixel($gearScanX, $gearScanY).A -le 8) { continue }
+                        $gearLeft = [Math]::Min($gearLeft, $gearScanX)
+                        $gearTop = [Math]::Min($gearTop, $gearScanY)
+                        $gearRight = [Math]::Max($gearRight, $gearScanX)
+                        $gearBottom = [Math]::Max($gearBottom, $gearScanY)
+                    }
+                }
+                if ($gearRight -lt $gearLeft -or $gearBottom -lt $gearTop) { throw 'Working gear artwork is empty.' }
                 # Compose the transparent green gear over the live, theme-aware
                 # Codex artwork so the working icon stays dynamic and DPI-aware.
-                $graphics.DrawImage($workingGearImage, [System.Drawing.Rectangle]::new(0, 0, $iconDimension, $iconDimension))
-                # The gear is intentionally small so it does not obscure the
-                # Codex artwork. Add a bold, high-contrast processing arc as a
-                # second cue so the working state remains obvious at taskbar
-                # sizes and survives shell icon scaling.
-                $workingRing = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 0, 191, 255), [Math]::Max(2.0, [Math]::Round($iconDimension * 0.09)))
-                $workingRing.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-                $workingRing.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-                $ringInset = [Math]::Max(2.0, $workingRing.Width / 2.0)
-                $ringRect = [System.Drawing.RectangleF]::new(
-                    $ringInset,
-                    $ringInset,
-                    [Math]::Max(1.0, $iconDimension - (2.0 * $ringInset)),
-                    [Math]::Max(1.0, $iconDimension - (2.0 * $ringInset)))
-                $graphics.DrawArc($workingRing, $ringRect, -48.0, 286.0)
+                # Crop transparent padding, then place a compact gear flush
+                # against the upper-left icon corner inside the main HICON.
+                $gearSize = [Math]::Max(8, [int][Math]::Round($iconDimension * 0.50))
+                $gearSourceRect = [System.Drawing.Rectangle]::new($gearLeft, $gearTop, $gearRight - $gearLeft + 1, $gearBottom - $gearTop + 1)
+                $gearDestinationRect = [System.Drawing.Rectangle]::new(0, 0, $gearSize, $gearSize)
+                $graphics.DrawImage($workingGearImage, $gearDestinationRect, $gearSourceRect, [System.Drawing.GraphicsUnit]::Pixel)
             } else {
                 $graphics.DrawIcon($baseIcon, [System.Drawing.Rectangle]::new(0, 0, $iconDimension, $iconDimension))
             }
@@ -1764,7 +1768,6 @@ public static class CodexPlusNativeTaskbarIcon {
         } finally {
             if ($needsInputImage) { $needsInputImage.Dispose() }
             if ($workingGearImage) { $workingGearImage.Dispose() }
-            if ($workingRing) { $workingRing.Dispose() }
             if ($dotFill) { $dotFill.Dispose() }
             $graphics.Dispose()
             $bitmap.Dispose()
@@ -1779,10 +1782,10 @@ public static class CodexPlusNativeTaskbarIcon {
 }
 
 function Get-CodexPlusUnreadTaskbarOverlayIconHandle {
-    param([ValidateRange(1,99)][int]$UnreadCount)
+    param([ValidateRange(0,99)][int]$UnreadCount)
 
     if (-not $script:CodexPlusTaskbarOverlayIconHandles) { $script:CodexPlusTaskbarOverlayIconHandles = @{} }
-    $count = [Math]::Min(99, [Math]::Max(1, $UnreadCount))
+    $count = [Math]::Min(99, [Math]::Max(0, $UnreadCount))
     $cacheKey = 'unread-overlay-{0}' -f $count
     if ($script:CodexPlusTaskbarOverlayIconHandles.ContainsKey($cacheKey)) {
         return [IntPtr]$script:CodexPlusTaskbarOverlayIconHandles[$cacheKey]
@@ -2021,6 +2024,19 @@ public static class CodexPlusTaskbarWindowProperties {
         finally { PropVariantClear(ref value); }
     }
 
+    public static string ReadString(IntPtr hwnd, uint propertyId) {
+        var iid = PropertyStoreIid;
+        CodexPlusPropertyStore store;
+        Marshal.ThrowExceptionForHR(SHGetPropertyStoreForWindow(hwnd, ref iid, out store));
+        try {
+            var key = new CodexPlusPropertyKey { FormatId = AppUserModelFmtid, PropertyId = propertyId };
+            CodexPlusPropVariant value;
+            Marshal.ThrowExceptionForHR(store.GetValue(ref key, out value));
+            try { return value.VariantType == 31 ? Marshal.PtrToStringUni(value.StringValue) : null; }
+            finally { PropVariantClear(ref value); }
+        } finally { Marshal.ReleaseComObject(store); }
+    }
+
     public static int SetTaskbarIdentity(IntPtr hwnd, string appUserModelId, string iconResource, string relaunchCommand) {
         var iid = PropertyStoreIid;
         CodexPlusPropertyStore store;
@@ -2046,8 +2062,23 @@ public static class CodexPlusTaskbarWindowProperties {
 
     try {
         $relaunchCommand = '"{0}" "{1}" "shared"' -f (Join-Path $env:SystemRoot 'System32\wscript.exe'), (Join-Path (Get-CodexPlusRuntimeRoot) 'launch-codex-plus.vbs')
-        return ([CodexPlusTaskbarWindowProperties]::SetTaskbarIdentity($WindowHandle, $AppUserModelId, $IconResource, $relaunchCommand) -eq 0)
+        $result = [CodexPlusTaskbarWindowProperties]::SetTaskbarIdentity($WindowHandle, $AppUserModelId, $IconResource, $relaunchCommand)
+        $observedResource = [CodexPlusTaskbarWindowProperties]::ReadString($WindowHandle, 3)
+        $observedIdentity = [CodexPlusTaskbarWindowProperties]::ReadString($WindowHandle, 5)
+        $verified = $result -eq 0 -and $observedResource -eq $IconResource -and $observedIdentity -eq $AppUserModelId
+        if (Get-Command -Name Write-ManagerLog -CommandType Function -ErrorAction SilentlyContinue) {
+            Write-ManagerLog -Event 'taskbar-identity-readback' -Fields @{
+                window_handle=$WindowHandle; hresult=$result; verified=[bool]$verified
+                requested_resource=$IconResource; observed_resource=$observedResource
+                requested_identity=$AppUserModelId; observed_identity=$observedIdentity
+                shell_visual_verified=$false
+            }
+        }
+        return $verified
     } catch {
+        if (Get-Command -Name Write-ManagerLog -CommandType Function -ErrorAction SilentlyContinue) {
+            Write-ManagerLog -Event 'taskbar-identity-error' -Fields @{ window_handle=$WindowHandle; error=$_.Exception.Message }
+        }
         return $false
     }
 }
@@ -2085,6 +2116,13 @@ function Set-CodexNativeWindowTaskbarOverlay {
     $description = if ($count -eq 1) { '1 unread thread' } elseif ($count -gt 1) { '{0} unread threads' -f $count } else { 'No unread threads' }
     try {
         $result = [CodexPlusTaskbarOverlayNative]::SetOverlayIcon($WindowHandle, $iconHandle, $description)
+        if (Get-Command -Name Write-ManagerLog -CommandType Function -ErrorAction SilentlyContinue) {
+            Write-ManagerLog -Event 'taskbar-overlay-applied' -Fields @{
+                window_handle=$WindowHandle; previous_state=$StateMap[$stateKey]; state=$desiredState
+                working=$false; unread_count=$count; icon_handle=[int64]$iconHandle
+                hresult=$result; applied=($result -eq 0); shell_visual_verified=$false
+            }
+        }
         if ($result -ne 0) { return $false }
         $StateMap[$stateKey] = $desiredState
         return $true
@@ -2179,7 +2217,7 @@ function Set-CodexNativeWindowTaskbarIcon {
     $overlayStateKey = 'overlay:{0}' -f $stateKey
     $hasTrackedOverlayState = $StateMap.ContainsKey($overlayStateKey)
     $previousUnreadCount = 0
-    if ($hasTrackedOverlayState -and [string]$StateMap[$overlayStateKey] -match '^unread-(\d+)$') {
+    if ($hasTrackedOverlayState -and [string]$StateMap[$overlayStateKey] -match '^(?:working-)?unread-(\d+)$') {
         $previousUnreadCount = [Math]::Max(0, [int]$matches[1])
     }
     $effectiveUnreadCount = if ($UnreadCount -gt 0) {
@@ -2272,7 +2310,7 @@ function Set-CodexNativeWindowTaskbarIcon {
 
         $previousLargeIcon = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $true)
         $previousSmallIcon = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $false)
-        if ($iconStateChanged -or $previousLargeIcon -ne $baseIconHandle -or $previousSmallIcon -ne $baseSmallIconHandle) {
+        if ($previousLargeIcon -ne $baseIconHandle -or $previousSmallIcon -ne $baseSmallIconHandle) {
             $applied = [CodexPlusNativeTaskbarIcon]::SetWindowIcons($WindowHandle, $baseSmallIconHandle, $baseIconHandle)
             $observedLargeIcon = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $true)
             $observedSmallIcon = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $false)
@@ -2288,7 +2326,7 @@ function Set-CodexNativeWindowTaskbarIcon {
                 -ObservedLargeIcon $observedLargeIcon `
                 -Applied ([bool]$applied)
         }
-        $taskbarIconUpdateNeeded = $applied -or $iconStateChanged
+        $taskbarIconUpdateNeeded = $applied
         if ($taskbarIconUpdateNeeded) {
             $appUserModelId = Get-CodexPlusTaskbarAppUserModelId
             $iconResource = Get-CodexPlusTaskbarIconResource -IconHandle $baseIconHandle
@@ -2348,6 +2386,8 @@ function Set-CodexNativeWindowTaskbarIcon {
                 -ObservedLargeIcon $observedLargeIcon `
                 -Applied ([bool]$applied)
         }
+        # Agent working state is composed into the main taskbar HICON above.
+        # Keep the Shell overlay API reserved for unread-count badges.
         $taskbarIconUpdateNeeded = $applied -or $iconStateChanged
         if ($taskbarIconUpdateNeeded) {
             $appUserModelId = Get-CodexPlusTaskbarAppUserModelId
@@ -2359,8 +2399,7 @@ function Set-CodexNativeWindowTaskbarIcon {
                     -IconResource $iconResource
             }
         }
-        # The packaged taskbar button uses the explicit Codex Plus identity and
-        # relaunch icon resource. Recreate it so Shell reloads the current state.
+        # Refresh the packaged taskbar button so Shell reloads the main HICON.
         if ($taskbarIconUpdateNeeded) {
             try {
                 if (-not ('CodexPlusTaskbarOverlayNative' -as [type])) {
@@ -2373,6 +2412,22 @@ function Set-CodexNativeWindowTaskbarIcon {
         }
     }
     if ($taskbarIconUpdateNeeded) {
+        # The first WM_SETICON is sent before the relaunch resource changes.
+        # Shell can resolve that notification against the previous resource.
+        # Publish another native icon notification after the property store and
+        # taskbar button have been updated, for both working and idle states.
+        $finalSmallIcon = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $false)
+        $finalLargeIcon = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $true)
+        $postIdentityIconApplied = [CodexPlusNativeTaskbarIcon]::SetWindowIcons($WindowHandle, $finalSmallIcon, $finalLargeIcon)
+        if (Get-Command -Name Write-ManagerLog -CommandType Function -ErrorAction SilentlyContinue) {
+            Write-ManagerLog -Event 'taskbar-post-identity-icon-notification' -Fields @{
+                window_handle=$WindowHandle
+                state=$desiredState
+                applied=[bool]$postIdentityIconApplied
+                small_icon=[int64]$finalSmallIcon
+                large_icon=[int64]$finalLargeIcon
+            }
+        }
         Write-CodexTaskbarShellRefreshLog `
             -WindowHandle $WindowHandle `
             -State $desiredState `
@@ -2380,7 +2435,7 @@ function Set-CodexNativeWindowTaskbarIcon {
             -IdentityApplied ([bool]$taskbarIdentityApplied) `
             -TaskbarRefreshed ([bool]$taskbarIconRefreshed)
     }
-    if ($UnreadCount -gt 0 -or $ClearUnread -or $taskbarIconRefreshed) {
+    if ($UnreadCount -gt 0 -or $ClearUnread -or $taskbarIconRefreshed -or $iconStateChanged) {
         if ($taskbarIconRefreshed) { [void]$StateMap.Remove($overlayStateKey) }
         $overlayApplied = Set-CodexNativeWindowTaskbarOverlay `
             -WindowHandle $WindowHandle `
