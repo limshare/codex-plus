@@ -1,5 +1,5 @@
 function Get-CodexPlusRtlPayloadVersion {
-    '2026.09.28.5'
+    '2026.09.30.3'
 }
 
 function Get-CodexPlusPayload {
@@ -88,21 +88,119 @@ function Get-CodexPlusPayload {
     '[data-language]'
   ].join(',');
 
-  const LEFT_EDGE_SIDEBAR_GUARD_KEY = '__CODEX_PLUS_LEFT_EDGE_SIDEBAR_GUARD';
-  const LEFT_EDGE_SIDEBAR_GUARD_WIDTH = 40;
+  const APP_NAV_PILLAR_KEY = '__CODEX_PLUS_APP_NAV_PILLAR_AUTO_HIDE';
+  const APP_NAV_PILLAR_SELECTOR = 'nav[aria-label="App navigation"]';
+  const APP_NAV_PILLAR_HIDDEN_ATTR = 'data-codex-plus-app-nav-pillar-hidden';
+  const APP_NAV_PILLAR_STYLE_ID = 'codex-plus-app-nav-pillar-auto-hide-style';
+  const APP_NAV_PILLAR_EDGE_WIDTH = 12;
 
-  function installLeftEdgeSidebarGuard() {
-    if (window[LEFT_EDGE_SIDEBAR_GUARD_KEY]) return;
-    const blockEdgeActivation = (event) => {
-      if (event.isTrusted && event.clientX <= LEFT_EDGE_SIDEBAR_GUARD_WIDTH
-          && !document.querySelector('[data-app-shell-sidebar-trigger][aria-label="Hide sidebar"]')) {
-        event.stopImmediatePropagation();
+  function installAppNavigationPillarAutoHide() {
+    const previous = window[APP_NAV_PILLAR_KEY];
+    if (previous?.version === RTL_PAYLOAD_VERSION) return;
+    try { previous?.stop?.(); } catch (error) { }
+
+    let pillar = null;
+    let lastPointer = null;
+    let rememberedWidth = 0;
+    let observer = null;
+    const style = document.getElementById(APP_NAV_PILLAR_STYLE_ID) || document.createElement('style');
+    style.id = APP_NAV_PILLAR_STYLE_ID;
+    style.textContent = 'nav[aria-label="App navigation"][' + APP_NAV_PILLAR_HIDDEN_ATTR + '="true"] {'
+      + ' flex: 0 0 0px !important; flex-basis: 0px !important; width: 0px !important;'
+      + ' min-width: 0px !important; max-width: 0px !important; padding: 0px !important; gap: 0px !important;'
+      + ' overflow: hidden !important; opacity: 0 !important; pointer-events: none !important;'
+      + ' transition: opacity 120ms linear !important; }';
+    if (!style.isConnected) (document.head || document.documentElement).appendChild(style);
+
+    function findPillar() {
+      const current = document.querySelector(APP_NAV_PILLAR_SELECTOR);
+      if (current !== pillar) {
+        pillar = current;
+        const width = pillar?.getBoundingClientRect().width || 0;
+        if (width > 0) rememberedWidth = width;
+      }
+      return pillar;
+    }
+
+    function isPointerInsideVisiblePillar(point, currentPillar) {
+      if (!point || !currentPillar || currentPillar.hasAttribute(APP_NAV_PILLAR_HIDDEN_ATTR)) return false;
+      const rect = currentPillar.getBoundingClientRect();
+      if (rect.height <= 0) return false;
+      const width = rect.width > 0 ? rect.width : rememberedWidth;
+      return point.x >= rect.left && point.x <= rect.left + width
+        && point.y >= rect.top && point.y <= rect.bottom;
+    }
+
+    function setPillarHidden(hidden) {
+      const currentPillar = findPillar();
+      if (!currentPillar) return;
+      const width = currentPillar.getBoundingClientRect().width;
+      if (width > 0) rememberedWidth = width;
+      if (hidden) currentPillar.setAttribute(APP_NAV_PILLAR_HIDDEN_ATTR, 'true');
+      else currentPillar.removeAttribute(APP_NAV_PILLAR_HIDDEN_ATTR);
+    }
+
+    function updateVisibility() {
+      const currentPillar = findPillar();
+      if (!currentPillar) return;
+      const focused = currentPillar.contains(document.activeElement);
+      const atEdge = Boolean(lastPointer && lastPointer.x <= APP_NAV_PILLAR_EDGE_WIDTH);
+      setPillarHidden(!(focused || atEdge || isPointerInsideVisiblePillar(lastPointer, currentPillar)));
+    }
+
+    function handlePointerMove(event) {
+      if (event.isPrimary === false || (event.pointerType && event.pointerType !== 'mouse')) return;
+      lastPointer = { x: Number(event.clientX), y: Number(event.clientY) };
+      updateVisibility();
+    }
+
+    function handlePointerLeave() {
+      lastPointer = null;
+      setPillarHidden(true);
+    }
+
+    function handleFocusOut() {
+      window.setTimeout(updateVisibility, 0);
+    }
+
+    window.addEventListener('pointermove', handlePointerMove, true);
+    window.addEventListener('mousemove', handlePointerMove, true);
+    window.addEventListener('blur', handlePointerLeave, true);
+    window.addEventListener('focus', updateVisibility, true);
+    document.addEventListener('focusin', updateVisibility, true);
+    document.addEventListener('focusout', handleFocusOut, true);
+
+    observer = new MutationObserver(() => {
+      const previousPillar = pillar;
+      findPillar();
+      if (pillar !== previousPillar) updateVisibility();
+    });
+    if (document.documentElement) observer.observe(document.documentElement, { childList: true, subtree: true });
+
+    const currentPillar = findPillar();
+    if (currentPillar) {
+      const width = currentPillar.getBoundingClientRect().width;
+      if (width > 0) rememberedWidth = width;
+      currentPillar.setAttribute(APP_NAV_PILLAR_HIDDEN_ATTR, 'true');
+    }
+
+    window[APP_NAV_PILLAR_KEY] = {
+      version: RTL_PAYLOAD_VERSION,
+      updateVisibility,
+      stop() {
+        observer?.disconnect();
+        observer = null;
+        window.removeEventListener('pointermove', handlePointerMove, true);
+        window.removeEventListener('mousemove', handlePointerMove, true);
+        window.removeEventListener('blur', handlePointerLeave, true);
+        window.removeEventListener('focus', updateVisibility, true);
+        document.removeEventListener('focusin', updateVisibility, true);
+        document.removeEventListener('focusout', handleFocusOut, true);
+        pillar?.removeAttribute(APP_NAV_PILLAR_HIDDEN_ATTR);
+        document.getElementById(APP_NAV_PILLAR_STYLE_ID)?.remove();
+        if (window[APP_NAV_PILLAR_KEY]?.version === RTL_PAYLOAD_VERSION) delete window[APP_NAV_PILLAR_KEY];
       }
     };
-    for (const eventName of ['pointerenter', 'mouseenter', 'pointerover', 'mouseover', 'pointermove', 'mousemove']) {
-      window.addEventListener(eventName, blockEdgeActivation, true);
-    }
-    window[LEFT_EDGE_SIDEBAR_GUARD_KEY] = true;
   }
 
   const INLINE_STYLE_ID = 'data-codex-rtl-fix-style';
@@ -907,7 +1005,7 @@ function Get-CodexPlusPayload {
 
   function start() {
     disconnect();
-    installLeftEdgeSidebarGuard();
+    installAppNavigationPillarAutoHide();
     apply();
     const selfCheck = runRtlSelfCheck();
     if (!selfCheck.ok) console.warn('[Codex Plus] RTL self-check failed', selfCheck);
@@ -918,6 +1016,7 @@ function Get-CodexPlusPayload {
 
   function stop() {
     disconnect();
+    try { window[APP_NAV_PILLAR_KEY]?.stop?.(); } catch (error) { }
     stopReconciliationFallback();
     scheduleGeneration += 1;
     pending = false;

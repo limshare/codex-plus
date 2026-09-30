@@ -22,9 +22,7 @@ function Get-CodexContextBadgePayload {
   }
 
   const BADGE_HOST_ID = 'data-codex-plus-context-badge-host';
-  // User-facing shorthand: "sessionStateRow" means this live diagnostics row.
-  const SESSION_MONITOR_ID = 'data-codex-plus-session-monitor-state';
-  const SESSION_MONITOR_INTERVAL_MS = 1000;
+  const COMPOSER_RESPONSE_GUARD_INTERVAL_MS = 1000;
   const TITLE_SELECTOR = [
     '[data-thread-title="true"]',
     'span[data-thread-title="true"]',
@@ -446,21 +444,6 @@ function Get-CodexContextBadgePayload {
     };
   }
 
-  function formatSessionMonitorValue(value) {
-    if (typeof value === 'boolean') return String(value);
-    if (value === null || value === undefined || value === '') return 'unknown';
-    return String(value);
-  }
-
-  function formatSessionMonitorObject(value) {
-    if (value === null || value === undefined) return 'unknown';
-    try {
-      return JSON.stringify(value);
-    } catch {
-      return '[unserializable]';
-    }
-  }
-
   function hasActiveExecutionFlag(flags) {
     return Array.isArray(flags) && flags.some((flag) => {
       const normalized = normalizeText(flag).toLowerCase();
@@ -485,119 +468,6 @@ function Get-CodexContextBadgePayload {
       && !isNativeThreadRowWorking(displayState.nativeThreadRowStatusState);
   }
 
-  function findChatPane(root) {
-    if (!root) return null;
-    return root.closest('[class*="left-panel"]')
-      || root.closest('.thread-scroll-container')
-      || root.closest('[class*="home-main-content"]')
-      || root.parentElement;
-  }
-
-  function findComposerDock(root) {
-    if (!root) return null;
-    let current = root.parentElement;
-    while (current && current !== document.body && current !== document.documentElement) {
-      const style = getComputedStyle(current);
-      if (style.position === 'absolute'
-        && style.left === '0px'
-        && style.right === '0px'
-        && style.bottom === '0px'
-        && current.getBoundingClientRect().width >= root.getBoundingClientRect().width) {
-        return current;
-      }
-      current = current.parentElement;
-    }
-    return null;
-  }
-
-  function ensureSessionMonitor(scopeDoc) {
-    if (!scopeDoc) return;
-    const state = readSessionMonitorDisplayState(scopeDoc);
-    syncWorkingChatTitle(scopeDoc, state);
-    const root = findLiveComposerRoot(scopeDoc);
-    const composerDock = findComposerDock(root);
-    const chatPane = composerDock || findChatPane(root)
-      || scopeDoc.querySelector('[class*="left-panel"]')
-      || scopeDoc.querySelector('.thread-scroll-container')
-      || scopeDoc.querySelector('[class*="home-main-content"]');
-    let panel = scopeDoc.querySelector('[' + SESSION_MONITOR_ID + ']');
-    if (!chatPane) {
-      // Composer remounts briefly during navigation and while a turn starts.
-      // Keep the last live row visible instead of deleting the diagnostic
-      // surface and making active flags appear to vanish.
-      return;
-    }
-    if (!composerDock && getComputedStyle(chatPane).position === 'static') {
-      chatPane.style.position = 'relative';
-    }
-    if (!panel) {
-      panel = scopeDoc.createElement('div');
-      panel.setAttribute(SESSION_MONITOR_ID, 'true');
-      panel.setAttribute('role', 'status');
-      panel.setAttribute('aria-label', 'Codex live session state');
-      Object.assign(panel.style, {
-        position: 'absolute',
-        left: '0',
-        right: '0',
-        bottom: '0',
-        boxSizing: 'border-box',
-        width: 'auto',
-        maxWidth: 'none',
-        margin: '0',
-        padding: '4px 8px',
-        borderTop: '0',
-        color: 'rgba(127, 127, 127, 0.9)',
-        background: 'rgba(127, 127, 127, 0.06)',
-        font: '11px/1.35 ui-monospace, SFMono-Regular, Consolas, monospace',
-        direction: 'ltr',
-        textAlign: 'center',
-        whiteSpace: 'nowrap',
-        overflowX: 'auto',
-        pointerEvents: 'none',
-        userSelect: 'text'
-      });
-    }
-    if (composerDock) {
-      // Keep diagnostics inside the native bottom dock as a normal-flow sibling.
-      // This preserves the fixed composer while the conversation
-      // scrolls behind it and places the row directly below the composer.
-      Object.assign(panel.style, {
-        position: 'static',
-        left: 'auto',
-        right: 'auto',
-        bottom: 'auto',
-        width: '100%',
-        flex: '0 0 auto',
-        alignSelf: 'stretch',
-        zIndex: 'auto'
-      });
-    } else {
-      Object.assign(panel.style, {
-        position: 'absolute',
-        left: '0',
-        right: '0',
-        bottom: '0',
-        width: 'auto',
-        flex: 'none',
-        alignSelf: 'auto'
-      });
-    }
-    if (panel.parentElement !== chatPane) {
-      chatPane.appendChild(panel);
-    }
-
-    const flags = Array.isArray(state.activeFlags) ? state.activeFlags : [];
-    const nextText = [
-      'nativeThreadRowStatusState: ' + formatSessionMonitorObject(state.nativeThreadRowStatusState),
-      'isResponseInProgress: ' + formatSessionMonitorValue(state.isResponseInProgress),
-      'submitButtonMode: ' + JSON.stringify(state.submitButtonMode || 'unknown'),
-      'isConversationStreaming: ' + formatSessionMonitorValue(state.isConversationStreaming),
-      'activeFlags: ' + (flags.length ? JSON.stringify(flags) : '[]'),
-      'executionInProgress: ' + formatSessionMonitorValue(state.executionInProgress)
-    ].join('  |  ');
-    if (panel.textContent !== nextText) panel.textContent = nextText;
-  }
-
   function classifyFeedbackButton(button) {
     if (!button || button.closest('[data-codex-plus-session-alert]')) return '';
     if (!isVisibleElement(button)) return '';
@@ -616,28 +486,6 @@ function Get-CodexContextBadgePayload {
       button.getAttribute('title'),
       button.getAttribute('data-testid')
     ].filter(Boolean).join(' ')).toLowerCase();
-  }
-
-  function getButtonStatus(button, index) {
-    const ariaLabel = normalizeText(button.getAttribute('aria-label'));
-    const title = normalizeText(button.getAttribute('title'));
-    const testId = normalizeText(button.getAttribute('data-testid'));
-    const text = normalizeText(button.textContent);
-    return {
-      index: index + 1,
-      name: ariaLabel || title || testId || text || 'unlabeled',
-      ariaLabel: ariaLabel || '',
-      title: title || '',
-      testId: testId || '',
-      text: text || '',
-      role: button.getAttribute('role') || button.tagName.toLowerCase(),
-      kind: classifyFeedbackButton(button) || 'other',
-      visible: isVisibleElement(button),
-      disabled: Boolean(button.disabled || button.getAttribute('aria-disabled') === 'true'),
-      ariaPressed: button.getAttribute('aria-pressed') || '',
-      ariaExpanded: button.getAttribute('aria-expanded') || '',
-      dataState: button.getAttribute('data-state') || ''
-    };
   }
 
   function findFeedbackPairInScope(scope) {
@@ -705,59 +553,11 @@ function Get-CodexContextBadgePayload {
     return null;
   }
 
-  function getFeedbackDiagnostics(scopeDoc = document) {
-    const latest = getLatestFeedbackScope(scopeDoc);
-    const buttons = Array.from(latest.scope.querySelectorAll('button, [role="button"]'));
-    const buttonSet = new Set(buttons);
-    if (latest.message) {
-      for (const button of Array.from(scopeDoc.querySelectorAll('button, [role="button"]'))) {
-        if (!buttonSet.has(button) && isAfterNode(latest.message, button)) {
-          buttons.push(button);
-          buttonSet.add(button);
-        }
-      }
-    }
-    const visibleButtons = buttons.filter(isVisibleElement);
-    const labels = Array.from(new Set(buttons.map(getFeedbackButtonLabel).filter(Boolean)));
-    const feedbackLabels = labels.filter((label) =>
-      /\b(?:like|dislike|good response|bad response|thumbs?|helpful|not helpful|feedback|rate|positive|negative)\b/i.test(label));
-    const pair = findLatestFeedbackPair(scopeDoc);
-    return {
-      assistantMessages: latest.assistantMessages.length,
-      latestAssistant: Boolean(latest.message),
-      scopeDepth: latest.depth,
-      candidateButtons: buttons.length,
-      visibleButtons: visibleButtons.length,
-      feedbackLabels,
-      likeButtons: visibleButtons.filter((button) => classifyFeedbackButton(button) === 'like').length,
-      dislikeButtons: visibleButtons.filter((button) => classifyFeedbackButton(button) === 'dislike').length,
-      ratingButtons: visibleButtons.filter((button) => classifyFeedbackButton(button) === 'rating').length,
-      buttonStatuses: buttons.map(getButtonStatus),
-      pairFound: Boolean(pair)
-    };
-  }
-
-  function raiseComposerResponseAlert(feedbackDiagnostics) {
-    const displayState = readSessionMonitorDisplayState(document);
-    const composerState = readComposerReactState(document);
-    const activeFlags = Array.isArray(displayState.activeFlags) ? displayState.activeFlags : [];
+  function raiseComposerResponseAlert() {
     window.dispatchEvent(new CustomEvent('codex-plus-session-alert', {
       detail: {
         composerResponseGuard: true,
-        message: 'isResponseInProgress became false, but the latest assistant message has no Like/Dislike controls.',
-        trigger: 'isResponseInProgress changed from true to false without the Like/Dislike feedback controls appearing.',
-        project: normalizeText(document.querySelector(TITLE_SELECTOR)?.textContent || ''),
-        session: composerState?.threadId || composerState?.conversationId || '',
-        turn: composerState?.turnId || composerState?.turn_id || '',
-        runtime_state: displayState.source,
-        isResponseInProgress: displayState.isResponseInProgress,
-        activeFlags,
-        executionInProgress: displayState.executionInProgress,
-        managerStreaming: displayState.managerStreaming,
-        isConversationStreaming: displayState.isConversationStreaming,
-        submitButtonMode: displayState.submitButtonMode,
-        nativeThreadRowStatusState: displayState.nativeThreadRowStatusState,
-        feedbackDiagnostics
+        message: 'Codex may have stopped before the response completed.'
       }
     }));
   }
@@ -855,15 +655,14 @@ function Get-CodexContextBadgePayload {
       if (!composerResponseGuard.feedbackWaitStartedAt) {
         composerResponseGuard.feedbackWaitStartedAt = Date.now();
       }
-      const feedbackDiagnostics = getFeedbackDiagnostics(document);
-      if (feedbackDiagnostics.pairFound) return;
+      if (findLatestFeedbackPair(document)) return;
       if (Date.now() - composerResponseGuard.feedbackWaitStartedAt < COMPOSER_FEEDBACK_GRACE_MS) {
         composerResponseGuard.feedbackTimer = window.setTimeout(checkForFeedback, COMPOSER_FEEDBACK_POLL_MS);
         return;
       }
       if (!composerResponseGuard.alertRaised) {
         composerResponseGuard.alertRaised = true;
-        raiseComposerResponseAlert(feedbackDiagnostics);
+        raiseComposerResponseAlert();
       }
     };
     composerResponseGuard.feedbackTimer = window.setTimeout(checkForFeedback, COMPOSER_FEEDBACK_POLL_MS);
@@ -1088,13 +887,8 @@ function Get-CodexContextBadgePayload {
   let pending = false;
   let observing = false;
   let applying = false;
-  let sessionMonitorTimer = null;
-  const updateSessionMonitor = () => {
-    for (const scopeDoc of [document, ...Array.from(document.querySelectorAll('iframe')).map((frame) => {
-      try { return frame.contentDocument; } catch { return null; }
-    }).filter(Boolean)]) {
-      ensureSessionMonitor(scopeDoc);
-    }
+  let composerResponseGuardTimer = null;
+  const updateComposerResponseGuard = () => {
     checkComposerResponseGuard();
   };
   const schedule = () => {
@@ -1159,7 +953,6 @@ function Get-CodexContextBadgePayload {
         try { return frame.contentDocument; } catch { return null; }
       }).filter(Boolean)]) {
         ensureBadge(scopeDoc);
-        ensureSessionMonitor(scopeDoc);
       }
     } finally {
       applying = false;
@@ -1171,8 +964,8 @@ function Get-CodexContextBadgePayload {
     disconnect();
     apply();
     observe();
-    if (!sessionMonitorTimer) {
-      sessionMonitorTimer = window.setInterval(updateSessionMonitor, SESSION_MONITOR_INTERVAL_MS);
+    if (!composerResponseGuardTimer) {
+      composerResponseGuardTimer = window.setInterval(updateComposerResponseGuard, COMPOSER_RESPONSE_GUARD_INTERVAL_MS);
     }
   };
 
@@ -1428,108 +1221,10 @@ function Get-CodexContextBadgePayload {
       : detail.shell_error ? 'Shell error' : 'Session may have stopped early';
     title.style.fontWeight = '700';
     const details = document.createElement('div');
-    const responseInProgress = typeof detail.isResponseInProgress === 'boolean'
-      ? detail.isResponseInProgress
-      : detail.is_response_in_progress;
-    const activeFlags = Array.isArray(detail.activeFlags) ? detail.activeFlags : detail.active_flags;
-    const feedbackDiagnostics = detail.feedbackDiagnostics || {};
-    const feedbackLabels = Array.isArray(feedbackDiagnostics.feedbackLabels)
-      ? feedbackDiagnostics.feedbackLabels.join(' | ')
-      : 'none';
-    const buttonStatuses = Array.isArray(feedbackDiagnostics.buttonStatuses)
-      ? feedbackDiagnostics.buttonStatuses
-      : [];
-    const buttonStatusLines = buttonStatuses.map((button) => [
-      '#' + String(button.index),
-      'name=' + JSON.stringify(button.name || 'unlabeled'),
-      'kind=' + String(button.kind || 'other'),
-      'role=' + String(button.role || 'unknown'),
-      'visible=' + String(button.visible === true),
-      'disabled=' + String(button.disabled === true),
-      'pressed=' + JSON.stringify(button.ariaPressed || 'unknown'),
-      'expanded=' + JSON.stringify(button.ariaExpanded || 'unknown'),
-      'state=' + JSON.stringify(button.dataState || 'unknown'),
-      'testid=' + JSON.stringify(button.testId || 'unknown')
-    ].join(' '));
-    const nativeThreadRowStatusState = detail.nativeThreadRowStatusState || {};
-    const nativeStatusState = nativeThreadRowStatusState.statusState || null;
-    let nativeStatusStateText = 'unknown';
-    try {
-      nativeStatusStateText = nativeStatusState ? JSON.stringify(nativeStatusState) : 'none';
-    } catch {
-      nativeStatusStateText = '[unserializable]';
-    }
-    const statusRows = [
-        detail.error_message ? 'Error: ' + String(detail.error_message) : '',
-        detail.error_code ? 'Code: ' + String(detail.error_code) : '',
-        'Project: ' + String(detail.project || 'unknown'),
-        'CWD: ' + String(detail.cwd || 'unknown'),
-        'Name: ' + String(detail.name || detail.session || 'unknown'),
-        'Session: ' + String(detail.session || 'unknown'),
-        'Turn: ' + String(detail.turn || 'unknown'),
-        'Path: ' + String(detail.path || 'unknown'),
-        'Last event: ' + String(detail.last_type || 'unknown'),
-        'Record: line ' + String(detail.record_line || '?') + ', ' + String(detail.record_type || 'unknown') + ', id ' + String(detail.record_id || 'unknown'),
-        'Record timestamp: ' + String(detail.record_timestamp || 'unknown'),
-        'Age: ' + String(detail.age_seconds || '?') + ' seconds',
-        'Runtime state: ' + String(detail.runtime_state || 'unknown'),
-        'isResponseInProgress: ' + String(responseInProgress === true
-          ? true
-          : responseInProgress === false ? false : 'unknown'),
-        'Active flags: ' + (Array.isArray(activeFlags) && activeFlags.length
-          ? activeFlags.join(', ')
-          : 'none'),
-        'Triggered by: ' + String(detail.trigger || 'missing terminal event')
-      ].filter(Boolean);
-    const composerStatusRows = [
-      'Project: ' + String(detail.project || 'unknown'),
-      'Name: ' + String(detail.name || detail.session || 'unknown'),
-      'Session: ' + String(detail.session || 'unknown'),
-      'Runtime state: ' + String(detail.runtime_state || 'unknown'),
-      'isResponseInProgress: ' + String(responseInProgress === true
-        ? true
-        : responseInProgress === false ? false : 'unknown'),
-      'submitButtonMode: ' + JSON.stringify(detail.submitButtonMode || 'unknown'),
-      'isConversationStreaming: ' + String(typeof detail.isConversationStreaming === 'boolean'
-        ? detail.isConversationStreaming : 'unknown'),
-      'executionInProgress: ' + String(typeof detail.executionInProgress === 'boolean'
-        ? detail.executionInProgress : 'unknown'),
-      'managerStreaming: ' + String(typeof detail.managerStreaming === 'boolean'
-        ? detail.managerStreaming : 'unknown'),
-      'Native thread-row status known: ' + String(nativeThreadRowStatusState.known === true),
-      'Native thread-row status thread: ' + String(nativeThreadRowStatusState.threadId || 'unknown'),
-      'Native thread-row status type: ' + String(nativeStatusState?.type || 'unknown'),
-      'Native thread-row React statusState: ' + nativeStatusStateText,
-      'Active flags: ' + (Array.isArray(activeFlags) && activeFlags.length
-        ? activeFlags.join(', ')
-        : 'none'),
-      'Feedback pair found: ' + String(feedbackDiagnostics.pairFound === true),
-      'Feedback assistant messages: ' + String(feedbackDiagnostics.assistantMessages ?? 'unknown'),
-      'Feedback latest assistant: ' + String(feedbackDiagnostics.latestAssistant ?? 'unknown'),
-      'Feedback scope depth: ' + String(feedbackDiagnostics.scopeDepth ?? 'unknown'),
-      'Feedback buttons: ' + String(feedbackDiagnostics.candidateButtons ?? 'unknown')
-        + ' total, ' + String(feedbackDiagnostics.visibleButtons ?? 'unknown') + ' visible',
-      'Feedback classifications: like=' + String(feedbackDiagnostics.likeButtons ?? 'unknown')
-        + ', dislike=' + String(feedbackDiagnostics.dislikeButtons ?? 'unknown'),
-      'Feedback labels: ' + feedbackLabels,
-      'All button statuses:\n' + (buttonStatusLines.length
-        ? buttonStatusLines.join('\n')
-        : 'none'),
-      'Triggered by: ' + String(detail.trigger || 'missing terminal event')
-    ];
-    details.textContent = detail.composerResponseGuard
-      ? [
-        String(detail.message || 'isResponseInProgress became false before Like/Dislike feedback controls appeared.'),
-        '',
-        ...composerStatusRows
-      ].join('\n')
-      : statusRows.join('\n');
-    details.style.whiteSpace = 'pre-wrap';
+    details.textContent = String(detail.message || (detail.shell_error
+      ? 'A shell error occurred.'
+      : 'Codex may have stopped before the session completed.'));
     details.style.marginTop = '6px';
-    details.style.maxHeight = 'calc(100vh - 120px)';
-    details.style.overflowY = 'auto';
-    details.style.overflowX = 'auto';
-    details.style.paddingRight = '8px';
     const dismiss = document.createElement('button');
     dismiss.type = 'button';
     dismiss.textContent = 'Dismiss';
@@ -1538,30 +1233,7 @@ function Get-CodexContextBadgePayload {
     dismiss.style.padding = '4px 10px';
     dismiss.style.cursor = 'pointer';
     dismiss.addEventListener('click', () => alert.remove());
-    const copy = document.createElement('button');
-    copy.type = 'button';
-    copy.textContent = 'Copy';
-    copy.setAttribute('aria-label', 'Copy session monitor alert details');
-    copy.style.marginTop = '10px';
-    copy.style.marginInlineStart = '6px';
-    copy.style.padding = '4px 10px';
-    copy.style.cursor = 'pointer';
-    copy.addEventListener('click', async () => {
-      const text = [title.textContent, details.textContent].join('\n');
-      try {
-        await navigator.clipboard.writeText(text);
-      } catch {
-        const input = document.createElement('textarea');
-        input.value = text;
-        document.body.appendChild(input);
-        input.select();
-        document.execCommand('copy');
-        input.remove();
-      }
-      copy.textContent = 'Copied';
-      alert.remove();
-    });
-    alert.append(title, details, dismiss, copy);
+    alert.append(title, details, dismiss);
     Object.assign(alert.style, { position:'fixed', top:'16px', left:'50%', transform:'translateX(-50%)', zIndex:'2147483647', boxSizing:'border-box', maxHeight:'calc(100vh - 32px)', overflow:'hidden', padding:'12px 16px', minWidth:'360px', maxWidth:'min(720px, calc(100vw - 32px))', borderRadius:'8px', background:'#7f1d1d', color:'#fff', font:'13px system-ui', boxShadow:'0 4px 18px #0008' });
     (document.body || document.documentElement).appendChild(alert);
   });
