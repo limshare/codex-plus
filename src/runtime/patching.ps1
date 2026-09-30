@@ -318,20 +318,38 @@ function Launch-CodexAgentWindow {
         # identity only after the manager has observed the renderer and the
         # Plus payload has completed, which removes startup flicker on fresh
         # debug ports and gives close logic a fully owned instance.
-        $startupTimeoutMilliseconds = 120000
+        $rendererTimeoutMilliseconds = 120000
+        $injectionTimeoutMilliseconds = 300000
         if (-not (Wait-CodexPlusManagerInstanceTarget `
                 -LauncherKey $agentKey `
                 -ManagerKey $agentKey `
                 -Port $port `
-                -TimeoutMilliseconds $startupTimeoutMilliseconds)) {
+                -TimeoutMilliseconds $rendererTimeoutMilliseconds)) {
             throw "Codex agent renderer did not become ready on port $port."
         }
         if (-not (Wait-CodexPlusManagerInstanceInjection `
                 -LauncherKey $agentKey `
                 -ManagerKey $agentKey `
                 -Port $port `
-                -TimeoutMilliseconds $startupTimeoutMilliseconds)) {
+                -TimeoutMilliseconds $injectionTimeoutMilliseconds)) {
             throw "Codex agent RTL injection did not become ready on port $port."
+        }
+        # Registration returns a pre-start snapshot. Report the live manager
+        # state after both readiness gates so callers do not receive stale
+        # targets_seen=false / injection_ready=false values for a ready window.
+        $readyStatus = Wait-CodexPlusManagerStatus `
+            -TimeoutMilliseconds 5000 `
+            -ConnectTimeoutMilliseconds 250 `
+            -ManagerKey $agentKey
+        $readyInstances = @($readyStatus.instances | Where-Object {
+            [string]$_.launcher_key -eq $agentKey -and [int]$_.port -eq $port
+        } | Select-Object -First 1)
+        if (
+            $readyInstances.Count -eq 0 `
+            -or -not [bool]$readyInstances[0].targets_seen `
+            -or -not [bool]$readyInstances[0].injection_ready
+        ) {
+            throw "Codex agent readiness changed before launch status was returned on port $port."
         }
     } catch {
         try { if ($managerRegistered) { Unregister-CodexPlusManagerInstance -LauncherKey $agentKey -ManagerKey $agentKey | Out-Null } } catch { }
@@ -349,7 +367,7 @@ function Launch-CodexAgentWindow {
         agent_title = $AgentTitle
         port = $port
         user_data_dir = $userDataDirectory
-        instances = @($registration.instances)
+        instances = $readyInstances
     }
     } finally {
         if ($portMutex -and $portMutexOwned) {

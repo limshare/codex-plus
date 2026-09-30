@@ -1480,15 +1480,25 @@ try {
         function Reconcile-CdpTargets {
             param([Parameter(Mandatory)]$Instance)
             if (-not $Instance) { return }
-            # Some Codex builds announce the short-lived avatar target but omit
-            # the newly opened top-level page from Target.targetCreated. This is
-            # a single event-triggered reconciliation, never a timer or poll.
+            # The event stream can miss the new top-level page when the initial
+            # browser WebSocket handshake times out. The HTTP target list is an
+            # authoritative fallback for renderer readiness and injection.
             $targets = @(Get-CodexDevToolsTargets -Port $Instance.Port)
-            Write-ManagerLog -Event 'target-reconcile' -Fields @{ launcher_key=$Instance.Key; port=$Instance.Port; target_count=$targets.Count }
-            foreach ($target in @($targets | Where-Object { Test-CodexDevToolsTarget -Target $_ })) {
+            $validTargets = @($targets | Where-Object { Test-CodexDevToolsTarget -Target $_ })
+            Write-ManagerLog -Event 'target-reconcile' -Fields @{
+                launcher_key=$Instance.Key
+                port=$Instance.Port
+                target_count=$targets.Count
+                app_page_target_count=$validTargets.Count
+            }
+            foreach ($target in $validTargets) {
                 $targetId = [string]$target.id
                 $targetUrl = [string]$target.url
                 if (-not $targetId -or [string]::IsNullOrWhiteSpace($targetUrl)) { continue }
+                # Launch readiness previously depended only on a Target.*
+                # WebSocket event. Reconciliation can already see and inject
+                # this real page, so record the same readiness signal here.
+                $Instance.HasSeenTarget = $true
                 Start-CdpTargetInjection -Instance $Instance -TargetId $targetId -TargetUrl $targetUrl
                 if (-not $Instance.KnownTargetUrls.ContainsKey($targetId) -or [string]$Instance.KnownTargetUrls[$targetId] -ne $targetUrl) {
                     $Instance.KnownTargetUrls[$targetId] = $targetUrl
@@ -2324,13 +2334,17 @@ try {
     ...matches.filter((button) => button.tagName !== 'BUTTON')
   ];
   for (const retry of candidates) {
-    const rect = retry.getBoundingClientRect();
-    const x = Math.max(0, Math.min(window.innerWidth - 1, rect.left + rect.width / 2));
-    const y = Math.max(0, Math.min(window.innerHeight - 1, rect.top + rect.height / 2));
-    const hit = document.elementFromPoint(x, y);
-    if (hit === retry || retry.contains(hit)) return JSON.stringify({status:'ready',x,y});
+    try {
+      // Dispatch the button activation in the renderer itself. CDP mouse
+      // input is ignored by some background Codex windows until the user
+      // focuses them, which makes the recovery appear to work only on focus.
+      retry.click();
+      return JSON.stringify({status:'retry-click-dispatched'});
+    } catch (error) {
+      return JSON.stringify({status:'retry-click-error',error:String(error)});
+    }
   }
-  return JSON.stringify({status:'retry-button-obscured'});
+  return JSON.stringify({status:'retry-button-not-clickable'});
 })()
 '@
             try {
@@ -2346,34 +2360,7 @@ try {
                 $payload = $responseText[0] | ConvertFrom-Json
                 if ($payload.exceptionDetails) { return 'retry-error' }
                 $button = [string]$payload.result.result.value | ConvertFrom-Json
-                if ([string]$button.status -ne 'ready') { return [string]$button.status }
-                $x = [double]$button.x
-                $y = [double]$button.y
-                $mouseCommandId = 9202
-                foreach ($mouseEvent in @(
-                    @{ type='mouseMoved'; button='none'; buttons=0 },
-                    @{ type='mousePressed'; button='left'; buttons=1; clickCount=1 },
-                    @{ type='mouseReleased'; button='left'; buttons=0; clickCount=1 }
-                )) {
-                    $params = @{
-                        type = [string]$mouseEvent.type
-                        x = $x
-                        y = $y
-                        button = [string]$mouseEvent.button
-                        buttons = [int]$mouseEvent.buttons
-                    }
-                    if ($mouseEvent.ContainsKey('clickCount')) { $params.clickCount = [int]$mouseEvent.clickCount }
-                    $mouseResponse = Invoke-CodexCdpCommand `
-                        -WebSocketDebuggerUrl ([string]$target[0].webSocketDebuggerUrl) `
-                        -Command (New-CodexCdpCommand -Id $mouseCommandId -Method 'Input.dispatchMouseEvent' -Params $params) `
-                        -TimeoutMilliseconds 2000
-                    $mouseCommandId++
-                    $mouseResponseText = @($mouseResponse | Where-Object { $_ -is [string] } | Select-Object -Last 1)
-                    if ($mouseResponseText.Count -eq 0) { return 'mouse-event-no-response' }
-                    $mousePayload = $mouseResponseText[0] | ConvertFrom-Json
-                    if ($mousePayload.error) { return 'mouse-event-error: {0}' -f [string]$mousePayload.error.message }
-                }
-                return 'mouse-click-dispatched'
+                return [string]$button.status
             } catch {
                 return 'retry-error: {0}' -f $_.Exception.Message
             }
@@ -2392,6 +2379,22 @@ try {
                     -Port ([int]$Instance.Port) `
                     -Path '/' `
                     -LauncherKey ([string]$Instance.Key) | Out-Null
+                # Some Codex builds do not announce the new top-level page to
+                # the manager's target listener. Reconcile it explicitly after
+                # the native window has appeared so it receives the Plus
+                # payload, with bounded follow-ups for its initial navigation.
+                foreach ($delay in @(0,100,500,1000,3000,7000)) {
+                    Set-ManagerTask `
+                        -Key ("snag-replacement-reconcile:$($Instance.Key):$delay") `
+                        -DelayMilliseconds $delay `
+                        -Kind 'target-reconcile' `
+                        -Data $Instance.Key
+                }
+                Write-ManagerLog -Event 'page-health-snag-replacement-reconcile-scheduled' -Fields @{
+                    launcher_key=[string]$Instance.Key
+                    port=[int]$Instance.Port
+                    target_id=$TargetId
+                }
                 return 'replacement-window-opened'
             } catch {
                 return 'replacement-open-error: {0}' -f $_.Exception.Message
