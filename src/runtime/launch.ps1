@@ -2040,9 +2040,21 @@ public static class CodexPlusTaskbarOverlayNative {
 }
 
 function Get-CodexPlusTaskbarAppUserModelId {
-    # Use a stable identity for running Codex Plus windows. The shortcut gets
-    # an auto-generated AppUserModelID, which keeps its static pin separate.
-    return 'OpenAI.Codex.Plus'
+    param(
+        [switch]$AgentWindow,
+        [AllowEmptyString()][string]$AgentSeed = ''
+    )
+
+    if (-not $AgentWindow) {
+        # Keep the runtime identity separate from the static desktop pin.
+        return 'OpenAI.Codex.Plus'
+    }
+
+    # Give each agent task its own Shell group so its colored icon is not
+    # hidden by the shared Codex taskbar button.
+    $safeAgentSeed = [regex]::Replace(([string]$AgentSeed).Trim(), '[^A-Za-z0-9._-]', '_')
+    if (-not $safeAgentSeed) { $safeAgentSeed = 'codex-agent' }
+    return 'OpenAI.Codex.Plus.Agent.{0}' -f $safeAgentSeed
 }
 
 function Get-CodexPlusTaskbarIconResource {
@@ -2521,7 +2533,7 @@ function Set-CodexNativeWindowTaskbarIcon {
         # Keep the Shell overlay API reserved for unread-count badges.
         $taskbarIconUpdateNeeded = $applied -or $iconStateChanged
         if ($taskbarIconUpdateNeeded) {
-            $appUserModelId = Get-CodexPlusTaskbarAppUserModelId
+            $appUserModelId = Get-CodexPlusTaskbarAppUserModelId -AgentWindow:$AgentWindow -AgentSeed $normalizedSeed
             $iconResource = Get-CodexPlusTaskbarIconResource -IconHandle $iconHandle
             if ($appUserModelId -and $iconResource) {
                 $taskbarIdentityApplied = Set-CodexNativeWindowTaskbarIdentity `

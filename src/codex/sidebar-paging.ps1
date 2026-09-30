@@ -101,9 +101,16 @@ function Get-CodexSidebarPagingPayload {
   const threadTreeLayoutStyleCache = new WeakMap();
   let liveCatalogScope = null;
   let liveCatalogStateBinding = null;
+  let liveCatalogStateLookupMissScope = null;
+  let liveCatalogStateLookupMissFamilyBindings = null;
+  let liveCatalogStateLookupMissFamilyCount = 0;
   let liveCatalogCache = null;
   let liveCatalogThreadSignature = '';
   let liveCatalogLastRefreshMs = 0;
+  let liveFamilyBindingSourceScope = null;
+  let liveFamilyBindingSourceFamilies = null;
+  let liveFamilyBindingSource = null;
+  let liveFamilyBindingAdapters = new WeakMap();
   let appScopeFallbackLastScanAt = 0;
   let lastLiveSidebarCatalog = null;
   let lastLiveSidebarCatalogAt = 0;
@@ -111,6 +118,7 @@ function Get-CodexSidebarPagingPayload {
   let liveCatalogSubscriptionScope = null;
   let liveCatalogSubscriptions = [];
   const dirtyLiveCatalogBindings = new Set();
+  const threadHydrationManagerCache = new WeakMap();
   let requestSidebarRefresh = () => {};
   let nativeProjectPagerExpansionAttempts = 0;
   const LIVE_CATALOG_FULL_REFRESH_MS = 30000;
@@ -237,13 +245,12 @@ function Get-CodexSidebarPagingPayload {
 
   function getTaskbarNeedsInputThreadIds() {
     const needsInputThreadIds = new Set();
-    // Refresh dirty runtime-status bindings before counting. The taskbar report
-    // reads this list before working diagnostics refresh the same catalog, so
-    // relying on the cached catalog here can re-report a question that was
-    // already answered and suppress the clear transition.
-    const catalog = getLiveSidebarCatalog(true);
+    // Refresh only bindings that store subscriptions already marked dirty.
+    // Taskbar polling should use the live cache instead of rediscovering every
+    // family binding in the renderer.
+    refreshDirtyLiveThreadBindings();
     // Include unmounted/paged-out tasks as well as the rendered sidebar rows.
-    for (const record of (catalog?.records?.values?.() || liveCatalogCache?.records?.values?.() || [])) {
+    for (const record of (liveCatalogCache?.records?.values?.() || [])) {
       if (isNeedsInputStatus(record.threadRuntimeStatus)) {
         const id = normalizeThreadId(record.id);
         if (id) needsInputThreadIds.add(id);
@@ -273,10 +280,14 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function getTaskbarWorkingDiagnostics() {
+    refreshDirtyLiveThreadBindings();
     const threadIds = getWorkingThreadIds();
     const immediateThreadId = normalizeThreadId(immediateComposerWorkingThreadId);
     if (immediateThreadId) threadIds.add(immediateThreadId);
-    const catalog = getLiveSidebarCatalog(true);
+    const catalog = liveCatalogCache ? {
+      scope: liveCatalogCache.scope,
+      records: liveCatalogCache.records
+    } : null;
     const manager = getThreadHydrationManager(catalog?.scope || getAppScopeFromSidebar());
     // The catalog candidates are collected from Codex's store, not from the
     // mounted sidebar rows, so collapsing the sidebar does not drop them.
@@ -1139,8 +1150,8 @@ function Get-CodexSidebarPagingPayload {
   function getWorkingThreadIds() {
     const workingThreadIds = new Set();
     const liveStatusKnownThreadIds = new Set();
-    const catalog = getLiveSidebarCatalog(true);
-    for (const record of catalog?.records?.values?.() || []) {
+    refreshDirtyLiveThreadBindings();
+    for (const record of liveCatalogCache?.records?.values?.() || []) {
       const threadId = normalizeThreadId(record?.id || record?.key);
       const liveStatus = getLiveThreadStatus(record);
       const statusType = liveStatus?.type;
@@ -1234,20 +1245,24 @@ function Get-CodexSidebarPagingPayload {
 
   function getSessionMonitorState() {
     const threadId = normalizeThreadId(getActiveThreadId());
-    const nativeThreadRowStatusState = getNativeThreadRowStatusState(threadId);
+    const nativeThreadRowStatusState = threadId ? getNativeThreadRowStatusState(threadId) : null;
+    let activeFlags = [];
+    if (!threadId) {
+      return {
+        known: false,
+        threadId,
+        conversationId: threadId,
+        activeFlags,
+        nativeThreadRowStatusState,
+        source: 'manager-state-unavailable'
+      };
+    }
+
     const scope = getAppScopeFromSidebar();
     const manager = getThreadHydrationManager(scope);
-    let activeFlags = [];
     let conversationState = null;
     let runtimeStatusEvidence = null;
-    try {
-      const liveCatalog = getLiveSidebarCatalog(true);
-      const liveRecord = getLiveThreadRecordById(liveCatalog, threadId);
-      const liveStatus = getLiveThreadStatus(liveRecord);
-      activeFlags.push(...collectActiveFlags(liveStatus));
-    } catch {
-    }
-    if (!threadId || !manager) {
+    if (!manager) {
       return {
         known: false,
         threadId,
@@ -1609,18 +1624,37 @@ function Get-CodexSidebarPagingPayload {
     const familyBindings = scope?.node?.familyBindings;
     if (!familyBindings || typeof familyBindings.entries !== 'function') return null;
 
-    const bindings = new Map();
+    if (
+      liveFamilyBindingSourceScope !== scope
+      || liveFamilyBindingSourceFamilies !== familyBindings
+      || !liveFamilyBindingSource
+    ) {
+      liveFamilyBindingSourceScope = scope;
+      liveFamilyBindingSourceFamilies = familyBindings;
+      liveFamilyBindingSource = new Map();
+      liveFamilyBindingAdapters = new WeakMap();
+    }
+
     for (const [family, members] of familyBindings.entries()) {
       if (!members || typeof members.entries !== 'function') continue;
+      let familyAdapters = liveFamilyBindingAdapters.get(family);
+      if (!familyAdapters) {
+        familyAdapters = new Map();
+        liveFamilyBindingAdapters.set(family, familyAdapters);
+      }
       for (const [key] of members.entries()) {
-        bindings.set({
+        if (familyAdapters.has(key)) continue;
+        const binding = {
           __codexPlusFamilyBinding: true,
           family,
           key
-        }, true);
+        };
+        familyAdapters.set(key, binding);
+        liveFamilyBindingSource.set(binding, true);
       }
     }
-    return bindings;
+    liveFamilyBindingSource.__codexPlusFamilyBindingSource = true;
+    return liveFamilyBindingSource;
   }
 
   function readLiveBinding(scope, binding) {
@@ -1630,7 +1664,17 @@ function Get-CodexSidebarPagingPayload {
     return scope.get(binding);
   }
 
-  function getLiveThreadCatalogState(scope) {
+  function getLiveThreadCatalogState(scope, forceScan = false) {
+    const familyBindings = scope?.node?.familyBindings;
+    if (
+      !forceScan
+      && liveCatalogStateLookupMissScope === scope
+      && liveCatalogStateLookupMissFamilyBindings === familyBindings
+      && liveCatalogStateLookupMissFamilyCount === Number(familyBindings?.size || 0)
+    ) {
+      return null;
+    }
+
     const cachedBindings = getLiveBindingSource(scope);
     if (
       !cachedBindings
@@ -1662,9 +1706,15 @@ function Get-CodexSidebarPagingPayload {
 
       liveCatalogScope = scope;
       liveCatalogStateBinding = binding;
+      liveCatalogStateLookupMissScope = null;
+      liveCatalogStateLookupMissFamilyBindings = null;
+      liveCatalogStateLookupMissFamilyCount = 0;
       return { state, cachedBindings };
     }
 
+    liveCatalogStateLookupMissScope = scope;
+    liveCatalogStateLookupMissFamilyBindings = familyBindings;
+    liveCatalogStateLookupMissFamilyCount = Number(familyBindings?.size || 0);
     return null;
   }
 
@@ -1868,19 +1918,36 @@ function Get-CodexSidebarPagingPayload {
     }
   }
 
+  function refreshDirtyLiveThreadBindings() {
+    if (
+      !liveCatalogCache
+      || !liveCatalogCache.scope
+      || dirtyLiveCatalogBindings.size === 0
+    ) {
+      return;
+    }
+    for (const binding of dirtyLiveCatalogBindings) {
+      refreshLiveThreadBinding(liveCatalogCache.scope, binding);
+    }
+    dirtyLiveCatalogBindings.clear();
+  }
+
   function refreshLiveThreadBindings(catalog, forceScan) {
     const { state, cachedBindings, scope } = catalog;
     const threadKeys = Array.isArray(state.threadKeys)
       ? state.threadKeys.map(normalizeLiveThreadKey).filter(Boolean)
       : [];
-    const threadSignature = threadKeys.join('|');
+    // Recency updates can reorder the same keys when a user opens an existing
+    // thread. That is not a reason to reread every binding in a large renderer.
+    const threadSignature = threadKeys.slice().sort().join('|');
     const elapsedSinceFullRefresh = Date.now() - liveCatalogLastRefreshMs;
+    const familyBindingSource = cachedBindings.__codexPlusFamilyBindingSource === true;
     const shouldScan = Boolean(
       (forceScan && elapsedSinceFullRefresh >= LIVE_CATALOG_FORCE_REFRESH_MS)
       || !liveCatalogCache
       || liveCatalogCache.scope !== scope
       || liveCatalogThreadSignature !== threadSignature
-      || liveCatalogCache.bindingCount !== cachedBindings.size
+      || (!familyBindingSource && liveCatalogCache.bindingCount !== cachedBindings.size)
     );
 
     if (shouldScan) {
@@ -1904,11 +1971,48 @@ function Get-CodexSidebarPagingPayload {
         bindings,
         archiveManagers,
         archiveManagerScanSeen,
+        scannedBindings: familyBindingSource ? new Set(cachedBindings.keys()) : null,
         bindingCount: cachedBindings.size
       };
       liveCatalogThreadSignature = threadSignature;
       liveCatalogLastRefreshMs = Date.now();
       dirtyLiveCatalogBindings.clear();
+      return;
+    }
+
+    if (
+      familyBindingSource
+      && liveCatalogCache.scannedBindings
+      && liveCatalogCache.bindingCount !== cachedBindings.size
+    ) {
+      let scannedCount = 0;
+      for (const [binding] of cachedBindings.entries()) {
+        if (liveCatalogCache.scannedBindings.has(binding)) continue;
+        liveCatalogCache.scannedBindings.add(binding);
+        scannedCount += 1;
+        let value = null;
+        try {
+          value = readLiveBinding(scope, binding);
+        } catch {
+          if (scannedCount >= 200) break;
+          continue;
+        }
+        collectLiveThreadValue(liveCatalogCache.records, liveCatalogCache.bindings, value, binding);
+        collectLiveArchiveManagers(
+          value,
+          liveCatalogCache.archiveManagers,
+          liveCatalogCache.archiveManagerScanSeen
+        );
+        if (scannedCount >= 200) break;
+      }
+      liveCatalogCache.bindingCount = Math.min(
+        cachedBindings.size,
+        liveCatalogCache.bindingCount + scannedCount
+      );
+      liveCatalogThreadSignature = threadSignature;
+      if (scannedCount >= 200) {
+        window.setTimeout(() => requestSidebarRefresh(), SIDEBAR_REFRESH_DEBOUNCE_MS);
+      }
       return;
     }
 
@@ -1947,12 +2051,15 @@ function Get-CodexSidebarPagingPayload {
     if (liveCatalogScope !== scope) {
       liveCatalogScope = scope;
       liveCatalogStateBinding = null;
+      liveCatalogStateLookupMissScope = null;
+      liveCatalogStateLookupMissFamilyBindings = null;
+      liveCatalogStateLookupMissFamilyCount = 0;
       liveCatalogCache = null;
       liveCatalogThreadSignature = '';
       liveCatalogLastRefreshMs = 0;
     }
 
-    const stateResult = getLiveThreadCatalogState(scope);
+    const stateResult = getLiveThreadCatalogState(scope, Boolean(forceScan));
     if (!stateResult) return fallback();
 
     subscribeToLiveThreadBindings(scope, stateResult.cachedBindings);
@@ -2985,10 +3092,11 @@ function Get-CodexSidebarPagingPayload {
     const row = target.closest('[data-app-action-sidebar-thread-id]');
     if (!row) return null;
     const isSyntheticRow = Boolean(row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]'));
-    const isNativeRow = row.hasAttribute('data-app-action-sidebar-thread-row');
-    if (!isSyntheticRow && !isNativeRow) return null;
+    // Native Codex rows already own thread activation and history loading.
+    // Keep Plus's overlay and render-recovery work on synthetic copies only.
+    if (!isSyntheticRow) return null;
 
-    // Native rows expose pin/archive controls inside the same clickable wrapper.
+    // Cloned native rows expose pin/archive controls inside the same wrapper.
     if (target.closest('button[aria-label]') && !target.closest('[data-thread-title-trigger="true"]')) return null;
     return row;
   }
@@ -3825,7 +3933,7 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function getThreadHydrationManager(scope, requireCompleteTurnApis = false) {
-    if (!scope) return null;
+    if (!scope || (typeof scope !== 'object' && typeof scope !== 'function')) return null;
     const isHydrationCandidate = (candidate) => (
       candidate
       && typeof candidate.getConversation === 'function'
@@ -3835,6 +3943,17 @@ function Get-CodexSidebarPagingPayload {
         && typeof candidate.getCompleteConversationTurns === 'function'
       ))
     );
+
+    const cachedManager = threadHydrationManagerCache.get(scope);
+    const cachedManagerHasBaseApis = Boolean(
+      cachedManager
+      && typeof cachedManager.getConversation === 'function'
+      && typeof cachedManager.hydrateBackgroundThreads === 'function'
+    );
+    if (cachedManagerHasBaseApis && isHydrationCandidate(cachedManager)) return cachedManager;
+    if (!cachedManagerHasBaseApis && cachedManager) {
+      threadHydrationManagerCache.delete(scope);
+    }
 
     // The current navigation path only needs the conversation store and the
     // canonical background hydration API. The workspace/complete-turn APIs
@@ -3859,7 +3978,10 @@ function Get-CodexSidebarPagingPayload {
       for (const [binding] of cachedBindings.entries()) {
         const candidate = resolveCandidate(() => scope.get(binding))
           || resolveCandidate(() => scope.get(binding, 'local'));
-        if (candidate) return candidate;
+        if (candidate) {
+          threadHydrationManagerCache.set(scope, candidate);
+          return candidate;
+        }
       }
     }
 
@@ -3868,7 +3990,10 @@ function Get-CodexSidebarPagingPayload {
       for (const [family, members] of familyBindings.entries()) {
         for (const key of members?.keys?.() || []) {
           const candidate = resolveCandidate(() => scope.get(family, key));
-          if (candidate) return candidate;
+          if (candidate) {
+            threadHydrationManagerCache.set(scope, candidate);
+            return candidate;
+          }
         }
       }
     }
