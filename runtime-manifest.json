@@ -149,8 +149,8 @@
                   {
                       "path":  "src/codex/sidebar-paging.ps1",
                       "target":  "src/codex/sidebar-paging.ps1",
-                      "size":  298225,
-                      "sha256":  "f8ab81a9ff61f712eb8ff07f265b9606e6c81087ef39c5e7100c1dc3a3bf9ece"
+                      "size":  302833,
+                      "sha256":  "0f63874b69ab2ed491083f55b6f3fae5ac5be4267948b2e3a11649f2533bd49f"
                   },
                   {
                       "path":  "src/codex/auto-continue.ps1",
@@ -179,8 +179,8 @@
                   {
                       "path":  "src/runtime/launch.ps1",
                       "target":  "src/runtime/launch.ps1",
-                      "size":  199817,
-                      "sha256":  "a4b20b145a10078accc87897736c777a157a06da43f572f9449630dc93776728"
+                      "size":  200266,
+                      "sha256":  "af6156b1ffdbfa7e4293fc6053f458b7d4528c7a632db08d40967f70a36bf693"
                   },
                   {
                       "path":  "src/runtime/patching.ps1",
