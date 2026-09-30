@@ -1588,9 +1588,91 @@ try {
             $workerScript = @'
 param($Shared, [int]$Port, [string]$LauncherKey, [string]$TargetId, [string]$Generation, $Cancellation)
 $client = [Net.WebSockets.ClientWebSocket]::new()
+$requestById = @{}
+$diagnosticLastSeen = @{}
+$diagnosticWindowStartedAt = [DateTimeOffset]::UtcNow
+$diagnosticWindowCount = 0
 function Send($Value) {
     $bytes = [Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth 12 -Compress))
     $client.SendAsync([ArraySegment[byte]]::new($bytes), [Net.WebSockets.WebSocketMessageType]::Text, $true, $Cancellation.Token).GetAwaiter().GetResult()
+}
+function Get-SafeDiagnosticUrl([string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { return '' }
+    try {
+        $uri = [Uri]$Value
+        if (-not $uri.IsAbsoluteUri -or $uri.Scheme -notin @('http','https','app')) { return '' }
+        $path = [regex]::Replace($uri.AbsolutePath, '(?i)(?<=/)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=/|$)', ':id')
+        $path = [regex]::Replace($path, '(?<=/)[A-Za-z0-9_-]{24,}(?=/|$)', ':id')
+        $path = [regex]::Replace($path, '\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b', ':email', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        return ('{0}://{1}{2}' -f $uri.Scheme.ToLowerInvariant(), $uri.Authority, $path)
+    } catch {
+        return ''
+    }
+}
+function Get-SafeDiagnosticText([string]$Value) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { return '' }
+    $text = [regex]::Replace($Value, '[\r\n\t]+', ' ')
+    $text = [regex]::Replace($text, '(?i)\bBearer\s+[^\s,;]+', 'Bearer [redacted]')
+    $text = [regex]::Replace($text, '(?i)\b(?:authorization|access[_-]?token|refresh[_-]?token|api[_-]?key|password)\b\s*[:=]\s*["'']?[^\s,"'']+', '[redacted]')
+    $text = [regex]::Replace($text, '\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b', '[email]', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $text = [regex]::Replace($text, '\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', '[id]', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    $text = [regex]::Replace($text, '(?:https?|app)://[^\s]+', '[url]', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($text.Length -gt 320) { $text = $text.Substring(0, 320) }
+    return $text
+}
+function Publish-PageDiagnostic {
+    param(
+        [string]$Category,
+        [string]$Type,
+        [string]$Text = '',
+        [string]$Url = '',
+        [string]$Method = '',
+        [string]$ResourceType = '',
+        [int]$StatusCode = 0,
+        [string]$ErrorText = '',
+        [string]$BlockedReason = '',
+        [bool]$Canceled = $false,
+        [int]$LineNumber = -1,
+        [int]$ColumnNumber = -1,
+        [string]$Source = '',
+        [string]$Level = ''
+    )
+    $now = [DateTimeOffset]::UtcNow
+    if (($now - $diagnosticWindowStartedAt).TotalSeconds -ge 60) {
+        $diagnosticWindowStartedAt = $now
+        $diagnosticWindowCount = 0
+        $diagnosticLastSeen.Clear()
+    }
+    if ($diagnosticWindowCount -ge 60) { return }
+    $signature = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $Category,$Type,$Text,$Url,$Method,$StatusCode,$ErrorText,$BlockedReason
+    $previousAt = $diagnosticLastSeen[$signature]
+    if ($previousAt -and ($now - $previousAt).TotalSeconds -lt 10) { return }
+    $diagnosticLastSeen[$signature] = $now
+    if ($diagnosticLastSeen.Count -gt 200) { $diagnosticLastSeen.Clear() }
+    $diagnosticWindowCount++
+    [void]$Shared.Queue.Enqueue([pscustomobject]@{
+        kind='page-health-diagnostic'
+        launcher_key=$LauncherKey
+        port=$Port
+        target_id=$TargetId
+        generation=$Generation
+        captured_at=[DateTimeOffset]::UtcNow.ToString('o')
+        category=$Category
+        diagnostic_type=$Type
+        message=(Get-SafeDiagnosticText $Text)
+        url=(Get-SafeDiagnosticUrl $Url)
+        method=$Method
+        resource_type=$ResourceType
+        status_code=$StatusCode
+        error_text=(Get-SafeDiagnosticText $ErrorText)
+        blocked_reason=$BlockedReason
+        canceled=$Canceled
+        line_number=$LineNumber
+        column_number=$ColumnNumber
+        source=$Source
+        level=$Level
+    })
+    [void]$Shared.Signal.Set()
 }
 try {
     $connect = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($Cancellation.Token)
@@ -1672,6 +1754,9 @@ try {
     Send @{ id=1; method='Runtime.addBinding'; params=@{ name='__codexPlusReportTaskbar' } }
     Send @{ id=2; method='Page.addScriptToEvaluateOnNewDocument'; params=@{ source=$install } }
     Send @{ id=3; method='Runtime.evaluate'; params=@{ expression=$install } }
+    Send @{ id=4; method='Runtime.enable'; params=@{} }
+    Send @{ id=5; method='Log.enable'; params=@{} }
+    Send @{ id=6; method='Network.enable'; params=@{ maxTotalBufferSize=1048576; maxResourceBufferSize=262144; maxPostDataSize=0 } }
     $buffer = New-Object byte[] 65536
     while (-not $Cancellation.IsCancellationRequested -and $client.State -eq [Net.WebSockets.WebSocketState]::Open) {
         $bytes = [Collections.Generic.List[byte]]::new()
@@ -1690,6 +1775,82 @@ try {
                 generation=$Generation; state=$state
             })
             [void]$Shared.Signal.Set()
+        } elseif ($message.method -eq 'Network.requestWillBeSent') {
+            $requestId = [string]$message.params.requestId
+            $request = $message.params.request
+            if ($requestId -and $request) {
+                $requestById[$requestId] = [pscustomobject]@{
+                    url=(Get-SafeDiagnosticUrl ([string]$request.url))
+                    method=[string]$request.method
+                    resource_type=[string]$message.params.type
+                }
+                if ($requestById.Count -gt 500) { $requestById.Clear() }
+            }
+        } elseif ($message.method -eq 'Network.responseReceived') {
+            $requestId = [string]$message.params.requestId
+            $requestInfo = $requestById[$requestId]
+            $response = $message.params.response
+            $statusCode = 0
+            try { $statusCode = [int][Math]::Round([double]$response.status) } catch { }
+            if ($statusCode -ge 400) {
+                Publish-PageDiagnostic `
+                    -Category 'network' `
+                    -Type 'http-error' `
+                    -Url $(if ($requestInfo) { [string]$requestInfo.url } else { [string]$response.url }) `
+                    -Method $(if ($requestInfo) { [string]$requestInfo.method } else { '' }) `
+                    -ResourceType $(if ($requestInfo) { [string]$requestInfo.resource_type } else { [string]$message.params.type }) `
+                    -StatusCode $statusCode
+            }
+            if ($requestId) { [void]$requestById.Remove($requestId) }
+        } elseif ($message.method -eq 'Network.loadingFailed') {
+            $requestId = [string]$message.params.requestId
+            $requestInfo = $requestById[$requestId]
+            Publish-PageDiagnostic `
+                -Category 'network' `
+                -Type 'request-failed' `
+                -Url $(if ($requestInfo) { [string]$requestInfo.url } else { '' }) `
+                -Method $(if ($requestInfo) { [string]$requestInfo.method } else { '' }) `
+                -ResourceType $(if ($requestInfo) { [string]$requestInfo.resource_type } else { '' }) `
+                -ErrorText ([string]$message.params.errorText) `
+                -BlockedReason ([string]$message.params.blockedReason) `
+                -Canceled ([bool]$message.params.canceled)
+            if ($requestId) { [void]$requestById.Remove($requestId) }
+        } elseif ($message.method -eq 'Log.entryAdded') {
+            $entry = $message.params.entry
+            if ($entry -and [string]$entry.level -eq 'error') {
+                Publish-PageDiagnostic `
+                    -Category 'console' `
+                    -Type 'console-error' `
+                    -Text ([string]$entry.text) `
+                    -Url ([string]$entry.url) `
+                    -Source ([string]$entry.source) `
+                    -Level ([string]$entry.level) `
+                    -LineNumber ([int]$entry.lineNumber)
+            }
+        } elseif ($message.method -eq 'Runtime.exceptionThrown') {
+            $details = $message.params.exceptionDetails
+            if ($details) {
+                $exceptionText = [string]$details.text
+                if ($details.exception -and $details.exception.description) {
+                    $exceptionText = '{0}: {1}' -f $exceptionText, [string]$details.exception.description
+                }
+                $exceptionUrl = [string]$details.url
+                $lineNumber = [int]$details.lineNumber
+                $columnNumber = [int]$details.columnNumber
+                if ($details.stackTrace -and @($details.stackTrace.callFrames).Count -gt 0) {
+                    $frame = $details.stackTrace.callFrames[0]
+                    if (-not $exceptionUrl) { $exceptionUrl = [string]$frame.url }
+                    if ($lineNumber -lt 0) { $lineNumber = [int]$frame.lineNumber }
+                    if ($columnNumber -lt 0) { $columnNumber = [int]$frame.columnNumber }
+                }
+                Publish-PageDiagnostic `
+                    -Category 'javascript' `
+                    -Type 'uncaught-exception' `
+                    -Text $exceptionText `
+                    -Url $exceptionUrl `
+                    -LineNumber $lineNumber `
+                    -ColumnNumber $columnNumber
+            }
         }
     }
 } catch {
@@ -2439,7 +2600,8 @@ try {
                 [bool]$SnagMarkerFound = $false,
                 [bool]$RetryMarkerFound = $false,
                 [bool]$SnagMarkerVisible = $false,
-                [bool]$RetryMarkerVisible = $false
+                [bool]$RetryMarkerVisible = $false,
+                [object[]]$PageDiagnostics = @()
             )
 
             if (-not $Instance) { return $null }
@@ -2481,6 +2643,7 @@ try {
                 active_target = $ActiveTarget
                 known_targets = @($KnownTargets | Select-Object -First 20)
                 target_results = @($TargetResults | Select-Object -First 20)
+                page_diagnostics = @($PageDiagnostics | Select-Object -Last 20)
                 cdp_snapshot = $cdpSnapshot
                 process_diagnostics = $processDiagnostics
                 process_tree_diagnostics = $processTreeDiagnostics
@@ -3951,6 +4114,7 @@ try {
                         TaskbarWorkingCount = 0
                         TaskbarTargetStates = @{}
                         TaskbarReporters = @{}
+                        PageHealthDiagnostics = [hashtable]::Synchronized(@{})
                         TaskbarNeedsInputScanPowerShell = $null
                         TaskbarNeedsInputScanAsync = $null
                         TaskbarNeedsInputScanRunning = $false
@@ -4341,6 +4505,7 @@ try {
                             $instance.InjectingTargetIds.Remove($targetId)
                             $instance.PageHealthTargetResults.Remove($targetId)
                             $instance.PageHealthSnagStates.Remove($targetId)
+                            $instance.PageHealthDiagnostics.Remove($targetId)
                         }
                         return
                     }
@@ -4506,7 +4671,8 @@ try {
                                 -SnagMarkerFound $snagMarkerFound `
                                 -RetryMarkerFound $retryMarkerFound `
                                 -SnagMarkerVisible $snagMarkerVisible `
-                                -RetryMarkerVisible $retryMarkerVisible
+                                -RetryMarkerVisible $retryMarkerVisible `
+                                -PageDiagnostics @($instance.PageHealthDiagnostics[$targetId])
                             $instance.PageHealthSnagStates[$targetId] = [pscustomobject]@{
                                 active = $true
                                 target_id = $targetId
@@ -4545,6 +4711,42 @@ try {
                             port=[int]$Message.port
                             target_id=[string]$Message.target_id
                             reason='instance-not-registered'
+                        }
+                    }
+                }
+                'page-health-diagnostic' {
+                    $resolved = Resolve-PageHealthMessageInstance -Message $Message
+                    if ($resolved -and $Message.target_id) {
+                        $instance = $resolved.Instance
+                        $targetId = [string]$Message.target_id
+                        $reporter = $instance.TaskbarReporters[$targetId]
+                        if ($reporter -and $reporter.Generation -eq [string]$Message.generation) {
+                            $category = [string]$Message.category
+                            if ($category -notin @('network','console','javascript')) { break }
+                            $diagnostic = [pscustomobject][ordered]@{
+                                captured_at = [string]$Message.captured_at
+                                category = $category
+                                type = [string]$Message.diagnostic_type
+                                message = [string]$Message.message
+                                url = [string]$Message.url
+                                method = [string]$Message.method
+                                resource_type = [string]$Message.resource_type
+                                status_code = [int]$Message.status_code
+                                error_text = [string]$Message.error_text
+                                blocked_reason = [string]$Message.blocked_reason
+                                canceled = [bool]$Message.canceled
+                                line_number = [int]$Message.line_number
+                                column_number = [int]$Message.column_number
+                                source = [string]$Message.source
+                                level = [string]$Message.level
+                            }
+                            $history = $instance.PageHealthDiagnostics[$targetId]
+                            if (-not $history) {
+                                $history = [Collections.ArrayList]::new()
+                                $instance.PageHealthDiagnostics[$targetId] = $history
+                            }
+                            [void]$history.Add($diagnostic)
+                            while ($history.Count -gt 20) { $history.RemoveAt(0) }
                         }
                     }
                 }

@@ -1253,32 +1253,17 @@ function Get-CodexPrematureSessionAlerts {
 
 function Show-CodexPrematureSessionAlert {
     param([Parameter(Mandatory)]$Alert)
-    $message = @"
-$(if ($Alert.shell_error) { 'Shell error' } else { 'Codex session may have stopped early.' })
-$(if ($Alert.error_message) { "Error: $($Alert.error_message)" } else { '' })
-$(if ($Alert.error_code) { "Code: $($Alert.error_code)" } else { '' })
-
-Project: $($Alert.project)
-CWD: $($Alert.cwd)
-Name: $($Alert.name)
-Session: $($Alert.session)
-Turn: $($Alert.turn)
-Path: $($Alert.path)
-Last event: $($Alert.last_type)
-Record: line $($Alert.record_line), $($Alert.record_type), id $($Alert.record_id)
-Record timestamp: $($Alert.record_timestamp)
-Age: $($Alert.age_seconds) seconds
-Runtime state: $($Alert.runtime_state)
-isResponseInProgress: $(if ($null -eq $Alert.is_response_in_progress) { 'unknown' } else { [bool]$Alert.is_response_in_progress })
-Active flags: $(if (@($Alert.active_flags).Count -gt 0) { @($Alert.active_flags) -join ', ' } else { 'none' })
-Triggered by: No new session row was written for at least 120 seconds after a turn started, and the session had no task_complete, turn_aborted, or final item_completed event.
-"@
+    $message = if ($Alert.shell_error) {
+        'A shell error occurred.'
+    } else {
+        'Codex may have stopped before the session completed.'
+    }
     $popupScript = @'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 $form = New-Object Windows.Forms.Form
-$form.Text = 'Codex Plus session monitor'
-$form.Size = New-Object Drawing.Size(680, 330)
+$form.Text = 'Codex Plus session alert'
+$form.Size = New-Object Drawing.Size(440, 190)
 $form.StartPosition = 'CenterScreen'
 $form.TopMost = $true
 $form.MinimizeBox = $false
@@ -1290,15 +1275,15 @@ $label.Dock = 'Fill'
 $label.Padding = New-Object Windows.Forms.Padding(18)
 $label.Font = New-Object Drawing.Font('Segoe UI', 10)
 $label.AutoSize = $false
-$label.Height = 240
+$label.Height = 100
 $label.Anchor = 'Top,Left,Right'
 $form.Controls.Add($label)
 $button = New-Object Windows.Forms.Button
 $button.Text = 'Dismiss'
 $button.Width = 100
 $button.Height = 32
-$button.Left = 550
-$button.Top = 255
+$button.Left = 310
+$button.Top = 105
 $button.Add_Click({ $form.Close() })
 $form.Controls.Add($button)
 $form.AcceptButton = $button
@@ -1313,10 +1298,10 @@ $form.AcceptButton = $button
             [void]$script:CodexPlusActiveAlertProcesses.Add([int]$alertProc.Id)
         }
     } catch { }
-    $literal = (@{ name=$Alert.name; session=$Alert.session; turn=$Alert.turn; project=$Alert.project; path=$Alert.path; last_type=$Alert.last_type; age_seconds=$Alert.age_seconds; trigger='A new turn started after monitor startup and remained without task_complete, turn_aborted, or final item_completed for at least 120 seconds.' } | ConvertTo-Json -Compress).Replace('\\', '\\\\').Replace('`"', '\\`"')
-    $script:CodexPlusPrematureAlertPayload = $literal
-    $trigger = if ($Alert.shell_error) { 'The terminal task_complete event contained an error.' } else { 'A new turn started after monitor startup and remained without task_complete, turn_aborted, or final item_completed for at least 120 seconds.' }
-    $script:CodexPlusPrematureAlertPayload = (@{ name=$Alert.name; session=$Alert.session; turn=$Alert.turn; project=$Alert.project; cwd=$Alert.cwd; path=$Alert.path; last_type=$Alert.last_type; record_line=$Alert.record_line; record_timestamp=$Alert.record_timestamp; record_id=$Alert.record_id; record_type=$Alert.record_type; age_seconds=$Alert.age_seconds; shell_error=$Alert.shell_error; error_message=$Alert.error_message; error_code=$Alert.error_code; runtime_state=$Alert.runtime_state; is_response_in_progress=$Alert.is_response_in_progress; isResponseInProgress=$Alert.is_response_in_progress; active_flags=@($Alert.active_flags); activeFlags=@($Alert.active_flags); trigger=$trigger } | ConvertTo-Json -Compress).Replace('\\', '\\\\').Replace('`"', '\\\`"')
+    $script:CodexPlusPrematureAlertPayload = (@{
+        shell_error = [bool]$Alert.shell_error
+        message = $message
+    } | ConvertTo-Json -Compress)
 }
 
 function Show-CodexAutoContinueAlert {
