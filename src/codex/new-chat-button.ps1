@@ -37,6 +37,8 @@ function Get-CodexNewChatButtonPayload {
   let silentProjectRestoreActive = false;
   let commitPushAvailabilityObserver = null;
   let observedNativeCommitPushButton = null;
+  let pendingCommitPushObserver = null;
+  let pendingCommitPushTimeout = null;
 
   function installNativeUtilityBarBootstrapStyle() {
     if (document.getElementById(NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID)) return;
@@ -116,14 +118,24 @@ function Get-CodexNewChatButtonPayload {
     return Array.from(document.querySelectorAll('button'))
       .filter((candidate) => !candidate.hasAttribute(COMMIT_PUSH_BUTTON_ATTR))
       .filter((candidate) => !candidate.closest('[' + PERSISTENT_UTILITY_BAR_ATTR + ']'))
-      .find((candidate) => isVisibleElement(candidate) && normalizeText(candidate.textContent) === COMMIT_PUSH_LABEL)
+      .find((candidate) => {
+        if (!isVisibleElement(candidate)) return false;
+        const label = [
+          candidate.textContent,
+          candidate.getAttribute('aria-label'),
+          candidate.getAttribute('title')
+        ].map(normalizeText).filter(Boolean).join(' ').toLowerCase();
+        return /\bcommit\b/.test(label) && /\bpush\b/.test(label);
+      })
       || null;
   }
 
   function isCommitPushButtonAvailable(nativeButton) {
+    // The native control can be unmounted while Codex keeps its Git panel
+    // collapsed. Keep our launcher enabled so it can open that panel first.
+    if (!nativeButton) return true;
     return Boolean(
-      nativeButton
-      && !nativeButton.disabled
+      !nativeButton.disabled
       && normalizeText(nativeButton.getAttribute('aria-disabled')) !== 'true'
     );
   }
@@ -159,6 +171,34 @@ function Get-CodexNewChatButtonPayload {
     document.querySelectorAll('button[' + COMMIT_PUSH_BUTTON_ATTR + ']').forEach((button) => {
       updateCommitPushButtonAvailability(button, nativeButton);
     });
+  }
+
+  function stopPendingCommitPushClick() {
+    if (pendingCommitPushObserver) pendingCommitPushObserver.disconnect();
+    pendingCommitPushObserver = null;
+    if (pendingCommitPushTimeout) window.clearTimeout(pendingCommitPushTimeout);
+    pendingCommitPushTimeout = null;
+  }
+
+  function clickCommitPushButtonWhenReady() {
+    stopPendingCommitPushClick();
+    const attempt = () => {
+      const button = findVisibleCommitPushButton();
+      if (!button || !isCommitPushButtonAvailable(button)) return false;
+      stopPendingCommitPushClick();
+      button.click();
+      return true;
+    };
+
+    pendingCommitPushObserver = new MutationObserver(attempt);
+    pendingCommitPushObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['aria-label', 'aria-disabled', 'disabled', 'title'],
+      childList: true,
+      subtree: true
+    });
+    if (attempt()) return;
+    pendingCommitPushTimeout = window.setTimeout(stopPendingCommitPushClick, 5000);
   }
 
   function isToggleOpen(button) {
@@ -668,6 +708,11 @@ function Get-CodexNewChatButtonPayload {
       .map((child) => normalizeText(child.textContent))
       .find((value) => value && value !== currentProjectName() && value !== 'Local' && value !== 'New chat' && value !== 'Commit or push');
     if (nativeBranch) return nativeBranch;
+    const conversationId = currentComposerConversationId(findComposerRoot());
+    const threadBranch = normalizeText(
+      window.__CODEX_PLUS_SIDEBAR_PAGING?.getThreadBranchById?.(conversationId)
+    );
+    if (threadBranch) return threadBranch;
     const active = document.querySelector('[data-app-action-sidebar-thread-active]:not([data-app-action-sidebar-thread-active="false"])');
     return normalizeText(active?.closest('[data-codex-plus-thread-branch]')?.getAttribute('data-codex-plus-thread-branch'))
       || normalizeText(active?.getAttribute('data-codex-plus-thread-branch'))
@@ -1420,14 +1465,7 @@ function Get-CodexNewChatButtonPayload {
     const panelToggle = findVisibleButtonByLabel('Toggle bottom panel');
     if (!panelToggle) return false;
     if (!isToggleOpen(panelToggle)) panelToggle.click();
-
-    const retry = () => {
-      const nextButton = findVisibleCommitPushButton();
-      if (nextButton) nextButton.click();
-    };
-    window.setTimeout(retry, 0);
-    window.setTimeout(retry, 120);
-    window.setTimeout(retry, 400);
+    clickCommitPushButtonWhenReady();
     return true;
   }
 

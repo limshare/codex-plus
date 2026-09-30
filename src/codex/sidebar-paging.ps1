@@ -57,6 +57,16 @@ function Get-CodexSidebarPagingPayload {
   const THREAD_NEEDS_INPUT_ATTR = 'data-codex-plus-thread-needs-input';
   const THREAD_UPDATED_ATTR = 'data-codex-plus-thread-updated-ms';
   const THREAD_SOURCE_TEMPLATE_ATTR = 'data-codex-plus-thread-source-template-id';
+  const THREAD_PARENT_ATTR = 'data-codex-plus-thread-parent-id';
+  const THREAD_TREE_ROOT_ATTR = 'data-codex-plus-thread-tree-root-id';
+  const THREAD_TREE_DEPTH_ATTR = 'data-codex-plus-thread-tree-depth';
+  const THREAD_TREE_LAYOUT_ATTR = 'data-codex-plus-thread-tree-layout';
+  const THREAD_TREE_INDENT_ATTR = 'data-codex-plus-thread-tree-indent';
+  const THREAD_TREE_SLOT_ATTR = 'data-codex-plus-thread-tree-slot';
+  const THREAD_CHILDREN_TOGGLE_ATTR = 'data-codex-plus-thread-children-toggle';
+  const THREAD_CHILD_COUNT_ATTR = 'data-codex-plus-thread-child-count';
+  const THREAD_CHILDREN_EXPANDED_ATTR = 'data-codex-plus-thread-children-expanded';
+  const THREAD_CHILDREN_COLLAPSED_STORAGE_KEY = 'codexPlusSidebarThreadChildrenCollapsedV1';
   const THREADS_HEADER_ATTR = 'data-codex-plus-sidebar-threads-header';
   const THREADS_CONTAINER_ATTR = 'data-codex-plus-sidebar-threads-container';
   const THREADS_HEADER_ACTIONS_ATTR = 'data-codex-plus-sidebar-threads-actions';
@@ -87,6 +97,8 @@ function Get-CodexSidebarPagingPayload {
     updatedAt: 0
   };
   const nativeThreadTitleCache = new Map();
+  const threadHistoryRelationCache = new WeakMap();
+  const threadTreeLayoutStyleCache = new WeakMap();
   let liveCatalogScope = null;
   let liveCatalogStateBinding = null;
   let liveCatalogCache = null;
@@ -107,6 +119,8 @@ function Get-CodexSidebarPagingPayload {
   const nativeThreadUnreadStateCache = new Set();
   let cachedTaskbarUnreadThreadIds = new Set();
   let taskbarBadgeUpdateScheduled = false;
+  let immediateComposerWorkingThreadId = '';
+  const composerIdleThreadIds = new Set();
 
   function getTaskbarUnreadThreadIds() {
     // `getRecentThreadEntries` already reconciles the live catalog with the
@@ -223,8 +237,13 @@ function Get-CodexSidebarPagingPayload {
 
   function getTaskbarNeedsInputThreadIds() {
     const needsInputThreadIds = new Set();
+    // Refresh dirty runtime-status bindings before counting. The taskbar report
+    // reads this list before working diagnostics refresh the same catalog, so
+    // relying on the cached catalog here can re-report a question that was
+    // already answered and suppress the clear transition.
+    const catalog = getLiveSidebarCatalog(true);
     // Include unmounted/paged-out tasks as well as the rendered sidebar rows.
-    for (const record of (liveCatalogCache?.records?.values?.() || [])) {
+    for (const record of (catalog?.records?.values?.() || liveCatalogCache?.records?.values?.() || [])) {
       if (isNeedsInputStatus(record.threadRuntimeStatus)) {
         const id = normalizeThreadId(record.id);
         if (id) needsInputThreadIds.add(id);
@@ -255,6 +274,8 @@ function Get-CodexSidebarPagingPayload {
 
   function getTaskbarWorkingDiagnostics() {
     const threadIds = getWorkingThreadIds();
+    const immediateThreadId = normalizeThreadId(immediateComposerWorkingThreadId);
+    if (immediateThreadId) threadIds.add(immediateThreadId);
     const catalog = getLiveSidebarCatalog(true);
     const manager = getThreadHydrationManager(catalog?.scope || getAppScopeFromSidebar());
     // The catalog candidates are collected from Codex's store, not from the
@@ -294,11 +315,21 @@ function Get-CodexSidebarPagingPayload {
       }
       const known = executionKnown || streamingKnown;
       const runtimeWorking = threadIds.has(threadId);
-      const working = executionKnown
-        ? executionState.inProgress === true
-        : streamingKnown
-          ? isStreaming === true
-          : runtimeWorking;
+      // The composer reports response-in-progress before the catalog and
+      // execution manager finish reconciling the submitted turn. Treat that
+      // immediate UI signal as authoritative for its own active thread. Its
+      // definitive idle state also suppresses stale `active`/`loading` entries
+      // that would otherwise keep the taskbar processing icon on.
+      const composerWorking = threadId === immediateThreadId;
+      const working = composerWorking
+        ? true
+        : composerIdleThreadIds.has(threadId)
+          ? false
+          : executionKnown
+            ? executionState.inProgress === true
+            : streamingKnown
+              ? isStreaming === true
+              : runtimeWorking;
       if (working) workingCount++;
       const liveRecord = getLiveThreadRecordById(catalog, threadId);
       const liveStatus = getLiveThreadStatus(liveRecord);
@@ -309,6 +340,7 @@ function Get-CodexSidebarPagingPayload {
           effective_working: working,
           execution_in_progress: executionKnown ? executionState.inProgress : null,
           streaming: streamingKnown ? isStreaming : null,
+          composer_idle: composerIdleThreadIds.has(threadId),
           runtime_status_type: typeof liveStatus?.type === 'string' ? liveStatus.type : null,
           native_marker: domWorkingIds.includes(threadId)
         });
@@ -390,6 +422,27 @@ function Get-CodexSidebarPagingPayload {
       unread_count: unreadCount
     });
     window.dispatchEvent(new CustomEvent('codex-plus-taskbar-state', { detail: state }));
+  }
+  function handleImmediateComposerWorkingState(event) {
+    const detail = event?.detail || {};
+    const threadId = normalizeThreadId(detail.threadId);
+    if (!threadId) return;
+    if (detail.working === true) {
+      immediateComposerWorkingThreadId = threadId;
+      composerIdleThreadIds.delete(threadId);
+    } else {
+      immediateComposerWorkingThreadId = '';
+      if (detail.authoritative === true) {
+        composerIdleThreadIds.delete(threadId);
+        composerIdleThreadIds.add(threadId);
+        if (composerIdleThreadIds.size > 500) {
+          composerIdleThreadIds.delete(composerIdleThreadIds.values().next().value);
+        }
+      }
+    }
+    // Update synthetic Recents immediately; it may be the only mounted row
+    // for a thread whose native project section is collapsed.
+    syncSyntheticThreadActiveState();
   }
   const nativeThreadWorkingCache = new Set();
   const projectClosedSuppressedThreadIds = new Set();
@@ -637,6 +690,24 @@ function Get-CodexSidebarPagingPayload {
     return Array.from(scopeDoc.querySelectorAll(SECTION_SELECTOR)).find((title) => textOf(title) === label) || null;
   }
 
+  function getNativeRecentsSectionShell(scopeDoc) {
+    const syntheticSectionSelector = '[' + SYNTHETIC_SECTION_ATTR + ']';
+    const nativeSection = Array.from(scopeDoc.querySelectorAll('[data-app-action-sidebar-section]')).find((section) => {
+      if (section.closest(syntheticSectionSelector)) return false;
+      const heading = normalizeText(section.getAttribute('data-app-action-sidebar-section-heading'));
+      return heading === 'Recents' || heading === 'Recents by Codex';
+    });
+    if (nativeSection) return nativeSection;
+
+    const nativeTitle = Array.from(scopeDoc.querySelectorAll(SECTION_SELECTOR)).find((title) => {
+      if (title.closest(syntheticSectionSelector)) return false;
+      const label = textOf(title);
+      return label === 'Recents' || label === 'Recents by Codex';
+    });
+    const shell = getSectionShellFromTitle(nativeTitle);
+    return shell && !shell.closest(syntheticSectionSelector) ? shell : null;
+  }
+
   function renameNativeRecentsHeading() {
     const syntheticSectionSelector = '[' + SYNTHETIC_SECTION_ATTR + ']';
     const nativeRecentsLabels = new Set(['Recents', 'Recents by Codex']);
@@ -805,6 +876,155 @@ function Get-CodexSidebarPagingPayload {
     return String(value || '').trim().toLowerCase().replace(/^(?:local|remote):/, '');
   }
 
+  function normalizeThreadRelationId(value) {
+    const raw = String(value || '').trim();
+    const match = raw.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+    return normalizeThreadId(match ? match[0] : raw);
+  }
+
+  function addThreadRelationId(target, value, currentThreadId) {
+    const candidate = typeof value === 'object' && value !== null
+      ? value.id || value.threadId || value.conversationId
+      : value;
+    const threadId = normalizeThreadRelationId(candidate);
+    if (threadId && threadId !== normalizeThreadRelationId(currentThreadId)) {
+      target.add(threadId);
+    }
+  }
+
+  function getThreadHistoryRelations(turnHistory, currentThreadId) {
+    if (!turnHistory || typeof turnHistory !== 'object') {
+      return { parentThreadId: '', createdThreadIds: [] };
+    }
+
+    const generation = turnHistory.history?.generation ?? null;
+    const cached = threadHistoryRelationCache.get(turnHistory);
+    if (cached && cached.generation === generation) return cached.relations;
+
+    const parentIds = new Set();
+    const createdThreadIds = new Set();
+    const root = turnHistory.history?.entitiesByKey || turnHistory.history || turnHistory;
+    const stack = [{ value: root, key: '' }];
+    const seen = new WeakSet();
+    let visited = 0;
+
+    const addParentId = (value) => addThreadRelationId(parentIds, value, currentThreadId);
+    const addCreatedThreadIdsFromFinalAnswer = (text) => {
+      let insideCodeFence = false;
+      let codeFenceMarker = '';
+      let codeFenceLength = 0;
+      for (const line of String(text || '').split(/\r?\n/)) {
+        const fence = line.match(/^\s*(`{3,}|~{3,})/);
+        if (fence) {
+          const marker = fence[1][0];
+          if (!insideCodeFence) {
+            insideCodeFence = true;
+            codeFenceMarker = marker;
+            codeFenceLength = fence[1].length;
+          } else if (marker === codeFenceMarker && fence[1].length >= codeFenceLength) {
+            insideCodeFence = false;
+            codeFenceMarker = '';
+            codeFenceLength = 0;
+          }
+          continue;
+        }
+        if (insideCodeFence) continue;
+
+        // Codex emits a standalone directive in the final answer after a
+        // successful create_thread call. Ignore quoted prose and code samples
+        // elsewhere in history so they cannot create false parent-child links.
+        const createdThread = line.match(/^\s*::created-thread\{\s*(?:threadId|clientThreadId)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s}]+))\s*\}\s*$/);
+        if (createdThread) {
+          addThreadRelationId(
+            createdThreadIds,
+            createdThread[1] || createdThread[2] || createdThread[3],
+            currentThreadId
+          );
+        }
+      }
+    };
+    const scanText = (value) => {
+      if (typeof value !== 'string') return;
+
+      const sourceTagPattern = /<(?:source_thread_id|parent_thread_id)\b[^>]*>\s*([^<\s]+)\s*<\/(?:source_thread_id|parent_thread_id)\s*>/gi;
+      for (const match of value.matchAll(sourceTagPattern)) addParentId(match[1]);
+
+      const sourceJsonPattern = /["'](?:source_thread_id|sourceThreadId|parent_thread_id|parentThreadId)["']\s*:\s*["']([^"']+)["']/gi;
+      for (const match of value.matchAll(sourceJsonPattern)) addParentId(match[1]);
+
+      // Do not infer relations from arbitrary message text: a
+      // `::created-thread` marker can be quoted. Standalone final-answer
+      // directives are handled separately above.
+    };
+
+    while (stack.length > 0 && visited < 50000) {
+      const current = stack.pop();
+      const value = current?.value;
+      visited += 1;
+      if (typeof value === 'string') {
+        scanText(value);
+        continue;
+      }
+      if (!value || typeof value !== 'object' || seen.has(value)) continue;
+      seen.add(value);
+
+      const itemType = String(value.type || '').toLowerCase();
+      const itemPhase = String(value.phase || '').toLowerCase().replace(/[\s-]+/g, '_');
+      if (
+        (itemType === 'agentmessage' || itemType === 'assistantmessage')
+        && (itemPhase === 'final_answer' || itemPhase === 'final')
+        && typeof value.text === 'string'
+      ) {
+        addCreatedThreadIdsFromFinalAnswer(value.text);
+      }
+
+      if (value instanceof Map) {
+        for (const [key, child] of value.entries()) {
+          stack.push({ value: child, key: String(key || '') });
+        }
+        continue;
+      }
+
+      for (const [key, child] of Object.entries(value)) {
+        const normalizedKey = String(key).replace(/[-_]/g, '').toLowerCase();
+        if (normalizedKey === 'sourcethreadid' || normalizedKey === 'parentthreadid') {
+          addParentId(child);
+        }
+        stack.push({ value: child, key });
+      }
+    }
+
+    const relations = {
+      parentThreadId: Array.from(parentIds)[0] || '',
+      createdThreadIds: Array.from(createdThreadIds)
+    };
+    threadHistoryRelationCache.set(turnHistory, { generation, relations });
+    return relations;
+  }
+
+  function getThreadRecordRelations(task, conversation) {
+    const currentThreadId = normalizeThreadRelationId(conversation?.id || conversation?.conversationId);
+    const directParentId = normalizeThreadRelationId(
+      conversation?.parentThreadId
+      || conversation?.parent_thread_id
+      || conversation?.sourceThreadId
+      || conversation?.source_thread_id
+      || conversation?.parentThread?.id
+      || task?.parentThreadId
+      || task?.parent_thread_id
+      || task?.sourceThreadId
+      || task?.source_thread_id
+      || task?.parentThread?.id
+      || conversation?.forkedFromId
+      || task?.forkedFromId
+    );
+    const historyRelations = getThreadHistoryRelations(conversation?.turnHistory || task?.turnHistory, currentThreadId);
+    return {
+      parentThreadId: directParentId || historyRelations.parentThreadId,
+      createdThreadIds: historyRelations.createdThreadIds
+    };
+  }
+
   function getProjectIdForRow(row) {
     if (!row) return '';
     return getReconciliationRowValue('projectIdForRow', row, () => {
@@ -961,6 +1181,8 @@ function Get-CodexSidebarPagingPayload {
         nativeThreadWorkingCache.delete(threadId);
       }
     }
+    const immediateThreadId = normalizeThreadId(immediateComposerWorkingThreadId);
+    if (immediateThreadId) workingThreadIds.add(immediateThreadId);
     return workingThreadIds;
   }
 
@@ -1470,6 +1692,11 @@ function Get-CodexSidebarPagingPayload {
     if (!key) return;
 
     const previous = records.get(key) || {};
+    const relations = getThreadRecordRelations(task, conversation);
+    const createdThreadIds = new Set([
+      ...(Array.isArray(previous.createdThreadIds) ? previous.createdThreadIds : []),
+      ...relations.createdThreadIds
+    ].map(normalizeThreadRelationId).filter(Boolean));
     const nextStatus = conversation.threadRuntimeStatus || conversation.statusState || null;
     const previousStatus = previous.threadRuntimeStatus || null;
     const nextStatusKnown = Boolean(nextStatus && typeof nextStatus.type === 'string');
@@ -1529,8 +1756,11 @@ function Get-CodexSidebarPagingPayload {
       ...previous,
       key,
       id: String(conversationId),
+      parentThreadId: relations.parentThreadId || previous.parentThreadId || '',
+      createdThreadIds: Array.from(createdThreadIds),
       title: normalizeText(conversation.title) || previous.title || '',
       cwd: normalizeText(conversation.cwd) || previous.cwd || '',
+      gitInfo: conversation.gitInfo || previous.gitInfo || null,
       updatedAt: nextUpdatedAt,
       recencyAt: nextRecencyAt,
       createdAt: nextCreatedAt === Number.MAX_SAFE_INTEGER ? (conversation.createdAt || previous.createdAt || 0) : nextCreatedAt,
@@ -1783,6 +2013,24 @@ function Get-CodexSidebarPagingPayload {
       hasUnreadTurn: attentionState === 'unread',
       unreadCount: attentionState === 'unread' ? Math.max(1, Number(record?.unreadCount || 0)) : 0
     };
+  }
+
+  function getLiveThreadBranchById(threadId) {
+    const catalog = getLiveSidebarCatalog();
+    const normalizedThreadId = normalizeThreadId(threadId);
+    if (!catalog || !normalizedThreadId) return '';
+
+    const record = getLiveThreadRecordById(catalog, normalizedThreadId);
+    const recordBranch = normalizeText(
+      record?.branch || record?.branchName || record?.gitBranch || record?.gitInfo?.branch
+    );
+    if (recordBranch) return recordBranch;
+
+    const match = Array.from(catalog.records?.entries?.() || []).find(([, candidate]) => {
+      return normalizeThreadId(candidate?.id) === normalizedThreadId;
+    });
+    const projectGroup = match ? getProjectGroupForThreadKey(catalog, match[0]) : null;
+    return normalizeText(projectGroup?.branch || projectGroup?.branchName);
   }
 
   function getLiveThreadTimestampMsById(catalog, threadId) {
@@ -4655,6 +4903,21 @@ function Get-CodexSidebarPagingPayload {
         event.stopPropagation();
         event.stopImmediatePropagation();
       };
+      const childrenToggle = event.target?.closest?.('[' + THREAD_CHILDREN_TOGGLE_ATTR + ']');
+      if (childrenToggle && row.contains(childrenToggle)) {
+        stopSyntheticEvent();
+        const pointerActivationKey = '__codexPlusThreadChildrenToggleAt';
+        const lastPointerActivationAt = Number(childrenToggle[pointerActivationKey] || 0);
+        if (event.type === 'click' && lastPointerActivationAt > 0 && performance.now() - lastPointerActivationAt < 500) {
+          childrenToggle[pointerActivationKey] = 0;
+          return;
+        }
+        if (event.type === 'pointerup') {
+          childrenToggle[pointerActivationKey] = performance.now();
+        }
+        toggleRecentThreadChildren(row);
+        return;
+      }
       stopSyntheticEvent();
       // A real pointer activation emits both pointerup and click. The first
       // event starts direct navigation and marks the row pending; the second
@@ -4745,6 +5008,46 @@ function Get-CodexSidebarPagingPayload {
       }
     }
     return nativeThreadTitleCache;
+  }
+
+  function getReactThreadSummaryForRow(row) {
+    const threadId = normalizeThreadId(getThreadIdForRow(row));
+    if (!threadId) return null;
+
+    const visited = new Set();
+    for (const fiber of getReactFiberCandidates(row)) {
+      let currentFiber = fiber;
+      let fiberDepth = 0;
+      while (currentFiber && fiberDepth < 80 && !visited.has(currentFiber)) {
+        visited.add(currentFiber);
+        const props = currentFiber.memoizedProps;
+        const summary = props?.threadSummary || props?.conversationSummary || null;
+        const summaryThreadId = normalizeThreadId(
+          summary?.conversationId || summary?.id || summary?.threadId
+        );
+        if (summary && summaryThreadId === threadId) {
+          return {
+            summary,
+            projectId: normalizeText(
+              props.hoverCardProjectId
+              || props.projectId
+              || summary.projectId
+              || summary.project?.id
+            ),
+            projectTitle: normalizeText(
+              props.hoverCardProjectLabel
+              || props.projectLabel
+              || summary.projectName
+              || summary.project?.name
+            ),
+            isProjectless: props.isProjectlessHoverCard === true
+          };
+        }
+        currentFiber = currentFiber.return;
+        fiberDepth += 1;
+      }
+    }
+    return null;
   }
 
   function getNativePinnedThreadIds() {
@@ -5408,7 +5711,7 @@ function Get-CodexSidebarPagingPayload {
   function setVisible(row, visible) {
     const nextHidden = !visible;
     const nextAriaHidden = visible ? 'false' : 'true';
-    const nextDisplay = visible ? '' : 'none';
+    const nextDisplay = visible ? (row.hasAttribute(THREAD_TREE_LAYOUT_ATTR) ? 'flex' : '') : 'none';
     const nextVisibility = visible ? '' : 'hidden';
     const nextPointerEvents = visible ? '' : 'none';
     if (row.hidden !== nextHidden) {
@@ -5780,6 +6083,114 @@ function Get-CodexSidebarPagingPayload {
     return row;
   }
 
+  function syncSyntheticThreadTreeLayout(row, entry) {
+    if (!row) return;
+    const action = Array.from(row.querySelectorAll('[role="button"]'))
+      .find((candidate) => !candidate.hasAttribute(THREAD_CHILDREN_TOGGLE_ATTR));
+    const depth = Math.max(0, Math.min(12, Number(entry?.depth) || 0));
+    const childCount = Math.max(0, Number(entry?.childCount) || 0);
+    const needsTreeLayout = depth > 0 || childCount > 0;
+    let indent = row.querySelector('[' + THREAD_TREE_INDENT_ATTR + ']');
+    let slot = row.querySelector('[' + THREAD_TREE_SLOT_ATTR + ']');
+
+    if (!needsTreeLayout || !action?.parentElement) {
+      indent?.remove();
+      slot?.remove();
+      const previous = threadTreeLayoutStyleCache.get(row);
+      if (previous) {
+        previous.container.style.display = previous.containerDisplay;
+        previous.container.style.alignItems = previous.containerAlignItems;
+        previous.container.style.minWidth = previous.containerMinWidth;
+        previous.container.style.width = previous.containerWidth;
+        previous.container.style.position = previous.containerPosition;
+        previous.action.style.flex = previous.actionFlex;
+        previous.action.style.minWidth = previous.actionMinWidth;
+        threadTreeLayoutStyleCache.delete(row);
+      }
+      row.removeAttribute(THREAD_TREE_LAYOUT_ATTR);
+      return;
+    }
+
+    const container = action.parentElement;
+    if (!threadTreeLayoutStyleCache.has(row)) {
+      threadTreeLayoutStyleCache.set(row, {
+        container,
+        containerDisplay: container.style.display,
+        containerAlignItems: container.style.alignItems,
+        containerMinWidth: container.style.minWidth,
+        containerWidth: container.style.width,
+        containerPosition: container.style.position,
+        action,
+        actionFlex: action.style.flex,
+        actionMinWidth: action.style.minWidth
+      });
+    }
+    row.setAttribute(THREAD_TREE_LAYOUT_ATTR, 'true');
+    container.style.display = 'flex';
+    container.style.alignItems = 'center';
+    container.style.minWidth = '0';
+    container.style.width = '100%';
+    container.style.position = 'relative';
+    action.style.flex = '1 1 0%';
+    action.style.minWidth = '0';
+
+    if (depth > 0) {
+      if (!indent) {
+        indent = row.ownerDocument.createElement('span');
+        indent.setAttribute(THREAD_TREE_INDENT_ATTR, 'true');
+        indent.setAttribute('aria-hidden', 'true');
+      }
+      const indentWidth = String(depth * 12) + 'px';
+      indent.style.flex = '0 0 ' + indentWidth;
+      indent.style.width = indentWidth;
+      container.insertBefore(indent, action);
+    } else {
+      indent?.remove();
+    }
+
+    if (childCount > 0 || depth > 0) {
+      if (!slot) {
+        slot = row.ownerDocument.createElement('span');
+        slot.setAttribute(THREAD_TREE_SLOT_ATTR, 'true');
+      }
+      const markerOffset = String(depth * 12) + 'px';
+      slot.style.cssText = 'display:flex;position:absolute;left:' + markerOffset + ';top:50%;transform:translateY(-50%);z-index:1;width:16px;height:24px;align-items:center;justify-content:center;';
+      let control = slot.querySelector('[' + THREAD_CHILDREN_TOGGLE_ATTR + ']');
+      if (childCount > 0) {
+        if (!control) {
+          slot.textContent = '';
+          control = row.ownerDocument.createElement('button');
+          control.type = 'button';
+          control.setAttribute(THREAD_CHILDREN_TOGGLE_ATTR, 'true');
+          control.className = 'flex size-4 shrink-0 items-center justify-center rounded hover:bg-token-list-hover-background focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring';
+          control.style.cssText = 'display:flex;flex:0 0 16px;width:16px;height:16px;align-items:center;justify-content:center;padding:0;border:0;border-radius:4px;background:transparent;color:inherit;font-size:14px;line-height:1;cursor:pointer;';
+          slot.appendChild(control);
+        }
+        const expanded = entry?.childrenExpanded === true;
+        const noun = childCount === 1 ? 'child thread' : 'child threads';
+        const label = (expanded ? 'Collapse ' : 'Expand ') + childCount + ' ' + noun;
+        // Escape Unicode in the PowerShell payload source so legacy Windows
+        // PowerShell code-page decoding cannot turn these glyphs into mojibake.
+        control.textContent = expanded ? '\u2304' : '\u203A';
+        control.setAttribute('aria-label', label);
+        control.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        control.title = label;
+        slot.style.pointerEvents = 'auto';
+        slot.removeAttribute('aria-hidden');
+      } else {
+        control?.remove();
+        slot.textContent = '\u2022';
+        slot.style.fontSize = '12px';
+        slot.style.lineHeight = '1';
+        slot.style.pointerEvents = 'none';
+        slot.setAttribute('aria-hidden', 'true');
+      }
+      container.insertBefore(slot, action);
+    } else {
+      slot?.remove();
+    }
+  }
+
   function syncSyntheticThreadRows(listElement, threadRows) {
     if (!listElement) return;
 
@@ -5809,6 +6220,17 @@ function Get-CodexSidebarPagingPayload {
       if (threadId) {
         row.setAttribute('data-app-action-sidebar-thread-id', threadId);
       }
+      const parentThreadId = normalizeThreadRelationId(entry.parentThreadId);
+      if (parentThreadId) {
+        row.setAttribute(THREAD_PARENT_ATTR, parentThreadId);
+      } else {
+        row.removeAttribute(THREAD_PARENT_ATTR);
+      }
+      row.setAttribute(THREAD_TREE_ROOT_ATTR, normalizeThreadId(entry.rootId) || threadId);
+      row.setAttribute(THREAD_TREE_DEPTH_ATTR, String(Math.max(0, Number(entry.depth) || 0)));
+      row.setAttribute(THREAD_CHILD_COUNT_ATTR, String(Math.max(0, Number(entry.childCount) || 0)));
+      row.setAttribute(THREAD_CHILDREN_EXPANDED_ATTR, entry.childrenExpanded ? 'true' : 'false');
+      syncSyntheticThreadTreeLayout(row, entry);
       applySyntheticThreadIndent(row);
       removeSyntheticNativeStatusIcons(row);
       removeSyntheticThreadActions(row);
@@ -5837,20 +6259,332 @@ function Get-CodexSidebarPagingPayload {
     }
 
     const currentRows = getSidebarRows(listElement);
-    orderedRows.sort((left, right) => {
-      return Number(right.getAttribute(THREAD_UPDATED_ATTR) || 0) - Number(left.getAttribute(THREAD_UPDATED_ATTR) || 0);
-    });
     const sameOrder = currentRows.length === orderedRows.length && currentRows.every((row, index) => row === orderedRows[index]);
     if (!sameOrder) {
       listElement.replaceChildren(...orderedRows);
     }
   }
 
+  function getRecentThreadParentMap(records) {
+    const recordsById = new Map();
+    for (const record of records?.values?.() || []) {
+      const id = normalizeThreadId(record?.id);
+      if (!id) continue;
+      const existing = recordsById.get(id) || { id, createdThreadIds: [] };
+      const createdThreadIds = new Set([
+        ...(Array.isArray(existing.createdThreadIds) ? existing.createdThreadIds : []),
+        ...(Array.isArray(record.createdThreadIds) ? record.createdThreadIds : [])
+      ].map(normalizeThreadRelationId).filter(Boolean));
+      recordsById.set(id, {
+        ...existing,
+        ...record,
+        id,
+        parentThreadId: normalizeThreadRelationId(record.parentThreadId) || existing.parentThreadId || '',
+        createdThreadIds: Array.from(createdThreadIds)
+      });
+    }
+
+    const parentByChildId = new Map();
+    for (const record of recordsById.values()) {
+      const parentId = normalizeThreadRelationId(record.parentThreadId);
+      if (parentId && parentId !== record.id) {
+        parentByChildId.set(record.id, parentId);
+      }
+    }
+    for (const record of recordsById.values()) {
+      for (const childId of record.createdThreadIds || []) {
+        const normalizedChildId = normalizeThreadRelationId(childId);
+        if (
+          normalizedChildId
+          && normalizedChildId !== record.id
+          && recordsById.has(normalizedChildId)
+          && !parentByChildId.has(normalizedChildId)
+        ) {
+          parentByChildId.set(normalizedChildId, record.id);
+        }
+      }
+    }
+    return parentByChildId;
+  }
+
+  function readCollapsedRecentThreadIds() {
+    try {
+      const parsed = JSON.parse(window.localStorage.getItem(THREAD_CHILDREN_COLLAPSED_STORAGE_KEY) || '[]');
+      return new Set((Array.isArray(parsed) ? parsed : []).map(normalizeThreadRelationId).filter(Boolean));
+    } catch {
+      return new Set();
+    }
+  }
+
+  function saveCollapsedRecentThreadIds(threadIds) {
+    try {
+      window.localStorage.setItem(
+        THREAD_CHILDREN_COLLAPSED_STORAGE_KEY,
+        JSON.stringify(Array.from(threadIds).map(normalizeThreadRelationId).filter(Boolean).sort())
+      );
+    } catch {
+    }
+  }
+
+  function toggleRecentThreadChildren(row) {
+    const threadId = normalizeThreadRelationId(
+      row?.getAttribute('data-codex-plus-thread-id') || getThreadIdForRow(row)
+    );
+    if (!threadId) return;
+    const collapsedThreadIds = readCollapsedRecentThreadIds();
+    if (collapsedThreadIds.has(threadId)) {
+      collapsedThreadIds.delete(threadId);
+    } else {
+      collapsedThreadIds.add(threadId);
+    }
+    saveCollapsedRecentThreadIds(collapsedThreadIds);
+    requestSidebarRefresh();
+  }
+
+  function flattenRecentThreadEntries(entries, collapsedThreadIds) {
+    const entriesById = new Map();
+    for (const entry of entries || []) {
+      const id = normalizeThreadId(entry?.id);
+      if (id && !entriesById.has(id)) entriesById.set(id, entry);
+    }
+
+    const parentById = new Map();
+    for (const entry of entriesById.values()) {
+      const id = normalizeThreadId(entry.id);
+      const parentId = normalizeThreadId(entry.parentThreadId);
+      if (parentId && parentId !== id && entriesById.has(parentId)) {
+        parentById.set(id, parentId);
+      }
+    }
+
+    // Break malformed/cyclic metadata deterministically so one bad link cannot
+    // hide an entire Recents branch.
+    for (const [id, initialParentId] of Array.from(parentById.entries())) {
+      const seen = new Set([id]);
+      let currentId = initialParentId;
+      while (currentId && parentById.has(currentId)) {
+        if (seen.has(currentId)) {
+          parentById.delete(id);
+          break;
+        }
+        seen.add(currentId);
+        currentId = parentById.get(currentId);
+      }
+    }
+
+    const childrenById = new Map();
+    for (const [childId, parentId] of parentById.entries()) {
+      const children = childrenById.get(parentId) || [];
+      children.push(entriesById.get(childId));
+      childrenById.set(parentId, children);
+    }
+    const compareRecentEntries = (left, right) => {
+      return Number(right.lastModifiedMs || 0) - Number(left.lastModifiedMs || 0)
+        || String(left.title || '').localeCompare(String(right.title || ''));
+    };
+    for (const children of childrenById.values()) children.sort(compareRecentEntries);
+
+    const subtreeTimestampCache = new Map();
+    const getSubtreeTimestamp = (entry, path = new Set()) => {
+      const id = normalizeThreadId(entry?.id);
+      if (!id || path.has(id)) return Number(entry?.lastModifiedMs || 0);
+      if (subtreeTimestampCache.has(id)) return subtreeTimestampCache.get(id);
+      const nextPath = new Set(path);
+      nextPath.add(id);
+      let latest = Number(entry.lastModifiedMs || 0);
+      for (const child of childrenById.get(id) || []) {
+        latest = Math.max(latest, getSubtreeTimestamp(child, nextPath));
+      }
+      subtreeTimestampCache.set(id, latest);
+      return latest;
+    };
+
+    const roots = Array.from(entriesById.values())
+      .filter((entry) => !parentById.has(normalizeThreadId(entry.id)))
+      .sort((left, right) => getSubtreeTimestamp(right) - getSubtreeTimestamp(left) || compareRecentEntries(left, right));
+    const flattened = [];
+    const visited = new Set();
+    const markDescendantsVisited = (parentId) => {
+      const pending = [...(childrenById.get(parentId) || [])];
+      while (pending.length > 0) {
+        const descendant = pending.pop();
+        const descendantId = normalizeThreadId(descendant?.id);
+        if (!descendantId || visited.has(descendantId)) continue;
+        visited.add(descendantId);
+        pending.push(...(childrenById.get(descendantId) || []));
+      }
+    };
+    const visit = (entry, depth, rootId) => {
+      const id = normalizeThreadId(entry?.id);
+      if (!id || visited.has(id)) return;
+      visited.add(id);
+      const children = childrenById.get(id) || [];
+      const collapsed = children.length > 0 && collapsedThreadIds?.has(id);
+      flattened.push({
+        ...entry,
+        parentThreadId: parentById.get(id) || '',
+        depth,
+        rootId,
+        childCount: children.length,
+        childrenExpanded: children.length > 0 && !collapsed
+      });
+      // Descendants of a collapsed branch are intentionally omitted. Mark
+      // them visited too, or the fallback pass below will incorrectly add
+      // them back as separate Recents roots.
+      if (collapsed) {
+        markDescendantsVisited(id);
+        return;
+      }
+      for (const child of children) visit(child, depth + 1, rootId);
+    };
+
+    for (const root of roots) visit(root, 0, normalizeThreadId(root.id));
+    for (const entry of Array.from(entriesById.values()).sort(compareRecentEntries)) {
+      if (!visited.has(normalizeThreadId(entry.id))) {
+        visit(entry, 0, normalizeThreadId(entry.id));
+      }
+    }
+    return flattened;
+  }
+
+  function getNativeRecentThreadEntries(catalog) {
+    const nativeRecentsShell = getNativeRecentsSectionShell(document);
+    const nativeRecentsList = nativeRecentsShell?.querySelector('[role="list"]') || null;
+    if (!nativeRecentsList) return [];
+
+    const projectTitleMap = getProjectTitleMap();
+    const nativeThreadTitleMap = getNativeThreadTitleMap();
+    const nativePinnedThreadIds = getNativePinnedThreadIds();
+    const entriesByThreadId = new Map();
+    const projectGroupByThreadId = new Map();
+    for (const group of catalog?.projectGroups || []) {
+      for (const threadKey of Array.isArray(group?.threadKeys) ? group.threadKeys : []) {
+        const threadId = normalizeThreadId(threadKey);
+        if (threadId && !projectGroupByThreadId.has(threadId)) {
+          projectGroupByThreadId.set(threadId, group);
+        }
+      }
+    }
+
+    for (const row of getSidebarRows(nativeRecentsList)) {
+      const id = normalizeThreadId(getThreadIdForRow(row));
+      if (!id || nativePinnedThreadIds.has(id)) continue;
+
+      const reactInfo = getReactThreadSummaryForRow(row);
+      const summary = reactInfo?.summary || null;
+      const liveRecord = getLiveThreadRecordById(catalog, id);
+      const projectGroup = projectGroupByThreadId.get(id) || null;
+      const cwd = normalizeProjectId(liveRecord?.cwd || summary?.cwd);
+      const projectId = normalizeText(
+        projectGroup?.projectId
+        || reactInfo?.projectId
+        || summary?.projectId
+        || summary?.project?.id
+      );
+      const projectTitle = normalizeText(
+        getProjectTitleFromGroup(projectGroup)
+        || reactInfo?.projectTitle
+        || summary?.projectName
+        || summary?.project?.name
+        || projectTitleMap.get(projectId)
+        || projectTitleMap.get(cwd)
+      );
+      const kind = projectGroup || (projectId && !reactInfo?.isProjectless) ? 'project' : 'task';
+      if (
+        projectWindowContext
+        && (
+          kind !== 'project'
+          || ![
+            projectId,
+            cwd,
+            projectTitle
+          ].some((value) => normalizeProjectId(value) === normalizeProjectId(projectWindowContext.id)
+            || normalizeText(value).toLowerCase() === normalizeText(projectWindowContext.name).toLowerCase())
+        )
+      ) continue;
+
+      const title = normalizeText(
+        liveRecord?.title
+        || summary?.title
+        || nativeThreadTitleMap.get(id)
+        || getThreadBaseLabel(row)
+        || getThreadTitleForRow(row)
+      );
+      if (!title) continue;
+
+      const summaryRecencyMs = toTimestampMs(summary?.recencyAt);
+      const lastModifiedMs = Math.max(
+        liveRecord ? getLiveThreadTimestampMs(liveRecord, catalog) : 0,
+        summaryRecencyMs || toTimestampMs(summary?.updatedAt),
+        parseThreadTimestampMs(id)
+      );
+      if (lastModifiedMs <= 0) continue;
+
+      const attentionState = catalog?.state?.threadAttentionStateByKey?.get?.(liveRecord?.key);
+      const nativeUnread = getNativeThreadUnreadState(row);
+      const unread = attentionState === 'unread'
+        || (attentionState === undefined && (
+          liveRecord?.hasUnreadTurn === true
+          || Number(liveRecord?.unreadCount || 0) > 0
+          || summary?.hasUnreadTurn === true
+          || nativeUnread === true
+        ));
+      const entry = {
+        id,
+        title,
+        displayTitle: title,
+        cwd,
+        projectTitle,
+        projectId,
+        branch: normalizeText(
+          liveRecord?.branch
+          || liveRecord?.branchName
+          || liveRecord?.gitBranch
+          || liveRecord?.gitInfo?.branch
+          || summary?.gitInfo?.branch
+          || projectGroup?.branch
+          || projectGroup?.branchName
+        ),
+        parentThreadId: normalizeThreadRelationId(
+          liveRecord?.parentThreadId
+          || summary?.parentThreadId
+          || summary?.forkedFromId
+        ),
+        needsInput: isNeedsInputStatus(liveRecord?.threadRuntimeStatus || summary?.threadRuntimeStatus)
+          || isNeedsInputStatus(getReactThreadStatusState(row))
+          || hasNeedsInputMarker(row),
+        unread,
+        kind,
+        lastModifiedMs,
+        sourceListLabel: 'Tasks',
+        sourceRowText: title
+      };
+      const existing = entriesByThreadId.get(id);
+      if (!existing || entry.lastModifiedMs > existing.lastModifiedMs) {
+        entriesByThreadId.set(id, entry);
+      }
+    }
+
+    return Array.from(entriesByThreadId.values())
+      .sort((left, right) => right.lastModifiedMs - left.lastModifiedMs);
+  }
+
   function getRecentThreadEntries() {
     return getReconciliationValue('recentThreadEntries', () => {
     const catalog = getLiveSidebarCatalog();
-    if (!catalog) return [];
+    const nativeRecentEntries = getNativeRecentThreadEntries(catalog);
+    if (!catalog) {
+      cachedTaskbarUnreadThreadIds = new Set(
+        nativeRecentEntries
+          .filter((entry) => entry?.unread === true)
+          .map((entry) => normalizeThreadId(entry.id))
+          .filter(Boolean)
+      );
+      scheduleCodexTaskbarBadgeUpdate();
+      return nativeRecentEntries;
+    }
 
+    const parentThreadIdByChildId = getRecentThreadParentMap(catalog.records);
     const projectTitleMap = getProjectTitleMap();
     const nativeThreadTitleMap = getNativeThreadTitleMap();
     const nativeThreadRowsByThreadId = getNativeThreadRowsByThreadId();
@@ -5930,7 +6664,8 @@ function Get-CodexSidebarPagingPayload {
         cwd,
         projectTitle,
         projectId: normalizeText(projectGroup?.projectId),
-        branch: normalizeText(record.branch || record.branchName || record.gitBranch || projectGroup?.branch || projectGroup?.branchName),
+        branch: normalizeText(record.branch || record.branchName || record.gitBranch || record.gitInfo?.branch || projectGroup?.branch || projectGroup?.branchName),
+        parentThreadId: parentThreadIdByChildId.get(id) || '',
         needsInput,
         unread: isUnread,
         kind,
@@ -5946,6 +6681,27 @@ function Get-CodexSidebarPagingPayload {
       ) {
         entriesByThreadId.set(id, entry);
       }
+    }
+
+    for (const nativeEntry of nativeRecentEntries) {
+      const id = normalizeThreadId(nativeEntry.id);
+      if (!id) continue;
+      const existing = entriesByThreadId.get(id);
+      if (!existing) {
+        entriesByThreadId.set(id, nativeEntry);
+        continue;
+      }
+      entriesByThreadId.set(id, {
+        ...nativeEntry,
+        ...existing,
+        projectTitle: existing.projectTitle || nativeEntry.projectTitle,
+        projectId: existing.projectId || nativeEntry.projectId,
+        branch: existing.branch || nativeEntry.branch,
+        parentThreadId: existing.parentThreadId || nativeEntry.parentThreadId,
+        needsInput: existing.needsInput || nativeEntry.needsInput,
+        unread: existing.unread || nativeEntry.unread,
+        lastModifiedMs: Math.max(existing.lastModifiedMs, nativeEntry.lastModifiedMs)
+      });
     }
 
     const entries = Array.from(entriesByThreadId.values())
@@ -6002,9 +6758,11 @@ function Get-CodexSidebarPagingPayload {
       const threadId = normalizeThreadId(getThreadIdForRow(row) || row.getAttribute('data-codex-plus-thread-id'));
       if (threadId) existingRowsByThreadId.set(threadId, row);
     }
+    const collapsedThreadIds = readCollapsedRecentThreadIds();
+    const hierarchicalEntries = flattenRecentThreadEntries(recentThreadEntries, collapsedThreadIds);
     const seen = new Set();
     const threadRows = [];
-    for (const entry of recentThreadEntries) {
+    for (const entry of hierarchicalEntries) {
       const signature = [entry.id || '', entry.cwd || '', entry.title, entry.kind].join('|').toLowerCase();
       if (seen.has(signature)) continue;
       seen.add(signature);
@@ -6023,6 +6781,15 @@ function Get-CodexSidebarPagingPayload {
       clone.setAttribute(THREAD_SOURCE_TEMPLATE_ATTR, sourceRow ? threadId : 'fallback');
       clone.setAttribute(THREAD_KIND_ATTR, entry.kind || 'task');
       clone.setAttribute(THREAD_NEEDS_INPUT_ATTR, entry.needsInput ? 'true' : 'false');
+      clone.setAttribute(THREAD_TREE_ROOT_ATTR, entry.rootId || entry.id);
+      clone.setAttribute(THREAD_TREE_DEPTH_ATTR, String(entry.depth || 0));
+      clone.setAttribute('data-codex-plus-thread-child-count', String(entry.childCount || 0));
+      clone.setAttribute('data-codex-plus-thread-children-expanded', entry.childrenExpanded ? 'true' : 'false');
+      if (entry.parentThreadId) {
+        clone.setAttribute(THREAD_PARENT_ATTR, entry.parentThreadId);
+      } else {
+        clone.removeAttribute(THREAD_PARENT_ATTR);
+      }
       if (entry.projectTitle) clone.setAttribute(THREAD_PROJECT_TITLE_ATTR, entry.projectTitle);
       if (entry.branch) clone.setAttribute(THREAD_BRANCH_ATTR, entry.branch);
       // Reapply the display label for existing synthetic rows too. Otherwise
@@ -6036,11 +6803,14 @@ function Get-CodexSidebarPagingPayload {
         row: clone,
         timestampMs: entry.lastModifiedMs,
         label,
-        needsInput: entry.needsInput === true
+        needsInput: entry.needsInput === true,
+        parentThreadId: entry.parentThreadId,
+        rootId: entry.rootId,
+        depth: entry.depth,
+        childCount: entry.childCount,
+        childrenExpanded: entry.childrenExpanded
       });
     }
-
-    threadRows.sort((left, right) => right.timestampMs - left.timestampMs);
 
     if (!shell) {
       shell = document.createElement('div');
@@ -6160,7 +6930,10 @@ function Get-CodexSidebarPagingPayload {
     const rows = getSidebarRows(sectionList);
     if (rows.length === 0) return;
 
-    sortSidebarRows(sectionList, rows, sectionKey === 'projects' ? 'projects' : 'threads');
+    const isSyntheticRecents = sectionKey === 'threads' && sectionList.hasAttribute(SYNTHETIC_LIST_ATTR);
+    if (!isSyntheticRecents) {
+      sortSidebarRows(sectionList, rows, sectionKey === 'projects' ? 'projects' : 'threads');
+    }
 
     for (const row of rows) {
       const timestampMs = getSidebarRowTimestampMs(row, sectionKey === 'projects' ? 'projects' : 'threads');
@@ -6178,32 +6951,69 @@ function Get-CodexSidebarPagingPayload {
     }
 
     let orderedRows = rows;
-    let effectiveVisibleCount = visibleCount;
-    if (sectionKey === 'threads' && sectionList.hasAttribute(SYNTHETIC_LIST_ATTR)) {
-      const initialVisibleRows = rows.slice(0, visibleCount);
-      const initiallyHiddenRows = rows.slice(visibleCount);
-      const alwaysVisibleRows = initiallyHiddenRows.filter(isAlwaysVisibleSyntheticThreadRow);
-      if (alwaysVisibleRows.length > 0) {
-        const remainingHiddenRows = initiallyHiddenRows.filter((row) => !isAlwaysVisibleSyntheticThreadRow(row));
-        orderedRows = [...initialVisibleRows, ...alwaysVisibleRows, ...remainingHiddenRows];
-        effectiveVisibleCount = initialVisibleRows.length + alwaysVisibleRows.length;
-
-        const existingPager = sectionList.querySelector('[' + PAGER_ATTR + '="' + sectionKey + '"]');
-        for (const row of orderedRows) {
-          sectionList.insertBefore(row, existingPager);
+    let visibleRows = [];
+    let hiddenRows = [];
+    let loaded = 0;
+    let firstUnloadedRow = null;
+    let visibleTreeRoots = null;
+    if (isSyntheticRecents) {
+      const groupsByRoot = new Map();
+      for (const row of rows) {
+        const threadId = normalizeThreadId(getThreadIdForRow(row) || row.getAttribute('data-codex-plus-thread-id'));
+        const rootId = normalizeThreadId(row.getAttribute(THREAD_TREE_ROOT_ATTR)) || threadId;
+        if (!rootId) continue;
+        let group = groupsByRoot.get(rootId);
+        if (!group) {
+          group = { rootId, rows: [] };
+          groupsByRoot.set(rootId, group);
         }
+        group.rows.push(row);
       }
+      const groups = Array.from(groupsByRoot.values());
+      const initialGroups = groups.slice(0, Math.min(groups.length, visibleCount));
+      const initiallyHiddenGroups = groups.slice(initialGroups.length);
+      const alwaysVisibleGroups = initiallyHiddenGroups.filter((group) => group.rows.some(isAlwaysVisibleSyntheticThreadRow));
+      const alwaysVisibleRootIds = new Set(alwaysVisibleGroups.map((group) => group.rootId));
+      const remainingHiddenGroups = initiallyHiddenGroups.filter((group) => !alwaysVisibleRootIds.has(group.rootId));
+      const orderedGroups = [...initialGroups, ...alwaysVisibleGroups, ...remainingHiddenGroups];
+      orderedRows = orderedGroups.flatMap((group) => group.rows);
+
+      const existingPager = sectionList.querySelector('[' + PAGER_ATTR + '="' + sectionKey + '"]');
+      if (!rows.every((row, index) => row === orderedRows[index])) {
+        for (const row of orderedRows) sectionList.insertBefore(row, existingPager);
+      }
+
+      const loadedBudget = Math.max(0, Math.min(readLoaded(sectionList), remainingHiddenGroups.reduce((count, group) => count + group.rows.length, 0)));
+      const loadedGroups = [];
+      let loadedRowsCount = 0;
+      for (const group of remainingHiddenGroups) {
+        if (loadedRowsCount >= loadedBudget) break;
+        loadedGroups.push(group);
+        loadedRowsCount += group.rows.length;
+      }
+      visibleTreeRoots = new Set([
+        ...initialGroups.map((group) => group.rootId),
+        ...alwaysVisibleGroups.map((group) => group.rootId),
+        ...loadedGroups.map((group) => group.rootId)
+      ]);
+      visibleRows = orderedRows.filter((row) => visibleTreeRoots.has(normalizeThreadId(row.getAttribute(THREAD_TREE_ROOT_ATTR))));
+      hiddenRows = remainingHiddenGroups.flatMap((group) => group.rows);
+      loaded = loadedRowsCount;
+      firstUnloadedRow = remainingHiddenGroups.slice(loadedGroups.length)[0]?.rows[0] || null;
+    } else {
+      visibleRows = rows.slice(0, visibleCount);
+      hiddenRows = rows.slice(visibleCount);
+      loaded = Math.max(0, Math.min(readLoaded(sectionList), hiddenRows.length));
     }
 
-    const visibleRows = orderedRows.slice(0, effectiveVisibleCount);
-    const hiddenRows = orderedRows.slice(effectiveVisibleCount);
-    const loaded = Math.max(0, Math.min(readLoaded(sectionList), hiddenRows.length));
-
-    for (const row of visibleRows) {
-      setVisible(row, true);
-    }
-    for (let index = 0; index < hiddenRows.length; index++) {
-      setVisible(hiddenRows[index], index < loaded);
+    if (isSyntheticRecents) {
+      for (const row of orderedRows) {
+        const rootId = normalizeThreadId(row.getAttribute(THREAD_TREE_ROOT_ATTR));
+        setVisible(row, visibleTreeRoots.has(rootId));
+      }
+    } else {
+      for (const row of visibleRows) setVisible(row, true);
+      for (let index = 0; index < hiddenRows.length; index++) setVisible(hiddenRows[index], index < loaded);
     }
 
     let pager = sectionList.querySelector('[' + PAGER_ATTR + '="' + sectionKey + '"]');
@@ -6283,7 +7093,9 @@ function Get-CodexSidebarPagingPayload {
       // Keep the pager between the visible and hidden rows. Everything
       // before it is visible; everything after it remains hidden until the
       // user activates Show more.
-      const beforeNode = sectionKey === 'projects' ? null : (hiddenRows[loaded] || null);
+      const beforeNode = sectionKey === 'projects'
+        ? null
+        : (isSyntheticRecents ? firstUnloadedRow : (hiddenRows[loaded] || null));
       if (pager.parentElement !== sectionList || pager.nextSibling !== beforeNode) {
         sectionList.insertBefore(pager, beforeNode);
       }
@@ -6309,8 +7121,8 @@ function Get-CodexSidebarPagingPayload {
     if (wasObserving) disconnect();
     try {
       installNativeThreadStatusSlotStyle();
-      syncProjectThreadVisibility();
       renameNativeRecentsHeading();
+      syncProjectThreadVisibility();
       if (projectWindowContext) {
         document.documentElement?.setAttribute(PROJECT_WINDOW_MARKER, projectWindowContext.id);
         document.title = 'Codex Plus Project: ' + projectWindowContext.name;
@@ -6472,8 +7284,13 @@ function Get-CodexSidebarPagingPayload {
     getTaskbarNeedsInputCount,
     getTaskbarWorkingDiagnostics,
     getTaskbarWorkingThreadCount,
-    hasTaskbarNeedsInput
+    hasTaskbarNeedsInput,
+    getThreadBranchById: getLiveThreadBranchById
   };
+  window.addEventListener('codex-plus-active-thread-working', handleImmediateComposerWorkingState);
+  if (window.__CODEX_PLUS_ACTIVE_THREAD_WORKING_STATE?.working === true) {
+    handleImmediateComposerWorkingState({ detail: window.__CODEX_PLUS_ACTIVE_THREAD_WORKING_STATE });
+  }
   // Seed the badge independently of the first full sidebar reconciliation.
   // Startup can temporarily fail to finish while Codex is hydrating a large
   // catalog, but the taskbar still needs the unread state immediately.

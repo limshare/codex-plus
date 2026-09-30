@@ -50,6 +50,7 @@ function Get-CodexContextBadgePayload {
   const COMPOSER_FEEDBACK_GRACE_MS = 10000;
   const COMPOSER_FEEDBACK_POLL_MS = 500;
   const workingChatTitleStates = new WeakMap();
+  let lastPublishedActiveWorkingState = '';
   let statusText = '';
 
   const composerResponseGuard = {
@@ -142,6 +143,12 @@ function Get-CodexContextBadgePayload {
 
   function isWorkingChatTitleState(displayState) {
     if (!displayState) return false;
+    // The mounted composer prop drives whether Codex presents Stop or Send.
+    // Once it says the response ended, stale manager flags or a stale sidebar
+    // loading marker must not keep the taskbar's processing state on.
+    if (displayState.composerResponseKnown === true) {
+      return displayState.isResponseInProgress === true;
+    }
     if (displayState.isResponseInProgress === true
       || displayState.executionInProgress === true
       || displayState.isConversationStreaming === true) {
@@ -151,6 +158,23 @@ function Get-CodexContextBadgePayload {
       displayState.nativeThreadRowStatusState?.statusState?.type
     ).toLowerCase();
     return nativeType === 'loading';
+  }
+
+  function publishActiveThreadWorkingState(scopeDoc, displayState) {
+    const currentThreadId = normalizeThreadId(readActiveThreadId(scopeDoc));
+    if (!currentThreadId) return;
+
+    const state = {
+      threadId: currentThreadId,
+      working: isWorkingChatTitleState(displayState),
+      authoritative: displayState?.composerResponseKnown === true,
+      updatedAt: Date.now()
+    };
+    window.__CODEX_PLUS_ACTIVE_THREAD_WORKING_STATE = state;
+    const signature = state.threadId + ':' + String(state.working) + ':' + String(state.authoritative);
+    if (signature === lastPublishedActiveWorkingState) return;
+    lastPublishedActiveWorkingState = signature;
+    window.dispatchEvent(new CustomEvent('codex-plus-active-thread-working', { detail: state }));
   }
 
   function readWorkingChatElapsed(scopeDoc) {
@@ -222,9 +246,9 @@ function Get-CodexContextBadgePayload {
 
   function syncWorkingChatTitle(scopeDoc = document, displayState = null) {
     const button = findChatTitleButton(scopeDoc);
-    if (!button) return;
-
     const state = displayState || readSessionMonitorDisplayState(scopeDoc);
+    publishActiveThreadWorkingState(scopeDoc, state);
+    if (!button) return;
     const elapsed = readWorkingChatElapsed(scopeDoc);
     const latestMessage = readActiveThreadSidebarTitle(scopeDoc)
       || workingChatTitleStates.get(button)?.originalTitle
@@ -398,6 +422,7 @@ function Get-CodexContextBadgePayload {
       isResponseInProgress: typeof composerState?.isResponseInProgress === 'boolean'
         ? composerState.isResponseInProgress
         : managerProgressKnown ? managerProgress : null,
+      composerResponseKnown: composerProgressKnown,
       submitButtonMode: composerState?.submitButtonMode || '',
       isConversationStreaming: composerProgressKnown
         ? (composerState.isResponseInProgress === true
@@ -1293,7 +1318,7 @@ function Get-CodexContextBadgePayload {
       'Recovery observed: ' + String(recovery.observed_at || 'not yet'),
       'CDP endpoint reachable: ' + String(cdp.endpoint_reachable ?? 'unknown'),
       'CDP targets: ' + String(cdp.target_count ?? 'unknown') + ' (Codex pages: ' + String(cdp.codex_page_count ?? 'unknown') + ')',
-      applicationError ? 'Automatic action: none (responsive application error page; window kept open)' : '',
+      applicationError ? 'Automatic action: retrying in the background; a new Plus window opens if retries fail' : '',
       'Target results:\n' + targetLines.join('\n'),
       ...snagEvidenceLines,
       'Renderer diagnostics:\n' + rendererLines.join('\n'),
@@ -1324,7 +1349,7 @@ function Get-CodexContextBadgePayload {
         ? 'The page is responding again. The original application-error diagnosis is retained below.'
         : 'The replacement window is responding. The original diagnosis is retained below.'
       : applicationError
-        ? 'The page responded to diagnostics, so Codex kept this window open and did not replace it.'
+        ? 'The page responded to diagnostics, so Codex is retrying it in the background while keeping this window open.'
         : attemptingRecovery
           ? 'A recovery action was started. The original diagnosis is retained below.'
           : recoveryFailed
