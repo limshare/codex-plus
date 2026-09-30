@@ -10,7 +10,7 @@
                   },
                   {
                       "path":  "src/runtime/ChatGPT Codex Plus Manager.exe",
-                      "target":  "src/runtime/manager-host/2026.09.28.5/ChatGPT Codex Plus Manager.exe",
+                      "target":  "src/runtime/manager-host/2026.09.30.3/ChatGPT Codex Plus Manager.exe",
                       "size":  25600,
                       "sha256":  "e7fea272da65af9cd7f1cae0e43e92e4dad40f1edd2549979a7610fd812dd611"
                   },
@@ -53,8 +53,8 @@
                   {
                       "path":  "src/runtime/global-manager.ps1",
                       "target":  "src/runtime/global-manager.ps1",
-                      "size":  280946,
-                      "sha256":  "e31d98aeaea6cb044730e207a7dfe524f8af6a904f6d52e3b78c6e053cc83267"
+                      "size":  291846,
+                      "sha256":  "398f16b1ea3b12fc150bf68953aaca12bbd800bac86912a3027eeb1a18be7f19"
                   },
                   {
                       "path":  "src/shared/logging.ps1",
@@ -83,8 +83,8 @@
                   {
                       "path":  "src/codex/detection.ps1",
                       "target":  "src/codex/detection.ps1",
-                      "size":  2875,
-                      "sha256":  "d6670f8cefa7a84be582a37d4274a4517d9b89c16800f7194f76c6f273d934f6"
+                      "size":  3599,
+                      "sha256":  "438cdaa8b06bd33b18eaf13989bd8c0341c937ada6576a005300094c011449bf"
                   },
                   {
                       "path":  "src/codex/new-chat-button.ps1",
@@ -101,8 +101,8 @@
                   {
                       "path":  "src/codex/rtl-payload.ps1",
                       "target":  "src/codex/rtl-payload.ps1",
-                      "size":  36635,
-                      "sha256":  "eec4cd30543e278a2431a9530d5ae63746179af8a9de72f76aba7d7c78d5be1b"
+                      "size":  41073,
+                      "sha256":  "4a9a87feb7c0110bc3b745b51d97c656bf0a25cf74a7fd8523e88111abe17817"
                   },
                   {
                       "path":  "src/codex/rtl-payload-Plan.ps1",
@@ -131,8 +131,8 @@
                   {
                       "path":  "src/codex/context-badge.ps1",
                       "target":  "src/codex/context-badge.ps1",
-                      "size":  71126,
-                      "sha256":  "8d0450300d7a75c11fa12afe2850550d009ed6aff1bebb0df4f889e0888a11dd"
+                      "size":  55891,
+                      "sha256":  "cfc1958880be86e96a1405f98fd5432a6d6183b79142d455030424fa3ef91010"
                   },
                   {
                       "path":  "src/codex/split-model-effort-selector.ps1",
@@ -179,8 +179,8 @@
                   {
                       "path":  "src/runtime/launch.ps1",
                       "target":  "src/runtime/launch.ps1",
-                      "size":  200266,
-                      "sha256":  "af6156b1ffdbfa7e4293fc6053f458b7d4528c7a632db08d40967f70a36bf693"
+                      "size":  207357,
+                      "sha256":  "ad387652fc34837c9a98cbf68a132504277180fde2fe0978565a172116d4c2ff"
                   },
                   {
                       "path":  "src/runtime/patching.ps1",
