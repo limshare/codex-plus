@@ -59,20 +59,20 @@
                   {
                       "path":  "src/shared/logging.ps1",
                       "target":  "src/shared/logging.ps1",
-                      "size":  1043,
-                      "sha256":  "673dea637570595b0536776fa3378b17419cfe7078dfc52e12c89d2614ec8fdc"
+                      "size":  1063,
+                      "sha256":  "c8abc6f63a1aacef56633c889715bdeca5d46e576f3f8341b7a59ea0b063c0b9"
                   },
                   {
                       "path":  "src/shared/prompting.ps1",
                       "target":  "src/shared/prompting.ps1",
-                      "size":  383,
-                      "sha256":  "7b443a60b0f87c15ef6d7ecd5f9130fcb8acdaf24763af1e1feb7874678e0c1f"
+                      "size":  394,
+                      "sha256":  "1f21230a4fc91d69a41e370d52768b02e70ab32d9f35fb64824c16ac0cc23202"
                   },
                   {
                       "path":  "src/shared/asar.ps1",
                       "target":  "src/shared/asar.ps1",
-                      "size":  5351,
-                      "sha256":  "f85da3d285c27117c6a9504a60dd060cd4b1080d28e7655c7e92e3a84ad4f3f2"
+                      "size":  5501,
+                      "sha256":  "efff1c7b3a904d6d1dd6dc7b8a2a229b38a5c3ec69c32c8b35f1eb4143fb9a7b"
                   },
                   {
                       "path":  "src/codex/rtl-shared.ps1",
@@ -83,8 +83,8 @@
                   {
                       "path":  "src/codex/detection.ps1",
                       "target":  "src/codex/detection.ps1",
-                      "size":  3599,
-                      "sha256":  "438cdaa8b06bd33b18eaf13989bd8c0341c937ada6576a005300094c011449bf"
+                      "size":  3640,
+                      "sha256":  "f63b21fa86762250da18927a2fee557f085719362813de8218d0ea0f6c666d8f"
                   },
                   {
                       "path":  "src/codex/new-chat-button.ps1",
@@ -161,8 +161,8 @@
                   {
                       "path":  "src/runtime/state.ps1",
                       "target":  "src/runtime/state.ps1",
-                      "size":  6095,
-                      "sha256":  "f973006de74e4c8871f33ffb39067d89228338553e7b2b9f451f525d4f5b0308"
+                      "size":  6192,
+                      "sha256":  "13a4345be0c64dbd1473d373368554fe9febdf55184780017aec7ac5426e1a33"
                   },
                   {
                       "path":  "src/runtime/agent-language.ps1",
@@ -179,8 +179,8 @@
                   {
                       "path":  "src/runtime/launch.ps1",
                       "target":  "src/runtime/launch.ps1",
-                      "size":  211120,
-                      "sha256":  "1b83eac7f2bdf165b4814e12348d2e810ea65b7dd7a744bb951af0027e49f210"
+                      "size":  206322,
+                      "sha256":  "a9b5971f7438913b3795aff8965a65e4a495a6a1524d1517c7f2b904d180bea9"
                   },
                   {
                       "path":  "src/runtime/patching.ps1",
@@ -197,8 +197,8 @@
                   {
                       "path":  "src/ui/menu.ps1",
                       "target":  "src/ui/menu.ps1",
-                      "size":  3545,
-                      "sha256":  "81829e8ea7cbc911b2dec744c654f9164abdbed8053246d5afa182341f74b933"
+                      "size":  3625,
+                      "sha256":  "adc4292a111b8d4a17c71bbe205528043822877d75f7e6ccc3ef41e9658fdcce"
                   }
               ]
 }
