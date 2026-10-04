@@ -29,6 +29,7 @@ function Get-CodexNewChatButtonPayload {
   const HOME_COMPOSER_DOCK_ATTR = 'data-codex-plus-home-composer-dock';
   const RESTORE_TIMEOUT_MS = 15000;
   const PROJECT_CONFIRMATION_STABLE_MS = 5000;
+  const PROJECT_SCOPED_NAVIGATION_GRACE_MS = 2000;
   const RESTORE_POLL_INTERVAL_MS = 120;
   let selectedThreadProjectName = '';
   let selectedThreadProjectKnown = false;
@@ -699,30 +700,95 @@ function Get-CodexNewChatButtonPayload {
     return bar;
   }
 
+  const lastKnownBranchByThreadId = new Map();
+
   function currentBranchName() {
-    const switchBranchButton = document.querySelector('button[title="Switch branch"]');
+    const normalizeConversationId = (value) => normalizeText(value).replace(/^(?:local|remote):/i, '');
+    const composerRoots = [
+      findComposerRoot(),
+      ...Array.from(document.querySelectorAll(COMPOSER_ROOT_SELECTOR)).filter(isVisibleElement)
+    ].filter((root, index, roots) => root && roots.indexOf(root) === index);
+    const activeNativeThreadId = normalizeConversationId(
+      Array.from(document.querySelectorAll(
+        '[data-app-action-sidebar-thread-active="true"][data-app-action-sidebar-thread-id]'
+      )).find((row) => !row.closest('[data-codex-plus-sidebar-synthetic-row]'))
+        ?.getAttribute('data-app-action-sidebar-thread-id')
+    );
+    const threadRoot = composerRoots.find((root) => (
+      normalizeConversationId(currentComposerConversationId(root)) === activeNativeThreadId
+    )) || composerRoots.find((root) => currentComposerConversationId(root)) || null;
+    const conversationId = currentComposerConversationId(threadRoot);
+    const threadId = normalizeConversationId(conversationId || activeNativeThreadId);
+    const rememberBranch = (value) => {
+      const branch = normalizeText(value);
+      if (threadId && branch && branch.toLowerCase() !== 'unknown') {
+        lastKnownBranchByThreadId.set(threadId, branch);
+        return branch;
+      }
+      return '';
+    };
+    const switchBranchButton = threadRoot?.querySelector('button[title="Switch branch"]')
+      || (!threadRoot ? document.querySelector('button[title="Switch branch"]') : null);
     const switchBranchValue = normalizeText(switchBranchButton?.textContent);
-    if (switchBranchValue) return switchBranchValue;
-    const nativeRow = document.querySelector('[data-composer-utility-bar-scroll-area] > *');
-    const nativeBranch = Array.from(nativeRow?.children || [])
-      .map((child) => normalizeText(child.textContent))
-      .find((value) => value && value !== currentProjectName() && value !== 'Local' && value !== 'New chat' && value !== 'Commit or push');
-    if (nativeBranch) return nativeBranch;
-    const conversationId = currentComposerConversationId(findComposerRoot());
+    if (switchBranchValue) {
+      const remembered = rememberBranch(switchBranchValue);
+      if (remembered) return remembered;
+    }
+
     const threadBranch = normalizeText(
       window.__CODEX_PLUS_SIDEBAR_PAGING?.getThreadBranchById?.(conversationId)
     );
-    if (threadBranch) return threadBranch;
-    const active = document.querySelector('[data-app-action-sidebar-thread-active]:not([data-app-action-sidebar-thread-active="false"])');
-    return normalizeText(active?.closest('[data-codex-plus-thread-branch]')?.getAttribute('data-codex-plus-thread-branch'))
-      || normalizeText(active?.getAttribute('data-codex-plus-thread-branch'))
-      || 'unknown';
+    if (threadBranch) {
+      const remembered = rememberBranch(threadBranch);
+      if (remembered) return remembered;
+    }
+
+    const active = Array.from(document.querySelectorAll(
+      '[data-app-action-sidebar-thread-active]:not([data-app-action-sidebar-thread-active="false"])'
+    )).find((row) => (
+      normalizeConversationId(
+        row.getAttribute('data-codex-plus-thread-id')
+        || row.getAttribute('data-app-action-sidebar-thread-id')
+      ) === normalizeConversationId(conversationId || activeNativeThreadId)
+      && normalizeText(
+        row.closest('[data-codex-plus-thread-branch]')?.getAttribute('data-codex-plus-thread-branch')
+        || row.getAttribute('data-codex-plus-thread-branch')
+      )
+    ));
+    const activeBranch = normalizeText(
+      active?.closest('[data-codex-plus-thread-branch]')?.getAttribute('data-codex-plus-thread-branch')
+      || active?.getAttribute('data-codex-plus-thread-branch')
+    );
+    if (activeBranch) {
+      const remembered = rememberBranch(activeBranch);
+      if (remembered) return remembered;
+    }
+    const nativeRow = threadRoot?.querySelector('[data-composer-utility-bar-scroll-area] > *');
+    const nativeBranch = Array.from(nativeRow?.children || [])
+      .map((child) => normalizeText(child.textContent))
+      .find((value) => value
+        && value !== currentProjectName()
+        && value !== 'Local'
+        && value !== 'This computer'
+        && value !== 'Worktree'
+        && value !== 'New chat'
+        && value !== 'Commit or push');
+    if (nativeBranch) {
+      const remembered = rememberBranch(nativeBranch);
+      if (remembered) return remembered;
+    }
+    if (window.__CODEX_PLUS_SIDEBAR_PAGING?.isManagedWorktreeThreadById?.(conversationId || activeNativeThreadId)) {
+      return rememberBranch('detached worktree');
+    }
+    return lastKnownBranchByThreadId.get(threadId) || 'unknown';
   }
 
   function syncPersistentBranchLabels() {
     const branchName = currentBranchName();
     document.querySelectorAll('[' + PERSISTENT_UTILITY_BAR_ATTR + '] [data-codex-plus-branch-value]')
-      .forEach((label) => { label.textContent = branchName; });
+      .forEach((label) => {
+        if (label.textContent !== branchName) label.textContent = branchName;
+      });
   }
 
   function createProjectFolderIcon() {
@@ -787,11 +853,11 @@ function Get-CodexNewChatButtonPayload {
     // Re-assert the decorative icon on every install pass so it cannot flash
     // briefly and then disappear from the persistent row.
     host.querySelectorAll('[' + PERSISTENT_UTILITY_BAR_ATTR + ']').forEach(ensureProjectFolderIcon);
-    syncPersistentBranchLabels();
 
     const nativeScrollArea = Array.from(root.querySelectorAll(UTILITY_BAR_SCROLL_SELECTOR))
       .find((candidate) => !candidate.closest('[' + PERSISTENT_UTILITY_BAR_ATTR + ']'));
     const existingPersistentBars = Array.from(host.querySelectorAll(':scope > [' + PERSISTENT_UTILITY_BAR_ATTR + ']'));
+    if (existingPersistentBars.length > 0) syncPersistentBranchLabels();
     const conversationId = currentComposerConversationId(root);
     existingPersistentBars.forEach((bar) => applyTaskUtilityBarMode(bar, isTaskUtilityContext()));
 
@@ -903,6 +969,24 @@ function Get-CodexNewChatButtonPayload {
 
   function currentComposerProjectName() {
     return normalizeText(readProjectButtonName(findCurrentProjectButton()));
+  }
+
+  function currentExistingThreadProjectName() {
+    const root = findComposerRoot();
+    const bar = Array.from(root?.querySelectorAll('[' + PERSISTENT_UTILITY_BAR_ATTR + ']') || [])
+      .find(isVisibleElement);
+    if (!bar) return '';
+
+    const projectName = normalizeText(readProjectButtonName(bar.querySelector(PROJECT_BUTTON_SELECTOR)));
+    if (!projectName) return '';
+
+    // The copied bar belongs to an existing thread, while a blank composer
+    // has a live native row. Confirm its label against Codex's project action
+    // before carrying the project into the next chat.
+    const nativeButton = getNativeSidebarNewChatButton(projectName);
+    return normalizeText(nativeButton?.getAttribute('aria-label')) === 'Start new chat in ' + projectName
+      ? projectName
+      : '';
   }
 
   function currentProjectName() {
@@ -1072,10 +1156,12 @@ function Get-CodexNewChatButtonPayload {
     const selectedModel = controller ? findModel(controller, controller.model) : null;
     const model = normalizeText(controller?.model || selectedModel?.model || selectedModel?.id);
     const reasoningEffort = normalizeText(controller?.reasoningEffort || selectedModel?.defaultReasoningEffort || '');
-    // Capture only the project that is visibly selected in the live composer.
-    // A sidebar row can describe the previously opened thread and must not
-    // turn a projectless new chat into an accidental project chat.
-    const projectName = normalizeText(window.__CODEX_PLUS_PROJECT_WINDOW_CONTEXT?.name || currentComposerProjectName());
+    // A blank composer uses its live project selection. An existing thread
+    // can hide that control, leaving the visible persistent bar as its project
+    // label. Never infer the new chat's project from a stale sidebar row.
+    const projectName = normalizeText(window.__CODEX_PLUS_PROJECT_WINDOW_CONTEXT?.name
+      || currentComposerProjectName()
+      || currentExistingThreadProjectName());
     const sidePanelOpen = isToggleOpen(findVisibleButtonByLabel('Toggle side panel'));
     const browserUrlInput = findBrowserUrlInput();
     const browserTabButton = findBrowserTabButton();
@@ -1203,11 +1289,16 @@ function Get-CodexNewChatButtonPayload {
     const currentName = currentComposerProjectName();
     if (currentName === targetProjectName) {
       if (!pending.projectMatchedAt) pending.projectMatchedAt = now;
-      if (now - pending.projectMatchedAt < PROJECT_CONFIRMATION_STABLE_MS) return true;
       setSilentProjectRestore(false);
+      if (now - pending.projectMatchedAt < PROJECT_CONFIRMATION_STABLE_MS) return true;
       return false;
     }
     pending.projectMatchedAt = 0;
+
+    // Codex's project-scoped action selects the project itself. Give its new
+    // composer time to mount before trying to repair a missing selection.
+    if (pending.projectScopedNewChat
+      && now - Number(pending.createdAt || 0) < PROJECT_SCOPED_NAVIGATION_GRACE_MS) return true;
 
     const option = getProjectOption(targetProjectName);
     if (option) {
@@ -1419,7 +1510,7 @@ function Get-CodexNewChatButtonPayload {
     // Model/effort restoration can remount the composer and clear its
     // project control.  Restore the project last so the final native render
     // is the one that owns the requested project selection.
-    if (targetProjectName && currentComposerProjectName() !== targetProjectName) {
+    if (targetProjectName) {
       if (restoreProjectSelection(pending, now)) restoring = true;
     }
 
@@ -1440,8 +1531,11 @@ function Get-CodexNewChatButtonPayload {
     // makes project restoration depend on a later renderer remount.
     const nativeButton = getNativeSidebarNewChatButton(context?.projectName);
     if (!nativeButton) return false;
+    if (context?.projectName
+      && normalizeText(nativeButton.getAttribute('aria-label')) !== 'Start new chat in ' + context.projectName) return false;
 
     if (context) {
+      context.projectScopedNewChat = Boolean(context.projectName);
       setPendingContext(context);
     } else {
       clearPendingContext();

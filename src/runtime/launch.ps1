@@ -2024,6 +2024,80 @@ public static class CodexPlusTaskbarOverlayNative {
     }
 }
 
+function Get-CodexPlusWorkingTaskbarOverlayIconHandle {
+    param([ValidateRange(0,99)][int]$UnreadCount = 0)
+
+    if (-not $script:CodexPlusTaskbarOverlayIconHandles) { $script:CodexPlusTaskbarOverlayIconHandles = @{} }
+    $count = [Math]::Min(99, [Math]::Max(0, $UnreadCount))
+    $cacheKey = 'working-overlay-{0}' -f $count
+    if ($script:CodexPlusTaskbarOverlayIconHandles.ContainsKey($cacheKey)) {
+        return [IntPtr]$script:CodexPlusTaskbarOverlayIconHandles[$cacheKey]
+    }
+
+    try {
+        Add-Type -AssemblyName System.Drawing
+        $iconSize = 16
+        $bitmap = [System.Drawing.Bitmap]::new($iconSize, $iconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $graphics.Clear([System.Drawing.Color]::Transparent)
+
+            if ($count -gt 0) {
+                $background = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(245, 24, 24, 27))
+                $border = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(245, 244, 244, 245), 1.0)
+                $foreground = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::White)
+                $fontSize = if ($count -lt 10) { 9.5 } else { 7.0 }
+                $font = [System.Drawing.Font]::new('Segoe UI', [float]$fontSize, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+                $format = [System.Drawing.StringFormat]::new()
+                try {
+                    $badgeRect = [System.Drawing.RectangleF]::new(0.5, 0.5, 15.0, 15.0)
+                    $graphics.FillEllipse($background, $badgeRect)
+                    $graphics.DrawEllipse($border, $badgeRect)
+                    $format.Alignment = [System.Drawing.StringAlignment]::Center
+                    $format.LineAlignment = [System.Drawing.StringAlignment]::Center
+                    $graphics.DrawString([string]$count, $font, $foreground, $badgeRect, $format)
+                } finally {
+                    $format.Dispose()
+                    $font.Dispose()
+                    $foreground.Dispose()
+                    $border.Dispose()
+                    $background.Dispose()
+                }
+            }
+
+            $tealBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 16, 185, 129))
+            try {
+                $graphics.FillEllipse($tealBrush, 1, 1, 6, 6)
+            } finally {
+                $tealBrush.Dispose()
+            }
+
+            $colorBitmapHandle = $bitmap.GetHbitmap([System.Drawing.Color]::Transparent)
+            $maskBitmap = [System.Drawing.Bitmap]::new($iconSize, $iconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $maskGraphics = [System.Drawing.Graphics]::FromImage($maskBitmap)
+            try {
+                $maskGraphics.Clear([System.Drawing.Color]::Black)
+                $maskBitmapHandle = $maskBitmap.GetHbitmap()
+            } finally {
+                $maskGraphics.Dispose()
+                $maskBitmap.Dispose()
+            }
+            $iconHandle = [CodexPlusNativeTaskbarIcon]::CreateIndependentIcon($colorBitmapHandle, $maskBitmapHandle)
+            if ($iconHandle -ne [IntPtr]::Zero) {
+                $script:CodexPlusTaskbarOverlayIconHandles[$cacheKey] = $iconHandle
+            }
+            return $iconHandle
+        } finally {
+            $graphics.Dispose()
+            $bitmap.Dispose()
+        }
+    } catch {
+        return [IntPtr]::Zero
+    }
+}
+
 function Get-CodexPlusTaskbarAppUserModelId {
     param(
         [switch]$AgentWindow,

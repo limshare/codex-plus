@@ -89,8 +89,8 @@
                   {
                       "path":  "src/codex/new-chat-button.ps1",
                       "target":  "src/codex/new-chat-button.ps1",
-                      "size":  77323,
-                      "sha256":  "26675ec80d13c5316931f068f8311f3f024a34d6bf4b84b78cb9fe73b97b1e61"
+                      "size":  81348,
+                      "sha256":  "bb092dce2cbbcdb78faa2da415344f9f82abc377fc49931ec5a336d6822bd88e"
                   },
                   {
                       "path":  "src/codex/new-window-button.ps1",
@@ -137,8 +137,8 @@
                   {
                       "path":  "src/codex/split-model-effort-selector.ps1",
                       "target":  "src/codex/split-model-effort-selector.ps1",
-                      "size":  27892,
-                      "sha256":  "d73c85c41500225db74f6671bd42ade2bf87ee5a15f17d56fac45a85e94f7ea8"
+                      "size":  36091,
+                      "sha256":  "acfdb293f6551b41cd2119579c7d15f37d86308a02881f10cf5e9ad3e6d5219f"
                   },
                   {
                       "path":  "src/codex/project-selector-guard.ps1",
@@ -149,8 +149,8 @@
                   {
                       "path":  "src/codex/sidebar-paging.ps1",
                       "target":  "src/codex/sidebar-paging.ps1",
-                      "size":  302833,
-                      "sha256":  "0f63874b69ab2ed491083f55b6f3fae5ac5be4267948b2e3a11649f2533bd49f"
+                      "size":  312441,
+                      "sha256":  "bc06b691944b90604ab129e39f97700baab00b87228332b847435843764f720c"
                   },
                   {
                       "path":  "src/codex/auto-continue.ps1",
@@ -179,8 +179,8 @@
                   {
                       "path":  "src/runtime/launch.ps1",
                       "target":  "src/runtime/launch.ps1",
-                      "size":  207357,
-                      "sha256":  "ad387652fc34837c9a98cbf68a132504277180fde2fe0978565a172116d4c2ff"
+                      "size":  211120,
+                      "sha256":  "1b83eac7f2bdf165b4814e12348d2e810ea65b7dd7a744bb951af0027e49f210"
                   },
                   {
                       "path":  "src/runtime/patching.ps1",

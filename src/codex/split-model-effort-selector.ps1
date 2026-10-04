@@ -48,6 +48,12 @@ function Get-CodexSplitModelEffortSelectorPayload {
   let activeNativeTrigger = null;
   let modelMenu = null;
   let effortMenu = null;
+  let selectorRecoveryTimer = null;
+  let selectorRecoveryInterval = null;
+  let selectorRecoveryDeadline = 0;
+  const SELECTOR_RECOVERY_GRACE_MS = 700;
+  const SELECTOR_RECOVERY_POLL_MS = 120;
+  const SELECTOR_RECOVERY_WINDOW_MS = 2000;
 
   function modelLabel(model) {
     return String(model.displayName || model.model || model.id || 'Model')
@@ -109,9 +115,13 @@ function Get-CodexSplitModelEffortSelectorPayload {
     if (entries.length === 0) return null;
 
     const visibleEntries = entries.filter(({ nativeTrigger }) => {
+      const rect = nativeTrigger.getBoundingClientRect();
       return !nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR)
         && !nativeTrigger.hidden
-        && getComputedStyle(nativeTrigger).display !== 'none';
+        && getComputedStyle(nativeTrigger).display !== 'none'
+        && nativeTrigger.getClientRects().length > 0
+        && rect.width > 0
+        && rect.height > 0;
     });
 
     const isOpenSurface = (surface) => {
@@ -159,10 +169,22 @@ function Get-CodexSplitModelEffortSelectorPayload {
     if (sameToolbar) return sameToolbar;
     if (visibleEntries.length > 0) return visibleEntries[0];
 
-    const unowned = entries.find(({ nativeTrigger }) => !nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR));
-    if (unowned) return unowned;
+    // Plus deliberately gives its active native trigger a 0x0 box. Once it
+    // owns the only live composer, that trigger must remain selectable while
+    // the replacement host is visible. Otherwise each reconciliation treats
+    // the selector as missing, restores the native button, and builds Plus's
+    // buttons again on the next pass.
+    const ownedEntry = entries.find(({ nativeTrigger }) => nativeTrigger === hiddenNativeTrigger);
+    if (ownedEntry && host?.isConnected && isOpenSurface(host)) {
+      const ownedToolbar = findToolbar(ownedEntry.nativeTrigger);
+      if (ownedToolbar && host.parentElement === ownedToolbar) return ownedEntry;
+    }
 
-    return entries.find(({ nativeTrigger }) => nativeTrigger === hiddenNativeTrigger) || entries[0];
+    // During an existing-thread composer remount every remaining trigger can
+    // be connected but have no layout box. Do not fall back to one of those
+    // stale nodes: doing so alternates ownership between the old and new
+    // composer and makes the Plus surface bounce between live and 0x0.
+    return null;
   }
 
   function getLiveController() {
@@ -197,7 +219,8 @@ function Get-CodexSplitModelEffortSelectorPayload {
     const textWidth = context.measureText(label).width + letterSpacing * Math.max(0, label.length - 1);
     const horizontalPadding = parseFloat(styles.paddingInlineStart) + parseFloat(styles.paddingInlineEnd);
     const horizontalBorder = parseFloat(styles.borderInlineStartWidth) + parseFloat(styles.borderInlineEndWidth);
-    button.style.width = Math.ceil(textWidth + horizontalPadding + horizontalBorder) + 'px';
+    const width = Math.ceil(textWidth + horizontalPadding + horizontalBorder) + 'px';
+    if (button.style.width !== width) button.style.width = width;
   }
 
   function findToolbar(nativeTrigger) {
@@ -240,7 +263,10 @@ function Get-CodexSplitModelEffortSelectorPayload {
     if (!host) return;
     const background = getOpaqueSurfaceBackground(host.parentElement);
     for (const element of host.querySelectorAll('.cp-split-selector, .cp-split-selector-speed-button')) {
-      element.style.setProperty('background-color', background, 'important');
+      if (element.style.getPropertyValue('background-color') !== background
+        || element.style.getPropertyPriority('background-color') !== 'important') {
+        element.style.setProperty('background-color', background, 'important');
+      }
     }
   }
 
@@ -250,29 +276,38 @@ function Get-CodexSplitModelEffortSelectorPayload {
     return child;
   }
 
+  function restoreTrigger(trigger, state) {
+    if (!trigger) return;
+
+    trigger.hidden = Boolean(state?.hidden);
+    if (state?.ariaHidden == null) {
+      trigger.removeAttribute('aria-hidden');
+    } else {
+      trigger.setAttribute('aria-hidden', state.ariaHidden);
+    }
+    trigger.removeAttribute(NATIVE_HIDDEN_ATTR);
+    if (state?.display) {
+      trigger.style.setProperty('display', state.display);
+    } else {
+      trigger.style.removeProperty('display');
+    }
+  }
+
   function restoreNativeTrigger() {
     if (!hiddenNativeTrigger) return;
 
-    hiddenNativeTrigger.hidden = Boolean(hiddenNativeTriggerState?.hidden);
-    if (hiddenNativeTriggerState?.ariaHidden == null) {
-      hiddenNativeTrigger.removeAttribute('aria-hidden');
-    } else {
-      hiddenNativeTrigger.setAttribute('aria-hidden', hiddenNativeTriggerState.ariaHidden);
-    }
-    hiddenNativeTrigger.removeAttribute(NATIVE_HIDDEN_ATTR);
-    if (hiddenNativeTriggerState?.display) {
-      hiddenNativeTrigger.style.setProperty('display', hiddenNativeTriggerState.display);
-    } else {
-      hiddenNativeTrigger.style.removeProperty('display');
-    }
+    const trigger = hiddenNativeTrigger;
+    const state = hiddenNativeTriggerState;
     hiddenNativeTrigger = null;
     hiddenNativeTriggerState = null;
+    restoreTrigger(trigger, state);
   }
 
   function hideNativeTrigger(nativeTrigger) {
     if (!nativeTrigger) return;
+    const previousTrigger = hiddenNativeTrigger !== nativeTrigger ? hiddenNativeTrigger : null;
+    const previousState = hiddenNativeTriggerState;
     if (hiddenNativeTrigger !== nativeTrigger) {
-      restoreNativeTrigger();
       hiddenNativeTrigger = nativeTrigger;
       hiddenNativeTriggerState = {
         hidden: nativeTrigger.hidden,
@@ -281,10 +316,17 @@ function Get-CodexSplitModelEffortSelectorPayload {
       };
     }
 
-    nativeTrigger.hidden = true;
-    nativeTrigger.setAttribute('aria-hidden', 'true');
-    nativeTrigger.setAttribute(NATIVE_HIDDEN_ATTR, 'true');
-    nativeTrigger.style.setProperty('display', 'none', 'important');
+    if (!nativeTrigger.hidden) nativeTrigger.hidden = true;
+    if (nativeTrigger.getAttribute('aria-hidden') !== 'true') nativeTrigger.setAttribute('aria-hidden', 'true');
+    if (!nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR)) nativeTrigger.setAttribute(NATIVE_HIDDEN_ATTR, 'true');
+    if (nativeTrigger.style.getPropertyValue('display') !== 'none'
+      || nativeTrigger.style.getPropertyPriority('display') !== 'important') {
+      nativeTrigger.style.setProperty('display', 'none', 'important');
+    }
+    // Hide the replacement before restoring the previous trigger. React can
+    // paint between mutation batches while an existing thread is mounting;
+    // restoring first briefly exposes the native selector and causes a flash.
+    if (previousTrigger) restoreTrigger(previousTrigger, previousState);
   }
 
   function ensureStyle() {
@@ -339,7 +381,8 @@ function Get-CodexSplitModelEffortSelectorPayload {
     if (menu.dataset.signature === signature) {
       for (const option of menu.querySelectorAll('[data-codex-plus-selector-option]')) {
         option.toggleAttribute('data-selected', option.dataset.value === selectedValue);
-        option.setAttribute('aria-selected', option.dataset.value === selectedValue ? 'true' : 'false');
+        const selected = option.dataset.value === selectedValue ? 'true' : 'false';
+        if (option.getAttribute('aria-selected') !== selected) option.setAttribute('aria-selected', selected);
       }
       return;
     }
@@ -379,6 +422,43 @@ function Get-CodexSplitModelEffortSelectorPayload {
     effortMenu?.remove();
     modelMenu = null;
     effortMenu = null;
+  }
+
+  function clearSelectorRecoveryTimer() {
+    if (selectorRecoveryTimer == null) return;
+    window.clearTimeout(selectorRecoveryTimer);
+    selectorRecoveryTimer = null;
+  }
+
+  function teardownSelectorSurface() {
+    selectorRecoveryTimer = null;
+    if (host) host.hidden = true;
+    removeMenus();
+    restoreNativeTrigger();
+    activeNativeTrigger = null;
+  }
+
+  function scheduleSelectorRecovery() {
+    if ((host?.isConnected && !host.hidden) || hiddenNativeTrigger?.isConnected) {
+      armSelectorRecoveryPoll();
+    }
+    if (selectorRecoveryTimer != null) return;
+    selectorRecoveryTimer = window.setTimeout(() => {
+      selectorRecoveryTimer = null;
+      if (!getLiveSelector()) teardownSelectorSurface();
+    }, SELECTOR_RECOVERY_GRACE_MS);
+  }
+
+  function armSelectorRecoveryPoll() {
+    if (selectorRecoveryInterval != null) return;
+    selectorRecoveryDeadline = Date.now() + SELECTOR_RECOVERY_WINDOW_MS;
+    selectorRecoveryInterval = window.setInterval(() => {
+      recoverSelectorSurfaceIfNeeded();
+      if (Date.now() >= selectorRecoveryDeadline) {
+        window.clearInterval(selectorRecoveryInterval);
+        selectorRecoveryInterval = null;
+      }
+    }, SELECTOR_RECOVERY_POLL_MS);
   }
 
   function positionMenu(button, menu) {
@@ -453,18 +533,27 @@ function Get-CodexSplitModelEffortSelectorPayload {
         scheduleAfterSelection();
       }
     );
-    modelButton.querySelector('[data-codex-plus-selector-label]').textContent = modelLabel(selectedModel);
-    effortButton.querySelector('[data-codex-plus-selector-label]').textContent = effortLabel(selectedEffort);
+    const modelText = modelLabel(selectedModel);
+    const effortText = effortLabel(selectedEffort);
+    const modelLabelNode = modelButton.querySelector('[data-codex-plus-selector-label]');
+    const effortLabelNode = effortButton.querySelector('[data-codex-plus-selector-label]');
+    if (modelLabelNode.textContent !== modelText) modelLabelNode.textContent = modelText;
+    if (effortLabelNode.textContent !== effortText) effortLabelNode.textContent = effortText;
     const selectedServiceTier = serviceTiers.find((option) => option.nativeValue === (controller.selectedServiceTier == null ? null : controller.selectedServiceTier)) || serviceTiers[0];
     if (selectedServiceTier) {
-      speedIcon.innerHTML = selectedServiceTier.iconKind === 'fast' ? LIGHTNING_FULL : LIGHTNING_EMPTY;
-      speedIcon.setAttribute('aria-label', selectedServiceTier.label);
-      speedButton.title = selectedServiceTier.description;
-      speedButton.setAttribute('aria-label', 'Speed: ' + selectedServiceTier.label + '. ' + selectedServiceTier.description);
+      const speedMarkup = selectedServiceTier.iconKind === 'fast' ? LIGHTNING_FULL : LIGHTNING_EMPTY;
+      if (speedIcon.dataset.iconKind !== selectedServiceTier.iconKind) {
+        speedIcon.innerHTML = speedMarkup;
+        speedIcon.dataset.iconKind = selectedServiceTier.iconKind;
+      }
+      if (speedIcon.getAttribute('aria-label') !== selectedServiceTier.label) speedIcon.setAttribute('aria-label', selectedServiceTier.label);
+      if (speedButton.title !== selectedServiceTier.description) speedButton.title = selectedServiceTier.description;
+      const speedAriaLabel = 'Speed: ' + selectedServiceTier.label + '. ' + selectedServiceTier.description;
+      if (speedButton.getAttribute('aria-label') !== speedAriaLabel) speedButton.setAttribute('aria-label', speedAriaLabel);
       speedButton.toggleAttribute('data-codex-plus-speed-active', selectedServiceTier.iconKind === 'fast');
     }
-    syncButtonWidth(modelButton, modelLabel(selectedModel));
-    syncButtonWidth(effortButton, effortLabel(selectedEffort));
+    syncButtonWidth(modelButton, modelText);
+    syncButtonWidth(effortButton, effortText);
     applyOpaqueSurfaceBackground();
     modelButton.disabled = Boolean(controller.modelOptionsDisabled);
     effortButton.disabled = Boolean(controller.reasoningEffortDisabled || efforts.length === 0);
@@ -523,18 +612,24 @@ function Get-CodexSplitModelEffortSelectorPayload {
     const nativeTrigger = liveSelector?.nativeTrigger;
     const controller = liveSelector?.controller;
     if (!nativeTrigger || !controller) {
-      if (host) host.hidden = true;
-      removeMenus();
-      restoreNativeTrigger();
-      activeNativeTrigger = null;
+      // Existing-thread navigation briefly removes the native trigger while
+      // the composer remounts. Keep the already-rendered Plus surface alive
+      // through that gap instead of exposing the native trigger and rebuilding
+      // both menus on the next mutation.
+      if ((host?.isConnected && !host.hidden) || hiddenNativeTrigger?.isConnected) scheduleSelectorRecovery();
       return;
     }
 
+    clearSelectorRecoveryTimer();
     activeNativeTrigger = nativeTrigger;
     hideNativeTrigger(nativeTrigger);
     const toolbar = findToolbar(nativeTrigger);
     const anchor = directChildContaining(toolbar, nativeTrigger) || nativeTrigger;
-    if (!host || !host.isConnected || !modelMenu?.isConnected || !effortMenu?.isConnected) {
+    // Keep the Plus surface object across a composer remount. React can remove
+    // its toolbar (and therefore disconnect host) for a frame while keeping
+    // the document and menu nodes alive; rebuilding here makes the selector
+    // flash and briefly transfers ownership back to the native trigger.
+    if (!host || !modelMenu?.isConnected || !effortMenu?.isConnected) {
       host?.remove();
       host = null;
       removeMenus();
@@ -551,7 +646,11 @@ function Get-CodexSplitModelEffortSelectorPayload {
     pending = true;
     window.setTimeout(() => {
       pending = false;
-      apply();
+      try {
+        apply();
+      } catch {
+        scheduleSelectorRecovery();
+      }
     }, 40);
   }
 
@@ -561,10 +660,60 @@ function Get-CodexSplitModelEffortSelectorPayload {
     }
   }
 
+  function isSurfaceAttachedTo(nativeTrigger) {
+    if (!nativeTrigger || !host?.isConnected || host.hidden) return false;
+    const toolbar = findToolbar(nativeTrigger);
+    const anchor = directChildContaining(toolbar, nativeTrigger) || nativeTrigger;
+    const rect = host.getBoundingClientRect();
+    return Boolean(
+      toolbar
+      && host.parentElement === toolbar
+      && host.nextElementSibling === anchor
+      && rect.width > 0
+      && rect.height > 0
+      && nativeTrigger.hidden
+      && nativeTrigger.hasAttribute(NATIVE_HIDDEN_ATTR)
+    );
+  }
+
+  function recoverSelectorSurfaceIfNeeded() {
+    try {
+      const liveSelector = getLiveSelector();
+      if (liveSelector?.nativeTrigger && liveSelector.controller) {
+        // React can replace the composer without producing a mutation that our
+        // observer can associate with the old toolbar. Repair the host directly
+        // when a visible trigger has a stale or zero-layout Plus surface.
+        if (!isSurfaceAttachedTo(liveSelector.nativeTrigger)) {
+          pending = false;
+          clearSelectorRecoveryTimer();
+          apply();
+        }
+        return;
+      }
+
+      const nativeTriggerCount = document.querySelectorAll(NATIVE_TRIGGER_SELECTOR).length;
+      if (
+        nativeTriggerCount > 1
+        || !activeNativeTrigger
+        || !activeNativeTrigger.isConnected
+        || !host?.isConnected
+      ) {
+        schedule();
+      }
+    } catch {
+      // React can expose a partially-detached fiber during the remount. Keep
+      // the recovery loop alive and retry after the next bounded delay.
+      schedule();
+    }
+  }
+
   function destroy() {
     destroyed = true;
+    clearSelectorRecoveryTimer();
     observer.disconnect();
+    nativeTriggerResizeObserver?.disconnect();
     if (syncInterval) window.clearInterval(syncInterval);
+    if (selectorRecoveryInterval) window.clearInterval(selectorRecoveryInterval);
     if (host) host.remove();
     removeMenus();
     restoreNativeTrigger();
@@ -584,12 +733,54 @@ function Get-CodexSplitModelEffortSelectorPayload {
     });
   }
 
+  function mutationAddsNativeTrigger(record) {
+    return Array.from(record.addedNodes || []).some((node) => (
+      node instanceof Element && (
+        node.matches(NATIVE_TRIGGER_SELECTOR)
+        || Boolean(node.querySelector(NATIVE_TRIGGER_SELECTOR))
+      )
+    ));
+  }
+
+  // React sometimes keeps the next existing-thread trigger mounted at 0x0
+  // and later gives it layout without adding a node. A targeted resize
+  // callback catches that transition even when background-tab timers stall.
+  const observedNativeTriggers = new WeakSet();
+  const nativeTriggerResizeObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver((entries) => {
+      if (entries.some(({ target, contentRect }) => (
+        contentRect.width > 0 && !target.hasAttribute(NATIVE_HIDDEN_ATTR)
+      ))) recoverSelectorSurfaceIfNeeded();
+    })
+    : null;
+  function observeNativeTriggers() {
+    if (!nativeTriggerResizeObserver) return;
+    for (const trigger of document.querySelectorAll(NATIVE_TRIGGER_SELECTOR)) {
+      if (observedNativeTriggers.has(trigger)) continue;
+      observedNativeTriggers.add(trigger);
+      nativeTriggerResizeObserver.observe(trigger);
+    }
+  }
+
   const observer = new MutationObserver((records) => {
+    // React inserts the replacement composer before Plus's delayed timers
+    // necessarily run. React only to a newly added native trigger here: host
+    // reparenting and menu rendering cannot re-trigger this direct recovery.
+    if (records.some(mutationAddsNativeTrigger)) {
+      observeNativeTriggers();
+      armSelectorRecoveryPoll();
+      recoverSelectorSurfaceIfNeeded();
+    }
     if (records.some(mutationTouchesSelector)) schedule();
   });
   const start = () => {
-    apply();
+    try {
+      apply();
+    } catch {
+      scheduleSelectorRecovery();
+    }
     if (document.documentElement) {
+      observeNativeTriggers();
       observer.observe(document.documentElement, {
         attributes: true,
         attributeFilter: ['data-selected-reasoning-effort'],

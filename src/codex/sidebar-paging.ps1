@@ -26,6 +26,7 @@ function Get-CodexSidebarPagingPayload {
   const THREAD_NAVIGATION_OVERLAY_ATTR = 'data-codex-plus-thread-navigation-overlay';
   const THREAD_NAVIGATION_MIN_DISPLAY_MS = 100;
   const THREAD_NAVIGATION_TIMEOUT_MS = 20000;
+  const SYNTHETIC_NAVIGATION_REVEAL_MAX_MS = 60000;
   const THREAD_RENDER_RECOVERY_RETRY_MS = 750;
   const THREAD_RENDER_RECOVERY_MAX_ATTEMPTS = 3;
   const THREAD_RENDER_RECOVERY_MAX_WAIT_ATTEMPTS = 12;
@@ -33,8 +34,8 @@ function Get-CodexSidebarPagingPayload {
   const THREAD_PRELOAD_TIMEOUT_MS = 15000;
   const THREAD_PRELOAD_START_DELAY_MS = 500;
   // Full-history startup preload serializes app-server reads and can make a
-  // user click wait behind unrelated Recents rows. Synthetic navigation now
-  // routes first and hydrates the selected thread in the background instead.
+  // user click wait behind unrelated Recents rows. Synthetic navigation lets
+  // the native row own routing and history loading instead.
   const THREAD_PRELOAD_ENABLED = false;
   const NATIVE_PROJECT_PAGER_MAX_EXPANSIONS = 8;
   const SIDEBAR_REFRESH_DEBOUNCE_MS = 250;
@@ -112,9 +113,18 @@ function Get-CodexSidebarPagingPayload {
   let liveFamilyBindingSource = null;
   let liveFamilyBindingAdapters = new WeakMap();
   let appScopeFallbackLastScanAt = 0;
+  const ROUTER_CONTEXT_FALLBACK_INTERVAL_MS = 5000;
+  let cachedRouterNavigator = null;
+  let cachedRouterContextFiber = null;
+  let routerFallbackLastScanAt = 0;
   let lastLiveSidebarCatalog = null;
   let lastLiveSidebarCatalogAt = 0;
   const LIVE_CATALOG_GAP_GRACE_MS = 2000;
+  // The first React mount also exposes partially initialized bindings. Let
+  // native rows seed Recents before reading the app catalog on a new page.
+  let sidebarCatalogGuardUntil = Date.now() + LIVE_CATALOG_GAP_GRACE_MS;
+  let catalogActiveThreadId = '';
+  let catalogActiveThreadInitialized = false;
   let liveCatalogSubscriptionScope = null;
   let liveCatalogSubscriptions = [];
   const dirtyLiveCatalogBindings = new Set();
@@ -123,6 +133,21 @@ function Get-CodexSidebarPagingPayload {
   let nativeProjectPagerExpansionAttempts = 0;
   const LIVE_CATALOG_FULL_REFRESH_MS = 30000;
   const LIVE_CATALOG_FORCE_REFRESH_MS = 5000;
+
+  function shouldHoldSidebarCatalog() {
+    const activeThreadId = normalizeThreadId(getActiveThreadId());
+    if (!catalogActiveThreadInitialized) {
+      catalogActiveThreadId = activeThreadId;
+      catalogActiveThreadInitialized = true;
+    } else if (activeThreadId && activeThreadId !== catalogActiveThreadId) {
+      catalogActiveThreadId = activeThreadId;
+      sidebarCatalogGuardUntil = Math.max(
+        sidebarCatalogGuardUntil,
+        Date.now() + SYNTHETIC_NAVIGATION_REVEAL_MAX_MS
+      );
+    }
+    return Date.now() < sidebarCatalogGuardUntil;
+  }
   const PAGE_START_TIME = Number(window.performance?.timeOrigin || Date.now());
   const nativeThreadUnreadStateCache = new Set();
   let cachedTaskbarUnreadThreadIds = new Set();
@@ -280,15 +305,16 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function getTaskbarWorkingDiagnostics() {
-    refreshDirtyLiveThreadBindings();
+    if (typeof refreshDirtyLiveThreadBindings === 'function') {
+      refreshDirtyLiveThreadBindings();
+    }
     const threadIds = getWorkingThreadIds();
     const immediateThreadId = normalizeThreadId(immediateComposerWorkingThreadId);
     if (immediateThreadId) threadIds.add(immediateThreadId);
-    const catalog = liveCatalogCache ? {
-      scope: liveCatalogCache.scope,
-      records: liveCatalogCache.records
-    } : null;
-    const manager = getThreadHydrationManager(catalog?.scope || getAppScopeFromSidebar());
+    const catalog = typeof getLiveSidebarCatalog === 'function' ? getLiveSidebarCatalog() : null;
+    const manager = typeof getThreadHydrationManager === 'function'
+      ? getThreadHydrationManager(catalog?.scope || (typeof getAppScopeFromSidebar === 'function' ? getAppScopeFromSidebar() : null))
+      : null;
     // The catalog candidates are collected from Codex's store, not from the
     // mounted sidebar rows, so collapsing the sidebar does not drop them.
     const allThreadIds = Array.from(threadIds);
@@ -1468,7 +1494,23 @@ function Get-CodexSidebarPagingPayload {
     return null;
   }
 
+  function isUsableAppScope(scope) {
+    return Boolean(
+      scope?.node?.store
+      && typeof scope.get === 'function'
+      && typeof scope.set === 'function'
+    );
+  }
+
   function getAppScopeFromSidebar() {
+    // The live catalog already resolved this store while the app was mounted.
+    // Re-walking every sidebar subtree on each synthetic-thread click can
+    // compete with React's route transition and leave the renderer stuck.
+    const cachedScope = typeof liveCatalogScope !== 'undefined'
+      ? liveCatalogScope
+      : null;
+    if (isUsableAppScope(cachedScope)) return cachedScope;
+
     const candidates = [
       ...Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-id]')),
       ...Array.from(document.querySelectorAll('[data-app-action-sidebar-project-row]')),
@@ -1481,44 +1523,72 @@ function Get-CodexSidebarPagingPayload {
 
     for (const candidate of candidates) {
       const scope = getAppScopeFromFiber(getReactFiberFromSubtree(candidate));
-      if (scope) return scope;
+      if (scope) {
+        return scope;
+      }
     }
 
     // Keep using the store once found; Codex can remove the sidebar subtree
     // when its navigation rail is collapsed.
-    if (
-      liveCatalogScope?.node?.store
-      && typeof liveCatalogScope.get === 'function'
-      && typeof liveCatalogScope.set === 'function'
-    ) {
-      return liveCatalogScope;
-    }
+    if (isUsableAppScope(cachedScope)) return cachedScope;
 
     // A profile can start with the sidebar collapsed before this payload has
     // discovered a store. In that case find the mounted app scope from any
     // React-owned element in the renderer, with a short retry interval while
     // the app is still mounting.
-    if (Date.now() - appScopeFallbackLastScanAt >= 2000) {
-      appScopeFallbackLastScanAt = Date.now();
+    const fallbackScanAt = typeof appScopeFallbackLastScanAt !== 'undefined'
+      ? appScopeFallbackLastScanAt
+      : 0;
+    if (Date.now() - fallbackScanAt >= 2000) {
+      if (typeof appScopeFallbackLastScanAt !== 'undefined') {
+        appScopeFallbackLastScanAt = Date.now();
+      }
       const seenFibers = new Set();
       for (const element of Array.from(document.querySelectorAll('*'))) {
         const fiber = getReactFiberForElement(element);
         if (!fiber || seenFibers.has(fiber)) continue;
         seenFibers.add(fiber);
         const scope = getAppScopeFromFiber(fiber);
-        if (scope) return scope;
+        if (scope) {
+          return scope;
+        }
       }
     }
     return null;
   }
 
+  function isUsableRouterNavigator(navigator) {
+    return Boolean(navigator && typeof navigator.push === 'function');
+  }
+
+  function rememberRouterContext(context) {
+    if (!context || !isUsableRouterNavigator(context.navigator)) return null;
+    cachedRouterNavigator = context.navigator;
+    cachedRouterContextFiber = context.fiber || null;
+    return cachedRouterNavigator;
+  }
+
+  function getCachedRouterLocation() {
+    const props = cachedRouterContextFiber?.memoizedProps;
+    if (
+      props?.location?.pathname
+      && props.navigator === cachedRouterNavigator
+      && isUsableRouterNavigator(props.navigator)
+    ) {
+      return props.location;
+    }
+    return null;
+  }
+
   function getReactRouterNavigatorFromSidebar() {
+    if (isUsableRouterNavigator(cachedRouterNavigator)) return cachedRouterNavigator;
+
     const candidates = [
       ...Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-id]')),
       ...Array.from(document.querySelectorAll('[data-app-action-sidebar-project-row]'))
     ];
 
-    const findNavigator = (fiber) => {
+    const findRouterContext = (fiber) => {
       let currentFiber = fiber;
       let fiberDepth = 0;
       while (currentFiber && fiberDepth < 160) {
@@ -1526,10 +1596,9 @@ function Get-CodexSidebarPagingPayload {
         const navigator = props?.navigator;
         if (
           props?.location
-          && navigator
-          && typeof navigator.push === 'function'
+          && isUsableRouterNavigator(navigator)
         ) {
-          return navigator;
+          return { fiber: currentFiber, navigator };
         }
         currentFiber = currentFiber.return;
         fiberDepth += 1;
@@ -1538,26 +1607,33 @@ function Get-CodexSidebarPagingPayload {
     };
 
     for (const candidate of candidates) {
-      const navigator = findNavigator(getReactFiberFromSubtree(candidate));
-      if (navigator) return navigator;
+      const context = findRouterContext(getReactFiberFromSubtree(candidate));
+      if (context) return rememberRouterContext(context);
     }
 
     // In newer builds the sidebar is rendered outside the router provider's
     // React ancestry. Fall back to the mounted document-wide router context;
     // otherwise a real synthetic-row click is reported as unavailable even
     // though Codex's navigator is live elsewhere in the same renderer.
+    if (Date.now() - routerFallbackLastScanAt < ROUTER_CONTEXT_FALLBACK_INTERVAL_MS) {
+      return null;
+    }
+    routerFallbackLastScanAt = Date.now();
     const seenFibers = new Set();
     for (const element of Array.from(document.querySelectorAll('*'))) {
       const fiber = getReactFiberForElement(element);
       if (!fiber || seenFibers.has(fiber)) continue;
       seenFibers.add(fiber);
-      const navigator = findNavigator(fiber);
-      if (navigator) return navigator;
+      const context = findRouterContext(fiber);
+      if (context) return rememberRouterContext(context);
     }
     return null;
   }
 
   function getReactRouterLocationFromSidebar() {
+    const cachedLocation = getCachedRouterLocation();
+    if (cachedLocation) return cachedLocation;
+
     const candidates = [
       ...Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-id]')),
       ...Array.from(document.querySelectorAll('[data-app-action-sidebar-project-row]'))
@@ -1568,7 +1644,8 @@ function Get-CodexSidebarPagingPayload {
       let fiberDepth = 0;
       while (currentFiber && fiberDepth < 160) {
         const props = currentFiber.memoizedProps;
-        if (props?.location?.pathname && props?.navigator?.push) {
+        if (props?.location?.pathname && isUsableRouterNavigator(props.navigator)) {
+          rememberRouterContext({ fiber: currentFiber, navigator: props.navigator });
           return props.location;
         }
         currentFiber = currentFiber.return;
@@ -1578,6 +1655,10 @@ function Get-CodexSidebarPagingPayload {
 
     // The Router provider can be outside the sidebar's React ancestry on
     // newer Codex builds, even though it still owns the active route.
+    if (Date.now() - routerFallbackLastScanAt < ROUTER_CONTEXT_FALLBACK_INTERVAL_MS) {
+      return null;
+    }
+    routerFallbackLastScanAt = Date.now();
     const seenFibers = new Set();
     for (const element of Array.from(document.querySelectorAll('*'))) {
       const fiber = getReactFiberForElement(element);
@@ -1587,7 +1668,8 @@ function Get-CodexSidebarPagingPayload {
       let fiberDepth = 0;
       while (currentFiber && fiberDepth < 160) {
         const props = currentFiber.memoizedProps;
-        if (props?.location?.pathname && props?.navigator?.push) {
+        if (props?.location?.pathname && isUsableRouterNavigator(props.navigator)) {
+          rememberRouterContext({ fiber: currentFiber, navigator: props.navigator });
           return props.location;
         }
         currentFiber = currentFiber.return;
@@ -1667,6 +1749,15 @@ function Get-CodexSidebarPagingPayload {
   function getLiveThreadCatalogState(scope, forceScan = false) {
     const familyBindings = scope?.node?.familyBindings;
     if (
+      !liveCatalogStateBinding
+      && typeof scope?.node?.cachedBindings?.entries !== 'function'
+    ) {
+      // The current WeakMap-backed store cannot be enumerated safely. Avoid
+      // even building its 8k+ family-member adapter when no catalog binding
+      // has already been identified.
+      return null;
+    }
+    if (
       !forceScan
       && liveCatalogStateLookupMissScope === scope
       && liveCatalogStateLookupMissFamilyBindings === familyBindings
@@ -1694,6 +1785,15 @@ function Get-CodexSidebarPagingPayload {
       }
       liveCatalogStateBinding = null;
     }
+
+    // On current Codex builds cachedBindings is a WeakMap and familyBindings
+    // can enumerate thousands of unrelated selectors. Calling scope.get on
+    // each one merely to discover the sidebar catalog evaluates React store
+    // snapshots; a partially initialized selector can throw inside Codex and
+    // trip its page error boundary even when our try/catch handles the read.
+    // Native sidebar rows remain available for Recents, so do not probe an
+    // unknown family binding. Keep the enumerable legacy binding path below.
+    if (cachedBindings.__codexPlusFamilyBindingSource === true) return null;
 
     for (const [binding] of cachedBindings.entries()) {
       let state = null;
@@ -2040,6 +2140,24 @@ function Get-CodexSidebarPagingPayload {
 
   function getLiveSidebarCatalog(forceScan) {
     return getReconciliationValue('liveSidebarCatalog', () => {
+    // During a synthetic existing-thread transition Codex temporarily swaps
+    // the mounted binding graph. Reading every cached binding in that gap can
+    // make the app store evaluate a stale selector (for example
+    // `pinnedTargets`) and throw inside React's snapshot reader. Recents was
+    // already built from the previous stable catalog, so keep that snapshot
+    // until the route/composer mount has settled instead of touching the
+    // transient store graph.
+    const holdCatalog = shouldHoldSidebarCatalog();
+    if (syntheticNavigationReveal && Date.now() >= syntheticNavigationReveal.expiresAt) {
+      syntheticNavigationReveal = null;
+    }
+    if (syntheticNavigationReveal || holdCatalog) {
+      // If startup has not produced a reusable catalog yet, return null as
+      // well. The native-row fallback in getRecentThreadEntries can keep the
+      // existing Recents DOM alive; touching the transient React binding
+      // graph here is what produces the pinnedTargets snapshot exception.
+      return lastLiveSidebarCatalog || null;
+    }
     const scope = getAppScopeFromSidebar();
     const fallback = () => {
       return lastLiveSidebarCatalog && Date.now() - lastLiveSidebarCatalogAt < LIVE_CATALOG_GAP_GRACE_MS
@@ -2123,9 +2241,30 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function getLiveThreadBranchById(threadId) {
-    const catalog = getLiveSidebarCatalog();
     const normalizedThreadId = normalizeThreadId(threadId);
-    if (!catalog || !normalizedThreadId) return '';
+    if (!normalizedThreadId) return '';
+
+    const domRow = Array.from(document.querySelectorAll('[data-codex-plus-thread-branch]'))
+      .find((row) => normalizeThreadId(
+        row.getAttribute('data-codex-plus-thread-id')
+        || row.getAttribute('data-app-action-sidebar-thread-id')
+      ) === normalizedThreadId);
+    const domBranch = normalizeText(domRow?.getAttribute('data-codex-plus-thread-branch'));
+    if (domBranch && domBranch.toLowerCase() !== 'unknown') return domBranch;
+
+    const nativeRow = getNativeThreadRows()
+      .find((row) => normalizeThreadId(getThreadIdForRow(row)) === normalizedThreadId);
+    const reactSummary = getReactThreadSummaryForRow(nativeRow)?.summary || null;
+    const reactBranch = normalizeText(
+      reactSummary?.branch
+      || reactSummary?.branchName
+      || reactSummary?.gitBranch
+      || reactSummary?.gitInfo?.branch
+    );
+    if (reactBranch) return reactBranch;
+
+    const catalog = getLiveSidebarCatalog();
+    if (!catalog) return '';
 
     const record = getLiveThreadRecordById(catalog, normalizedThreadId);
     const recordBranch = normalizeText(
@@ -2138,6 +2277,18 @@ function Get-CodexSidebarPagingPayload {
     });
     const projectGroup = match ? getProjectGroupForThreadKey(catalog, match[0]) : null;
     return normalizeText(projectGroup?.branch || projectGroup?.branchName);
+  }
+
+  function isManagedWorktreeThreadById(threadId) {
+    const normalizedThreadId = normalizeThreadId(threadId);
+    if (!normalizedThreadId) return false;
+    const catalog = getLiveSidebarCatalog();
+    const record = getLiveThreadRecordById(catalog, normalizedThreadId);
+    const nativeRow = getNativeThreadRows()
+      .find((row) => normalizeThreadId(getThreadIdForRow(row)) === normalizedThreadId);
+    const reactInfo = getReactThreadSummaryForRow(nativeRow);
+    const cwd = normalizeProjectId(record?.cwd || reactInfo?.summary?.cwd || reactInfo?.displayCwd);
+    return /(?:^|\\)\.codex\\worktrees\\[^\\]+\\[^\\]+$/.test(cwd);
   }
 
   function getLiveThreadTimestampMsById(catalog, threadId) {
@@ -2460,6 +2611,10 @@ function Get-CodexSidebarPagingPayload {
       return pendingSyntheticThreadId;
     }
 
+    // Do not resolve the router context before checking the synthetic reveal.
+    // The document-wide React-fiber fallback below is intentionally slow and
+    // can block the renderer while an existing thread is mounting. A pending
+    // synthetic navigation already has the authoritative id for this window.
     const pathname = String(getReactRouterLocationFromSidebar()?.pathname || '');
     const match = pathname.match(/^\/local\/([^/?#]+)/i);
     if (match) {
@@ -2925,6 +3080,7 @@ function Get-CodexSidebarPagingPayload {
 
   async function recoverActiveThreadRenderingAttempt(generation) {
     if (generation !== threadRenderRecoveryGeneration) return;
+    if (syntheticNavigationReveal && Date.now() < syntheticNavigationReveal.expiresAt) return;
 
     const threadId = normalizeThreadId(getActiveThreadId());
     if (!threadId) return;
@@ -3081,7 +3237,10 @@ function Get-CodexSidebarPagingPayload {
     document.addEventListener('visibilitychange', handleWake);
     window.addEventListener('focus', handleWake);
     window.addEventListener('pageshow', handleWake);
-    window.addEventListener('popstate', () => scheduleThreadRenderRecovery(500, true));
+    window.addEventListener('popstate', () => {
+      if (syntheticNavigationReveal && Date.now() < syntheticNavigationReveal.expiresAt) return;
+      scheduleThreadRenderRecovery(500, true);
+    });
     window.setTimeout(() => scheduleThreadRenderRecovery(THREAD_PRELOAD_START_DELAY_MS), 0);
   }
 
@@ -3091,11 +3250,6 @@ function Get-CodexSidebarPagingPayload {
 
     const row = target.closest('[data-app-action-sidebar-thread-id]');
     if (!row) return null;
-    const isSyntheticRow = Boolean(row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]'));
-    // Native Codex rows already own thread activation and history loading.
-    // Keep Plus's overlay and render-recovery work on synthetic copies only.
-    if (!isSyntheticRow) return null;
-
     // Cloned native rows expose pin/archive controls inside the same wrapper.
     if (target.closest('button[aria-label]') && !target.closest('[data-thread-title-trigger="true"]')) return null;
     return row;
@@ -3105,22 +3259,33 @@ function Get-CodexSidebarPagingPayload {
     const row = getThreadNavigationRowFromEvent(event);
     if (!row) return;
 
+    const isSyntheticRow = Boolean(row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]'));
     const threadId = normalizeThreadId(
       row.getAttribute('data-codex-plus-thread-id') || getThreadIdForRow(row)
     );
+    if (!threadId) return;
+    // Native navigation can swap the same app-store graph as synthetic
+    // navigation. Guard the catalog in capture phase, before Codex's row
+    // handler changes the route and cached bindings become unsafe to read.
+    sidebarCatalogGuardUntil = Date.now() + SYNTHETIC_NAVIGATION_REVEAL_MAX_MS;
+    if (!isSyntheticRow || event.type === 'pointerdown') return;
     if (
-      row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]')
-      && startupThreadPreloadCompletedIds.has(threadId)
+      startupThreadPreloadCompletedIds.has(threadId)
     ) {
       return;
     }
     startThreadNavigationLoading(threadId);
-    scheduleThreadRenderRecovery(1000, true);
+    // The native Codex route owns history loading for an existing thread. Do
+    // not start Plus's manager lookup or render-recovery path from this
+    // synthetic activation: the destination composer and virtualizer are
+    // still mounting at this point, and a React-scope scan can block the
+    // renderer long enough for Codex to enter its error boundary.
   }
 
   function startThreadNavigationLoadingMonitor() {
     if (window.__CODEX_PLUS_THREAD_NAVIGATION_LOADING_MONITOR) return;
     window.__CODEX_PLUS_THREAD_NAVIGATION_LOADING_MONITOR = true;
+    document.addEventListener('pointerdown', handleThreadNavigationEvent, true);
     document.addEventListener('pointerup', handleThreadNavigationEvent, true);
     document.addEventListener('click', handleThreadNavigationEvent, true);
   }
@@ -4255,73 +4420,64 @@ function Get-CodexSidebarPagingPayload {
     const threadId = normalizeThreadId(threadRow?.getAttribute('data-codex-plus-thread-id'));
     if (!threadId) return false;
 
-    const scope = getAppScopeFromSidebar();
-    if (!scope) return false;
-
-    const routerNavigator = getReactRouterNavigatorFromSidebar();
-    if (!routerNavigator || typeof routerNavigator.push !== 'function') return false;
-
-    const sourceProjectId = threadRow.getAttribute(SOURCE_PROJECT_ID_ATTR) || '';
-    const sourceProjectRow = findProjectRowById(sourceProjectId);
-    const sourceProjectWasClosed = Boolean(
-      sourceProjectId
-      && (
-        !sourceProjectRow
-        || (
-          sourceProjectRow.getAttribute('aria-expanded') !== 'true'
-          && sourceProjectRow.getAttribute('data-app-action-sidebar-project-collapsed') !== 'false'
-        )
-      )
-    );
-    const projectsToggle = getProjectsSectionToggle();
-    const projectsSectionWasClosed = Boolean(
-      projectsToggle && projectsToggle.getAttribute('aria-expanded') !== 'true'
-    );
-    if (sourceProjectWasClosed) suppressProjectThreads(sourceProjectId);
-    if (projectsSectionWasClosed) suppressProjectsSectionForNavigation(sourceProjectId);
-
-    // The mounted manager and router are already live. Importing Codex's
-    // private app bundle here blocks the first synthetic navigation for
-    // several seconds and can remain pending in secondary renderers.
-    const manager = getThreadHydrationManager(scope);
-    if (!manager) return false;
-
     try {
-      // Native active-task effects can expand Tasks during hydration as well
-      // as routing. Keep the user's collapsed state throughout both phases.
-      preserveCollapsedTasksForNavigation();
+      // Start the loading monitor before installing the pending id. Otherwise
+      // getActiveThreadId() would see the destination as already active and
+      // skip the transition overlay altogether.
+      startThreadNavigationLoading(threadId);
 
-      // Start the expensive history work before routing, but do not make the
-      // click wait for it. This matches native thread activation: the main
-      // route changes immediately and the conversation store fills in behind
-      // the new view.
-      const hydrationPromise = startThreadNavigationHydration(manager, threadId);
-      syntheticNavigationReveal = { threadId, expiresAt: Date.now() + THREAD_NAVIGATION_TIMEOUT_MS };
-      routerNavigator.push('/local/' + threadId);
-      syncSyntheticThreadActiveState();
-      window.setTimeout(syncSyntheticThreadActiveState, 50);
-      window.setTimeout(syncSyntheticThreadActiveState, 250);
-      stabilizeSuppressedProjectState(sourceProjectId, sourceProjectWasClosed);
-      stabilizeSuppressedProjectsSection(projectsSectionWasClosed);
+      // Mark the transition before touching the native row. During an existing
+      // thread remount Codex swaps the composer and binding graph; keeping Plus
+      // on its last stable catalog prevents a stale snapshot read while the
+      // native route is loading the destination.
+      syntheticNavigationReveal = {
+        threadId,
+        expiresAt: Date.now() + SYNTHETIC_NAVIGATION_REVEAL_MAX_MS
+      };
+      sidebarCatalogGuardUntil = Date.now() + SYNTHETIC_NAVIGATION_REVEAL_MAX_MS;
 
-      void hydrationPromise.then(() => {
-        if (normalizeThreadId(getActiveThreadId()) !== threadId) return;
-        // Hydration can finish after the route has mounted. Wake the mounted
-        // conversation view so a canonical history update is rendered without
-        // requiring another click or a route remount.
-        notifyThreadRenderSnapshot(manager, threadId);
-        window.dispatchEvent(new Event('resize'));
-        syncSyntheticThreadActiveState();
-        scheduleThreadRenderRecovery(0, true);
-      }).catch(() => {
-        // The route is already useful even when history hydration fails. The
-        // normal render-recovery monitor keeps the bounded retry behavior and
-        // the loading overlay reports the unresolved state to the user.
-        if (normalizeThreadId(getActiveThreadId()) === threadId) {
-          scheduleThreadRenderRecovery(THREAD_RENDER_RECOVERY_RETRY_MS, true);
-        }
-      });
-      return true;
+      // Synthetic rows are clones and have no React ownership of their own.
+      // Reuse the matching native row whenever it is mounted (including a
+      // hidden row in a collapsed native section) so Codex's own click handler
+      // performs the route change and history load. Calling router.push and
+      // hydrating the manager here races the existing-thread remount and can
+      // evaluate a stale `pinnedTargets` binding.
+      let sourceRow = findRowByThreadId(threadId);
+      if (!sourceRow) {
+        sourceRow = findSourceRow(
+          threadRow.getAttribute(SOURCE_LIST_ATTR) || '',
+          threadRow.getAttribute(SOURCE_TEXT_ATTR) || ''
+        );
+      }
+      if (sourceRow && dispatchRowClick(sourceRow)) {
+        window.setTimeout(syncSyntheticThreadActiveState, 0);
+        window.setTimeout(syncSyntheticThreadActiveState, 50);
+        window.setTimeout(syncSyntheticThreadActiveState, 250);
+        return true;
+      }
+
+      // A collapsed native project can unmount its rows. Give the existing
+      // source-row lookup a short, bounded chance to observe the row after
+      // Codex's own section reconciliation, without opening a second router
+      // or store path from the synthetic handler.
+      const sourceListLabel = threadRow.getAttribute(SOURCE_LIST_ATTR) || '';
+      if (sourceListLabel.startsWith('Scheduled tasks in ')) {
+        expandSourceProject(sourceListLabel);
+      }
+      sourceRow = await waitForSourceRow(
+        sourceListLabel,
+        threadRow.getAttribute(SOURCE_TEXT_ATTR) || '',
+        threadId
+      );
+      if (sourceRow && dispatchRowClick(sourceRow)) {
+        window.setTimeout(syncSyntheticThreadActiveState, 0);
+        window.setTimeout(syncSyntheticThreadActiveState, 50);
+        window.setTimeout(syncSyntheticThreadActiveState, 250);
+        return true;
+      }
+
+      syntheticNavigationReveal = null;
+      return false;
     } catch {
       if (syntheticNavigationReveal?.threadId === threadId) syntheticNavigationReveal = null;
       return false;
@@ -5005,6 +5161,17 @@ function Get-CodexSidebarPagingPayload {
     const normalizedThreadId = normalizeThreadId(threadId);
     if (!normalizedThreadId) return null;
 
+    // Modern Codex renders the thread id on the native row but does not
+    // always put its parent list behind an aria-labelled [role="list"]. The
+    // section-list walk below consequently misses a mounted source row even
+    // though the DOM already contains it. Resolve the native marker directly
+    // first, while still excluding our synthetic clone.
+    const directNativeRow = Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-id]'))
+      .filter((candidate) => !candidate.closest('[' + SYNTHETIC_ROW_ATTR + ']'))
+      .map((candidate) => candidate.closest('[role="listitem"]') || candidate)
+      .find((row) => normalizeThreadId(getThreadIdForRow(row)) === normalizedThreadId);
+    if (directNativeRow) return directNativeRow;
+
     return getSidebarSectionLists(document, (label, list) => !list.hasAttribute(SYNTHETIC_LIST_ATTR))
       .flatMap((list) => getSidebarRows(list))
       .find((row) => normalizeThreadId(getThreadIdForRow(row)) === normalizedThreadId) || null;
@@ -5140,6 +5307,7 @@ function Get-CodexSidebarPagingPayload {
     if (!threadId) return null;
 
     const visited = new Set();
+    let fallback = null;
     for (const fiber of getReactFiberCandidates(row)) {
       let currentFiber = fiber;
       let fiberDepth = 0;
@@ -5150,29 +5318,33 @@ function Get-CodexSidebarPagingPayload {
         const summaryThreadId = normalizeThreadId(
           summary?.conversationId || summary?.id || summary?.threadId
         );
-        if (summary && summaryThreadId === threadId) {
-          return {
+        if ((summary && summaryThreadId === threadId)
+          || (!summary && normalizeThreadId(props?.conversationId) === threadId)) {
+          const info = {
             summary,
+            displayCwd: normalizeProjectId(props.displayCwd),
             projectId: normalizeText(
               props.hoverCardProjectId
               || props.projectId
-              || summary.projectId
-              || summary.project?.id
+              || summary?.projectId
+              || summary?.project?.id
             ),
             projectTitle: normalizeText(
               props.hoverCardProjectLabel
               || props.projectLabel
-              || summary.projectName
-              || summary.project?.name
+              || summary?.projectName
+              || summary?.project?.name
             ),
             isProjectless: props.isProjectlessHoverCard === true
           };
+          if (info.projectId || info.projectTitle || info.isProjectless) return info;
+          fallback ||= info;
         }
         currentFiber = currentFiber.return;
         fiberDepth += 1;
       }
     }
-    return null;
+    return fallback;
   }
 
   function getNativePinnedThreadIds() {
@@ -5928,6 +6100,21 @@ function Get-CodexSidebarPagingPayload {
     return map;
   }
 
+  function getManagedWorktreeProject(cwd, projectTitleMap) {
+    // A Codex-managed worktree has a different cwd from its saved project.
+    // Restrict this fallback to that layout and a unique saved-project label;
+    // an ordinary Task in a project checkout must remain a Task.
+    const worktreePath = normalizeProjectId(cwd);
+    const match = worktreePath.match(/(?:^|\\)\.codex\\worktrees\\[^\\]+\\([^\\]+)$/);
+    if (!match) return null;
+    const worktreeName = normalizeText(match[1]).toLowerCase();
+    const matches = Array.from(projectTitleMap.entries())
+      .filter(([, title]) => normalizeText(title).toLowerCase() === worktreeName);
+    return matches.length === 1
+      ? { id: matches[0][0], title: matches[0][1] }
+      : null;
+  }
+
   function updateProjectThreadTimestamps() {
     const entries = getRecentThreadEntries();
     const byTitle = new Map(entries.map((entry) => [normalizeText(entry.title).toLowerCase(), entry]));
@@ -6599,12 +6786,16 @@ function Get-CodexSidebarPagingPayload {
       const summary = reactInfo?.summary || null;
       const liveRecord = getLiveThreadRecordById(catalog, id);
       const projectGroup = projectGroupByThreadId.get(id) || null;
-      const cwd = normalizeProjectId(liveRecord?.cwd || summary?.cwd);
+      const cwd = normalizeProjectId(liveRecord?.cwd || summary?.cwd || reactInfo?.displayCwd);
+      const worktreeProject = !reactInfo?.projectId && reactInfo?.isProjectless !== true
+        ? getManagedWorktreeProject(cwd, projectTitleMap)
+        : null;
       const projectId = normalizeText(
         projectGroup?.projectId
         || reactInfo?.projectId
         || summary?.projectId
         || summary?.project?.id
+        || worktreeProject?.id
       );
       const projectTitle = normalizeText(
         getProjectTitleFromGroup(projectGroup)
@@ -6613,8 +6804,9 @@ function Get-CodexSidebarPagingPayload {
         || summary?.project?.name
         || projectTitleMap.get(projectId)
         || projectTitleMap.get(cwd)
+        || worktreeProject?.title
       );
-      const kind = projectGroup || (projectId && !reactInfo?.isProjectless) ? 'project' : 'task';
+      const kind = projectGroup || worktreeProject || (projectId && !reactInfo?.isProjectless) ? 'project' : 'task';
       if (
         projectWindowContext
         && (
@@ -6733,16 +6925,15 @@ function Get-CodexSidebarPagingPayload {
       const cwd = normalizeProjectId(record.cwd);
       const id = normalizeThreadId(record.id);
       const projectGroup = projectGroupByThreadId.get(id) || getProjectGroupForThreadKey(catalog, threadKey);
-      // A task can use the same working directory as a project without being
-      // owned by that project. Only Codex's explicit project-group membership
-      // establishes project ownership; cwd is a display-name fallback after
-      // ownership has already been established.
-      // Tasks can run from a project checkout without explicit project-group
-      // membership. They still need the project name in synthetic Recents.
+      const worktreeProject = projectGroup ? null : getManagedWorktreeProject(cwd, projectTitleMap);
+      // A task can use the same checkout as a project without belonging to it.
+      // Only explicit membership or a uniquely matched Codex-managed worktree
+      // establishes ownership; an ordinary cwd is only a display-name hint.
       const projectTitle = getProjectTitleFromGroup(projectGroup)
+        || worktreeProject?.title
         || projectTitleMap.get(cwd)
         || '';
-      const kind = projectGroup ? 'project' : 'task';
+      const kind = projectGroup || worktreeProject ? 'project' : 'task';
       const isPinned = nativePinnedThreadIds.has(id);
       if (isPinned) continue;
       if (suppressedArchivedThreadIds.has(id)) continue;
@@ -6778,7 +6969,7 @@ function Get-CodexSidebarPagingPayload {
         projectWindowContext
         && (
           kind !== 'project'
-          || normalizeProjectId(projectGroup?.projectId || cwd) !== normalizeProjectId(projectWindowContext.id)
+          || normalizeProjectId(projectGroup?.projectId || worktreeProject?.id || cwd) !== normalizeProjectId(projectWindowContext.id)
         )
       ) continue;
 
@@ -6788,7 +6979,7 @@ function Get-CodexSidebarPagingPayload {
         displayTitle: title,
         cwd,
         projectTitle,
-        projectId: normalizeText(projectGroup?.projectId),
+        projectId: normalizeText(projectGroup?.projectId || worktreeProject?.id),
         branch: normalizeText(record.branch || record.branchName || record.gitBranch || record.gitInfo?.branch || projectGroup?.branch || projectGroup?.branchName),
         parentThreadId: parentThreadIdByChildId.get(id) || '',
         needsInput,
@@ -6819,6 +7010,7 @@ function Get-CodexSidebarPagingPayload {
       entriesByThreadId.set(id, {
         ...nativeEntry,
         ...existing,
+        kind: existing.kind === 'project' || nativeEntry.kind === 'project' ? 'project' : 'task',
         projectTitle: existing.projectTitle || nativeEntry.projectTitle,
         projectId: existing.projectId || nativeEntry.projectId,
         branch: existing.branch || nativeEntry.branch,
@@ -6917,6 +7109,7 @@ function Get-CodexSidebarPagingPayload {
       }
       if (entry.projectTitle) clone.setAttribute(THREAD_PROJECT_TITLE_ATTR, entry.projectTitle);
       if (entry.branch) clone.setAttribute(THREAD_BRANCH_ATTR, entry.branch);
+      else clone.removeAttribute(THREAD_BRANCH_ATTR);
       // Reapply the display label for existing synthetic rows too. Otherwise
       // a row created before the project-title formatter was available keeps
       // its old bidi ordering indefinitely.
@@ -7410,7 +7603,8 @@ function Get-CodexSidebarPagingPayload {
     getTaskbarWorkingDiagnostics,
     getTaskbarWorkingThreadCount,
     hasTaskbarNeedsInput,
-    getThreadBranchById: getLiveThreadBranchById
+    getThreadBranchById: getLiveThreadBranchById,
+    isManagedWorktreeThreadById
   };
   window.addEventListener('codex-plus-active-thread-working', handleImmediateComposerWorkingState);
   if (window.__CODEX_PLUS_ACTIVE_THREAD_WORKING_STATE?.working === true) {
