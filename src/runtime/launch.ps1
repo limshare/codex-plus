@@ -1898,11 +1898,14 @@ public static class CodexPlusNativeTaskbarIcon {
 }
 
 function Get-CodexPlusUnreadTaskbarOverlayIconHandle {
-    param([ValidateRange(0,99)][int]$UnreadCount)
+    param(
+        [ValidateRange(0,99)][int]$UnreadCount,
+        [ValidateRange(16,256)][int]$IconSize = 16
+    )
 
     if (-not $script:CodexPlusTaskbarOverlayIconHandles) { $script:CodexPlusTaskbarOverlayIconHandles = @{} }
     $count = [Math]::Min(99, [Math]::Max(0, $UnreadCount))
-    $cacheKey = 'unread-overlay-{0}' -f $count
+    $cacheKey = 'unread-overlay-{0}|size-{1}' -f $count, $IconSize
     if ($script:CodexPlusTaskbarOverlayIconHandles.ContainsKey($cacheKey)) {
         return [IntPtr]$script:CodexPlusTaskbarOverlayIconHandles[$cacheKey]
     }
@@ -1955,48 +1958,31 @@ public static class CodexPlusTaskbarOverlayNative {
         }
     }
 
-    public static int RefreshTaskbarIcon(IntPtr hwnd) {
-        var taskbar = (CodexPlusTaskbarList3)new CodexPlusTaskbarListClass();
-        try {
-            var init = taskbar.HrInit();
-            if (init != 0) return init;
-            var removed = taskbar.DeleteTab(hwnd);
-            if (removed != 0) return removed;
-            var added = taskbar.AddTab(hwnd);
-            if (added == 0) return 0;
-            var retry = taskbar.AddTab(hwnd);
-            return retry == 0 ? 0 : added;
-        } finally {
-            Marshal.ReleaseComObject(taskbar);
-        }
-    }
 }
 '@
         }
 
-        $iconSize = 16
-        $bitmap = [System.Drawing.Bitmap]::new($iconSize, $iconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $bitmap = [System.Drawing.Bitmap]::new($IconSize, $IconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-        $background = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(245, 24, 24, 27))
-        $border = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(245, 244, 244, 245), 1.0)
+        $background = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(245, 38, 37, 45))
         $foreground = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::White)
-        $fontSize = if ($count -lt 10) { 9.5 } else { 7.0 }
-        $font = [System.Drawing.Font]::new('Segoe UI', [float]$fontSize, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+        $fontSize = if ($count -lt 10) { [float](30.0 * ($IconSize / 40.0)) } else { [float](20.0 * ($IconSize / 40.0)) }
+        $font = [System.Drawing.Font]::new('Segoe UI', $fontSize, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
         $format = [System.Drawing.StringFormat]::new()
         $iconHandle = [IntPtr]::Zero
         try {
             $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
             $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $graphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
             $graphics.Clear([System.Drawing.Color]::Transparent)
-            $badgeRect = [System.Drawing.RectangleF]::new(0.5, 0.5, 15.0, 15.0)
+            $badgeRect = [System.Drawing.RectangleF]::new(0.5, 0.5, [float]($IconSize - 1.0), [float]($IconSize - 1.0))
             $graphics.FillEllipse($background, $badgeRect)
-            $graphics.DrawEllipse($border, $badgeRect)
             $format.Alignment = [System.Drawing.StringAlignment]::Center
             $format.LineAlignment = [System.Drawing.StringAlignment]::Center
             $graphics.DrawString([string]$count, $font, $foreground, $badgeRect, $format)
 
             $colorBitmapHandle = $bitmap.GetHbitmap([System.Drawing.Color]::Transparent)
-            $maskBitmap = [System.Drawing.Bitmap]::new($iconSize, $iconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $maskBitmap = [System.Drawing.Bitmap]::new($IconSize, $IconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
             $maskGraphics = [System.Drawing.Graphics]::FromImage($maskBitmap)
             try {
                 $maskGraphics.Clear([System.Drawing.Color]::Black)
@@ -2014,7 +2000,6 @@ public static class CodexPlusTaskbarOverlayNative {
             $format.Dispose()
             $font.Dispose()
             $foreground.Dispose()
-            $border.Dispose()
             $background.Dispose()
             $graphics.Dispose()
             $bitmap.Dispose()
@@ -2025,36 +2010,37 @@ public static class CodexPlusTaskbarOverlayNative {
 }
 
 function Get-CodexPlusWorkingTaskbarOverlayIconHandle {
-    param([ValidateRange(0,99)][int]$UnreadCount = 0)
+    param(
+        [ValidateRange(0,99)][int]$UnreadCount = 0,
+        [ValidateRange(16,256)][int]$IconSize = 16
+    )
 
     if (-not $script:CodexPlusTaskbarOverlayIconHandles) { $script:CodexPlusTaskbarOverlayIconHandles = @{} }
     $count = [Math]::Min(99, [Math]::Max(0, $UnreadCount))
-    $cacheKey = 'working-overlay-{0}' -f $count
+    $cacheKey = 'working-overlay-{0}|size-{1}' -f $count, $IconSize
     if ($script:CodexPlusTaskbarOverlayIconHandles.ContainsKey($cacheKey)) {
         return [IntPtr]$script:CodexPlusTaskbarOverlayIconHandles[$cacheKey]
     }
 
     try {
         Add-Type -AssemblyName System.Drawing
-        $iconSize = 16
-        $bitmap = [System.Drawing.Bitmap]::new($iconSize, $iconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $bitmap = [System.Drawing.Bitmap]::new($IconSize, $IconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
         try {
             $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
             $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+            $graphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
             $graphics.Clear([System.Drawing.Color]::Transparent)
 
             if ($count -gt 0) {
-                $background = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(245, 24, 24, 27))
-                $border = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(245, 244, 244, 245), 1.0)
+                $background = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(245, 38, 37, 45))
                 $foreground = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::White)
-                $fontSize = if ($count -lt 10) { 9.5 } else { 7.0 }
-                $font = [System.Drawing.Font]::new('Segoe UI', [float]$fontSize, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+                $fontSize = if ($count -lt 10) { [float](30.0 * ($IconSize / 40.0)) } else { [float](20.0 * ($IconSize / 40.0)) }
+                $font = [System.Drawing.Font]::new('Segoe UI', $fontSize, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
                 $format = [System.Drawing.StringFormat]::new()
                 try {
-                    $badgeRect = [System.Drawing.RectangleF]::new(0.5, 0.5, 15.0, 15.0)
+                    $badgeRect = [System.Drawing.RectangleF]::new(0.5, 0.5, [float]($IconSize - 1.0), [float]($IconSize - 1.0))
                     $graphics.FillEllipse($background, $badgeRect)
-                    $graphics.DrawEllipse($border, $badgeRect)
                     $format.Alignment = [System.Drawing.StringAlignment]::Center
                     $format.LineAlignment = [System.Drawing.StringAlignment]::Center
                     $graphics.DrawString([string]$count, $font, $foreground, $badgeRect, $format)
@@ -2062,20 +2048,20 @@ function Get-CodexPlusWorkingTaskbarOverlayIconHandle {
                     $format.Dispose()
                     $font.Dispose()
                     $foreground.Dispose()
-                    $border.Dispose()
                     $background.Dispose()
                 }
             }
 
             $tealBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 16, 185, 129))
             try {
-                $graphics.FillEllipse($tealBrush, 1, 1, 6, 6)
+                $tealSize = [Math]::Max(4, [int][Math]::Round($IconSize * 0.375))
+                $graphics.FillEllipse($tealBrush, 1, 1, $tealSize, $tealSize)
             } finally {
                 $tealBrush.Dispose()
             }
 
             $colorBitmapHandle = $bitmap.GetHbitmap([System.Drawing.Color]::Transparent)
-            $maskBitmap = [System.Drawing.Bitmap]::new($iconSize, $iconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+            $maskBitmap = [System.Drawing.Bitmap]::new($IconSize, $IconSize, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
             $maskGraphics = [System.Drawing.Graphics]::FromImage($maskBitmap)
             try {
                 $maskGraphics.Clear([System.Drawing.Color]::Black)
@@ -2309,8 +2295,9 @@ function Set-CodexNativeWindowTaskbarOverlay {
     $desiredState = if ($count -gt 0) { 'unread-{0}' -f $count } else { 'clear' }
     if ($StateMap.ContainsKey($stateKey) -and [string]$StateMap[$stateKey] -eq $desiredState) { return $false }
 
+    $smallSize = [CodexPlusNativeTaskbarIcon]::GetWindowIconSize($WindowHandle, $false)
     $iconHandle = if ($count -gt 0) {
-        Get-CodexPlusUnreadTaskbarOverlayIconHandle -UnreadCount $count
+        Get-CodexPlusUnreadTaskbarOverlayIconHandle -UnreadCount $count -IconSize $smallSize
     } else {
         [IntPtr]::Zero
     }
@@ -2363,22 +2350,22 @@ function Write-CodexNativeTaskbarIconChangeLog {
     }
 }
 
-function Write-CodexTaskbarShellRefreshLog {
+function Write-CodexTaskbarIconUpdateLog {
     param(
         [Parameter(Mandatory)][IntPtr]$WindowHandle,
         [Parameter(Mandatory)][string]$State,
         [AllowEmptyString()][string]$IconResource = '',
         [Parameter(Mandatory)][bool]$IdentityApplied,
-        [Parameter(Mandatory)][bool]$TaskbarRefreshed
+        [Parameter(Mandatory)][bool]$IconNotificationSent
     )
 
     if (-not (Get-Command -Name Write-ManagerLog -CommandType Function -ErrorAction SilentlyContinue)) { return }
-    Write-ManagerLog -Event 'taskbar-shell-icon-refresh' -Fields @{
+    Write-ManagerLog -Event 'taskbar-icon-updated-in-place' -Fields @{
         window_handle=$WindowHandle
         state=$State
         icon_resource=$IconResource
         identity_applied=$IdentityApplied
-        taskbar_refreshed=$TaskbarRefreshed
+        icon_notification_sent=$IconNotificationSent
         fresh_icon_resource=([bool]($IconResource -match '-[0-9a-f]{32}\.ico,0$'))
     }
 }
@@ -2449,7 +2436,7 @@ function Set-CodexNativeWindowTaskbarIcon {
                 icon_applied=$false
                 overlay_applied=$true
                 identity_applied=$false
-                taskbar_refreshed=$false
+                icon_notification_sent=$false
                 unread_count=[int]$effectiveUnreadCount
                 needs_input=$false
                 working=$false
@@ -2487,7 +2474,7 @@ function Set-CodexNativeWindowTaskbarIcon {
     $iconStateChanged = -not $hasTrackedState -or ([string]$StateMap[$stateKey] -ne $desiredState)
     $noAgentAccent = -not [bool]$AgentWindow
     $applied = $false
-    $taskbarIconRefreshed = $false
+    $taskbarIconNotificationSent = $false
     $taskbarIdentityApplied = $false
     $iconResource = ''
     if (-not $AgentWindow -and $desiredState -eq 'base') {
@@ -2537,14 +2524,6 @@ function Set-CodexNativeWindowTaskbarIcon {
                     -WindowHandle $WindowHandle `
                     -AppUserModelId $appUserModelId `
                     -IconResource $iconResource
-            }
-            try {
-                if (-not ('CodexPlusTaskbarOverlayNative' -as [type])) {
-                    Get-CodexPlusUnreadTaskbarOverlayIconHandle -UnreadCount 1 | Out-Null
-                }
-                $taskbarIconRefreshed = [CodexPlusTaskbarOverlayNative]::RefreshTaskbarIcon($WindowHandle) -eq 0
-            } catch {
-                $taskbarIconRefreshed = $false
             }
         }
     } else {
@@ -2601,51 +2580,42 @@ function Set-CodexNativeWindowTaskbarIcon {
                     -IconResource $iconResource
             }
         }
-        # Refresh the packaged taskbar button so Shell reloads the main HICON.
-        if ($taskbarIconUpdateNeeded) {
-            try {
-                if (-not ('CodexPlusTaskbarOverlayNative' -as [type])) {
-                    Get-CodexPlusUnreadTaskbarOverlayIconHandle -UnreadCount 1 | Out-Null
-                }
-                $taskbarIconRefreshed = [CodexPlusTaskbarOverlayNative]::RefreshTaskbarIcon($WindowHandle) -eq 0
-            } catch {
-                $taskbarIconRefreshed = $false
-            }
-        }
     }
     if ($taskbarIconUpdateNeeded) {
         # The first WM_SETICON is sent before the relaunch resource changes.
         # Shell can resolve that notification against the previous resource.
-        # Publish another native icon notification after the property store and
-        # taskbar button have been updated, for both working and idle states.
+        # Publish a native icon notification after the property store has been
+        # updated, for both working and idle states. The taskbar button itself
+        # stays registered, so Explorer keeps its existing position.
         $finalSmallIcon = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $false)
         $finalLargeIcon = [CodexPlusNativeTaskbarIcon]::GetWindowIcon($WindowHandle, $true)
-        $postIdentityIconApplied = [CodexPlusNativeTaskbarIcon]::SetWindowIcons($WindowHandle, $finalSmallIcon, $finalLargeIcon)
+        # Re-send WM_SETICON after updating the Shell properties. Never remove
+        # and re-add the taskbar button; that makes Explorer move its position.
+        $taskbarIconNotificationSent = [CodexPlusNativeTaskbarIcon]::SetWindowIcons($WindowHandle, $finalSmallIcon, $finalLargeIcon)
         if (Get-Command -Name Write-ManagerLog -CommandType Function -ErrorAction SilentlyContinue) {
             Write-ManagerLog -Event 'taskbar-post-identity-icon-notification' -Fields @{
                 window_handle=$WindowHandle
                 state=$desiredState
-                applied=[bool]$postIdentityIconApplied
+                applied=[bool]$taskbarIconNotificationSent
                 small_icon=[int64]$finalSmallIcon
                 large_icon=[int64]$finalLargeIcon
             }
         }
-        Write-CodexTaskbarShellRefreshLog `
+        Write-CodexTaskbarIconUpdateLog `
             -WindowHandle $WindowHandle `
             -State $desiredState `
             -IconResource $iconResource `
             -IdentityApplied ([bool]$taskbarIdentityApplied) `
-            -TaskbarRefreshed ([bool]$taskbarIconRefreshed)
+            -IconNotificationSent ([bool]$taskbarIconNotificationSent)
     }
-    if ($UnreadCount -gt 0 -or $ClearUnread -or $taskbarIconRefreshed -or $iconStateChanged) {
-        if ($taskbarIconRefreshed) { [void]$StateMap.Remove($overlayStateKey) }
+    if ($UnreadCount -gt 0 -or $ClearUnread -or $iconStateChanged) {
         $overlayApplied = Set-CodexNativeWindowTaskbarOverlay `
             -WindowHandle $WindowHandle `
             -UnreadCount $effectiveUnreadCount `
             -StateMap $StateMap
     }
     $StateMap[$stateKey] = $desiredState
-    $taskbarChanged = $applied -or $overlayApplied -or $taskbarIconRefreshed -or $taskbarIdentityApplied -or $iconStateChanged
+    $taskbarChanged = $applied -or $overlayApplied -or $taskbarIconNotificationSent -or $taskbarIdentityApplied -or $iconStateChanged
     if ($taskbarChanged -and (Get-Command -Name Write-ManagerLog -CommandType Function -ErrorAction SilentlyContinue)) {
         Write-ManagerLog -Event 'taskbar-icon-changed' -Fields @{
             window_handle=$WindowHandle
@@ -2655,14 +2625,14 @@ function Set-CodexNativeWindowTaskbarIcon {
             icon_applied=[bool]$applied
             overlay_applied=[bool]$overlayApplied
             identity_applied=[bool]$taskbarIdentityApplied
-            taskbar_refreshed=[bool]$taskbarIconRefreshed
+            icon_notification_sent=[bool]$taskbarIconNotificationSent
             icon_resource=$iconResource
             unread_count=[int]$effectiveUnreadCount
             needs_input=[bool]$effectiveNeedsInput
             working=[bool]$effectiveWorking
         }
     }
-    return ($applied -or $overlayApplied -or $taskbarIconRefreshed -or $taskbarIdentityApplied)
+    return ($applied -or $overlayApplied -or $taskbarIconNotificationSent -or $taskbarIdentityApplied)
 }
 
 function Set-CodexNativeWindowTitleForProcessWindow {
@@ -4705,6 +4675,28 @@ function Invoke-CodexCdpCommand {
     }
 }
 
+function Get-CodexCdpResponseFailure {
+    param([AllowNull()][AllowEmptyString()][string]$ResponseText)
+
+    # CDP reports a JavaScript exception thrown by Runtime.evaluate (including a
+    # SyntaxError in the payload) as a *successful* response that carries
+    # result.exceptionDetails. Callers must inspect it or the failure is silent.
+    if ([string]::IsNullOrWhiteSpace($ResponseText)) { return 'empty DevTools response' }
+    try {
+        $response = $ResponseText | ConvertFrom-Json
+    } catch {
+        return 'unparseable DevTools response'
+    }
+    if ($response.error) { return "DevTools error: $([string]$response.error.message)" }
+    $details = $response.result.exceptionDetails
+    if ($details) {
+        $description = [string]$details.exception.description
+        if (-not $description) { $description = [string]$details.text }
+        return "JavaScript exception: $description (payload line $(([int]$details.lineNumber) + 1), column $(([int]$details.columnNumber) + 1))"
+    }
+    return $null
+}
+
 function Invoke-CodexPlusInjectionForTarget {
     param(
         [Parameter(Mandatory)]$Target,
@@ -4726,7 +4718,31 @@ function Invoke-CodexPlusInjectionForTarget {
         }
 
     foreach ($command in $commands) {
-        Invoke-CodexCdpCommand -WebSocketDebuggerUrl $Target.webSocketDebuggerUrl -Command $command | Out-Null
+        # Invoke-CodexCdpCommand also emits the awaited WebSocket tasks; the
+        # DevTools JSON response is always the last pipeline item.
+        $responseText = Invoke-CodexCdpCommand -WebSocketDebuggerUrl $Target.webSocketDebuggerUrl -Command $command |
+            Select-Object -Last 1
+        $failure = Get-CodexCdpResponseFailure -ResponseText ([string]$responseText)
+        if ($failure) {
+            throw "Codex Plus payload injection failed ($($command.method)): $failure"
+        }
+    }
+
+    # A response without an exception is still not proof that the payload ran.
+    # The payload registers its version first, so require it in the live page.
+    $verifyCommand = New-CodexCdpCommand -Id 4 -Method 'Runtime.evaluate' -Params @{
+        expression = "typeof window.__CODEX_PLUS_PAYLOAD_VERSION === 'string' ? window.__CODEX_PLUS_PAYLOAD_VERSION : ''"
+        returnByValue = $true
+    }
+    $verifyText = Invoke-CodexCdpCommand -WebSocketDebuggerUrl $Target.webSocketDebuggerUrl -Command $verifyCommand |
+        Select-Object -Last 1
+    $verifyFailure = Get-CodexCdpResponseFailure -ResponseText ([string]$verifyText)
+    if ($verifyFailure) {
+        throw "Codex Plus payload verification failed: $verifyFailure"
+    }
+    $verifyValue = [string](([string]$verifyText | ConvertFrom-Json).result.result.value)
+    if ([string]::IsNullOrWhiteSpace($verifyValue)) {
+        throw 'Codex Plus payload verification failed: the page did not register __CODEX_PLUS_PAYLOAD_VERSION.'
     }
 
     $usageTitle = Get-CodexUsageWindowTitle

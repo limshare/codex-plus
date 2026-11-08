@@ -47,7 +47,11 @@ function Get-CodexNewChatButtonPayload {
     style.id = NATIVE_UTILITY_BAR_BOOTSTRAP_STYLE_ID;
     style.textContent = [
       'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail]:has(' + UTILITY_BAR_SCROLL_SELECTOR + ') { visibility: hidden !important; margin: 0 !important; transition: none !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; border: 1px solid rgba(0, 0, 0, 0.12) !important; border-bottom: 0 !important; background: #f1f1f1 !important; border-radius: 32px 32px 0 0 !important; box-sizing: border-box !important; }',
-      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { visibility: hidden !important; margin: 0 !important; transition: none !important; height: auto !important; min-height: 0 !important; border: 0 !important; background: transparent !important; border-radius: 0 !important; box-sizing: border-box !important; }',
+      // Only the utility rail needs to wait for its compact geometry. A queued
+      // follow-up can be the first rail mounted when an existing busy chat is
+      // opened, so hiding non-utility rails here can make the message remain
+      // invisible until an unrelated utility row finishes bootstrapping.
+      'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { visibility: visible !important; margin: 0 !important; padding-bottom: 0 !important; pointer-events: auto !important; z-index: 1 !important; transition: none !important; height: auto !important; min-height: 0 !important; border: 0 !important; background: transparent !important; border-radius: 0 !important; box-sizing: border-box !important; }',
       'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) [data-composer-rail-item] { border: 0 !important; background: transparent !important; border-radius: 0 !important; }',
       'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) * { border-color: transparent !important; }',
       'html:not([' + NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR + ']) [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + '))::after { content: none !important; display: none !important; border: 0 !important; }',
@@ -527,8 +531,9 @@ function Get-CodexNewChatButtonPayload {
       '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail] { margin: 0 !important; transition: none !important; }',
       '[' + NATIVE_UTILITY_BAR_SCOPE_ATTR + '] [data-composer-rail]:has(' + UTILITY_BAR_SCROLL_SELECTOR + ') { border: 1px solid rgba(0, 0, 0, 0.12) !important; border-bottom: 0 !important; background: #f1f1f1 !important; border-radius: 32px 32px 0 0 !important; box-sizing: border-box !important; height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; min-height: ' + NATIVE_UTILITY_BAR_HEIGHT + ' !important; transition: none !important; }',
       '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { border: 0 !important; }',
-      '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { height: auto !important; min-height: 0 !important; max-height: none !important; background: transparent !important; border-radius: 0 !important; }',
+      '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) { height: auto !important; min-height: 0 !important; max-height: none !important; padding-bottom: 0 !important; pointer-events: auto !important; z-index: 1 !important; background: transparent !important; border-radius: 0 !important; }',
       '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) [data-composer-rail-item] { border: 0 !important; background: transparent !important; border-radius: 0 !important; }',
+      '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) button { pointer-events: auto !important; }',
       '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + ')) * { border-color: transparent !important; }',
       '[data-codex-composer-root] [data-composer-rail][data-composer-rail-placement="above"]:not(:has(' + UTILITY_BAR_SCROLL_SELECTOR + '))::after { content: none !important; display: none !important; border: 0 !important; }',
       '[data-codex-composer-root] [data-above-composer-portal]:has([data-composer-rail][data-composer-rail-placement="above"]) { border: 0 !important; background: transparent !important; border-radius: 0 !important; box-shadow: none !important; }',
@@ -565,6 +570,9 @@ function Get-CodexNewChatButtonPayload {
         rail.style.removeProperty('height');
         rail.style.removeProperty('min-height');
         rail.style.removeProperty('max-height');
+        rail.style.setProperty('padding-bottom', '0px', 'important');
+        rail.style.setProperty('pointer-events', 'auto', 'important');
+        rail.style.setProperty('z-index', '1', 'important');
         rail.style.background = 'transparent';
         rail.style.backgroundImage = 'none';
         rail.style.borderRadius = '0px';
@@ -582,6 +590,9 @@ function Get-CodexNewChatButtonPayload {
           item.style.setProperty('border-radius', '0px', 'important');
           item.style.setProperty('box-shadow', 'none', 'important');
           item.style.background = 'transparent';
+        });
+        rail.querySelectorAll('button').forEach((button) => {
+          button.style.setProperty('pointer-events', 'auto', 'important');
         });
       } else {
         rail.style.removeProperty('border');
@@ -1000,6 +1011,26 @@ function Get-CodexNewChatButtonPayload {
     const currentButton = findCurrentProjectButton();
     const selectedName = readProjectButtonName(currentButton);
     if (selectedName) return selectedName;
+
+    // Tasks also appear in their project section. When the active thread was
+    // opened from its ordinary project row, use the synthetic task catalog to
+    // recover that same project's label for the persistent composer row.
+    const conversationId = normalizeText(currentComposerConversationId(findComposerRoot()))
+      .replace(/^(?:local|remote):/i, '');
+    if (conversationId) {
+      const matchingProjectTask = Array.from(document.querySelectorAll(
+        '[data-codex-plus-sidebar-synthetic-row="threads"][data-codex-plus-thread-project-title]'
+      )).find((row) => {
+        const rowId = normalizeText(
+          row.getAttribute('data-codex-plus-thread-id')
+          || row.getAttribute('data-app-action-sidebar-thread-id')
+        ).replace(/^(?:local|remote):/i, '');
+        return rowId === conversationId;
+      });
+      const projectTitle = normalizeText(matchingProjectTask?.getAttribute('data-codex-plus-thread-project-title'));
+      if (projectTitle) return projectTitle;
+    }
+
     // A blank composer is the source of truth for the new chat.  The active
     // sidebar row can still point at the previous task/project while native
     // navigation is settling, so never fall through to that stale context

@@ -89,8 +89,8 @@
                   {
                       "path":  "src/codex/new-chat-button.ps1",
                       "target":  "src/codex/new-chat-button.ps1",
-                      "size":  81348,
-                      "sha256":  "bb092dce2cbbcdb78faa2da415344f9f82abc377fc49931ec5a336d6822bd88e"
+                      "size":  83383,
+                      "sha256":  "39c7ad4cb9f8d79020c9e058339c62a7ec41c32c140472ac5e84dfbc0a9eb96c"
                   },
                   {
                       "path":  "src/codex/new-window-button.ps1",
@@ -179,8 +179,8 @@
                   {
                       "path":  "src/runtime/launch.ps1",
                       "target":  "src/runtime/launch.ps1",
-                      "size":  206322,
-                      "sha256":  "a9b5971f7438913b3795aff8965a65e4a495a6a1524d1517c7f2b904d180bea9"
+                      "size":  205341,
+                      "sha256":  "33c44391eb97938a38225f07c01e50ce568fa6377d18eb3db75e95feefe52f67"
                   },
                   {
                       "path":  "src/runtime/patching.ps1",

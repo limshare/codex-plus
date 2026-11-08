@@ -3332,21 +3332,25 @@ function Get-CodexSidebarPagingPayload {
     }
   }
 
+  function getNativeThreadUnreadIndicator(row) {
+    if (!row) return null;
+    const button = getSyntheticThreadButton(row);
+    if (!button) return null;
+
+    return Array.from(button.querySelectorAll('*')).find((candidate) => {
+      if (candidate.hasAttribute(THREAD_UNREAD_INDICATOR_ATTR)) return false;
+      if (!candidate.classList.contains('shrink-0') || !candidate.classList.contains('group-hover:hidden')) return false;
+      return Boolean(candidate.querySelector('.icon-xs.relative.scale-50 .absolute.inset-0.rounded-full'));
+    }) || null;
+  }
+
   function getThreadUnreadIndicator(row) {
     if (!row) return null;
 
     const owned = row.querySelector('[' + THREAD_UNREAD_INDICATOR_ATTR + ']');
     if (owned) return owned;
 
-    const button = getSyntheticThreadButton(row);
-    if (!button) return null;
-
-    const indicator = Array.from(button.children).find((candidate) => {
-      if (!candidate.classList.contains('shrink-0')) return false;
-      return Boolean(candidate.querySelector('.icon-xs.relative.scale-50 .absolute.inset-0.rounded-full'));
-    }) || null;
-
-    return indicator;
+    return getNativeThreadUnreadIndicator(row);
   }
 
   function getThreadNeedsInputIndicator(row) {
@@ -3588,6 +3592,15 @@ function Get-CodexSidebarPagingPayload {
     const existing = row.querySelector('[' + THREAD_UNREAD_INDICATOR_ATTR + ']');
     const threadId = normalizeThreadId(row.getAttribute('data-codex-plus-thread-id') || getThreadIdForRow(row));
     const nativeUnread = nativeRow ? getNativeThreadUnreadState(nativeRow) : null;
+    // Synthetic Recents rows are cloned from native rows, which may already
+    // contain Codex's unread dot. Remove that cloned dot so the Plus-owned
+    // status rail below remains the only visible unread indicator.
+    if (isSyntheticRecentRow(row)) {
+      const clonedNativeIndicator = getNativeThreadUnreadIndicator(row);
+      if (clonedNativeIndicator && !clonedNativeIndicator.hasAttribute(THREAD_UNREAD_INDICATOR_ATTR)) {
+        clonedNativeIndicator.remove();
+      }
+    }
     const liveUnreadKnown = liveRecord?.unreadStateKnown === true;
     const liveUnread = liveUnreadKnown
       ? Boolean(liveRecord?.hasUnreadTurn || Number(liveRecord?.unreadCount || 0) > 0)
@@ -4594,7 +4607,11 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function stripThreadTimestampSuffix(label) {
-    return normalizeText(label).replace(/\s+\[[^\]]+\]$/, '').trim();
+    return normalizeText(label)
+      .replace(/\s*>\s*New window/gi, '')
+      .replace(/\s+\[[^\]]+\]$/, '')
+      .replace(/\s*>\s*New window/gi, '')
+      .trim();
   }
 
   function formatThreadModifiedTime(updatedMs) {
@@ -4614,6 +4631,20 @@ function Get-CodexSidebarPagingPayload {
 
   function getThreadBaseLabel(row) {
     if (!row) return '';
+
+    // Project rows can inherit a stale thread title from Codex's accessible
+    // label (for example, "Project > New window"). The project label attribute
+    // is the source of truth for these rows, so never use the rendered thread
+    // text as their base label.
+    if (row.hasAttribute('data-app-action-sidebar-project-row')) {
+      const projectLabel = getProjectLabelForRow(row);
+      if (projectLabel) {
+        if (row.getAttribute(THREAD_BASE_LABEL_ATTR) !== projectLabel) {
+          row.setAttribute(THREAD_BASE_LABEL_ATTR, projectLabel);
+        }
+        return projectLabel;
+      }
+    }
 
     const explicit = normalizeText(row.getAttribute(THREAD_BASE_LABEL_ATTR));
     if (explicit) return explicit;
@@ -5368,9 +5399,16 @@ function Get-CodexSidebarPagingPayload {
       const directLabel = normalizeText(row.getAttribute('data-app-action-sidebar-project-label'));
       if (directLabel) return stripThreadTimestampSuffix(directLabel);
 
-      const explicitLabel = row.querySelector('[data-app-action-sidebar-project-label]');
-      const explicitText = stripThreadTimestampSuffix(normalizeText(textOf(explicitLabel)));
-      if (explicitText) return explicitText;
+      const explicitElem = row.querySelector('[data-app-action-sidebar-project-label]');
+      const explicitAttr = normalizeText(explicitElem?.getAttribute('data-app-action-sidebar-project-label'));
+      if (explicitAttr) return stripThreadTimestampSuffix(explicitAttr);
+
+      const explicitText = stripThreadTimestampSuffix(normalizeText(textOf(explicitElem)));
+      if (explicitText) {
+        const cleaned = explicitText.replace(/\s*>\s*New window/gi, '').replace(/\s*\[\d+\s*[mhd]\]/gi, '').trim();
+        if (cleaned) return cleaned;
+        return explicitText;
+      }
 
       const projectId = getProjectIdForRow(row);
       if (!projectId) return '';
@@ -5418,14 +5456,19 @@ function Get-CodexSidebarPagingPayload {
     const threadId = normalizeThreadId(getThreadIdForRow(row));
     if (!threadId) return '';
 
-    const catalog = getLiveSidebarCatalog();
-    if (!catalog) return '';
-
-    const projectGroup = (catalog.projectGroups || []).find((group) => {
+    const projectGroups = getLiveProjectCatalogGroups();
+    const projectGroup = (projectGroups || []).find((group) => {
       return Array.isArray(group?.threadKeys)
         && group.threadKeys.some((candidate) => normalizeThreadId(candidate) === threadId);
     });
-    const projectTitle = getProjectTitleFromGroup(projectGroup);
+    let projectTitle = getProjectTitleFromGroup(projectGroup);
+    if (!projectTitle) {
+      const projectTitleMap = getProjectTitleMap();
+      const reactInfo = getReactThreadSummaryForRow(row);
+      const summary = reactInfo?.summary || null;
+      const cwd = normalizeProjectId(summary?.cwd || reactInfo?.displayCwd);
+      projectTitle = getProjectTitleForPath(cwd, projectTitleMap);
+    }
     if (projectTitle) row.setAttribute(THREAD_PROJECT_TITLE_ATTR, projectTitle);
     return projectTitle;
   }
@@ -5472,7 +5515,10 @@ function Get-CodexSidebarPagingPayload {
         return formatProjectThreadLabel(title, pinnedProjectTitle);
       }
       if (pinnedProjectTitle) return title;
-      return title + ' (task)';
+      if (row.getAttribute(THREAD_KIND_ATTR) === 'task' || kind === 'task') {
+        return title + ' (task)';
+      }
+      return title;
     }
 
     return title;
@@ -5486,7 +5532,15 @@ function Get-CodexSidebarPagingPayload {
       if (projectWindowContext) return title;
       return formatProjectThreadLabel(title, projectTitle);
     }
-    return entry?.kind === 'project' ? title : title + ' (task)';
+    if (entry?.kind === 'task') {
+      return title + ' (task)';
+    }
+    return title;
+  }
+
+  function isPlaceholderTaskTitle(title) {
+    const normalized = normalizeText(title).toLowerCase();
+    return normalized === 'new task';
   }
 
   function isPlaceholderThreadTitle(title) {
@@ -5513,13 +5567,13 @@ function Get-CodexSidebarPagingPayload {
     const renderedBaseLabel = stripThreadProjectMarker(requestedBaseLabel, projectTitle);
     const isTasksList = titleElement?.closest('[role="list"]')?.getAttribute('aria-label') === 'Tasks';
     const isTaskThread = row.getAttribute(THREAD_KIND_ATTR) === 'task';
-    const markerText = isTaskThread
-      ? '(task)'
-      : projectTitle
+    const markerText = projectTitle
       ? '(' + projectTitle + ')'
-      : (/(^|\s)\(task\)(?:\s|$)/.test(normalizeText(label))
-        || /(^|\s)\(task\)$/.test(requestedBaseLabel)
-        || isTasksList ? '(task)' : '');
+      : (isTaskThread
+        ? '(task)'
+        : (/(^|\s)\(task\)(?:\s|$)/.test(normalizeText(label))
+          || /(^|\s)\(task\)$/.test(requestedBaseLabel)
+          || (isTasksList && isTaskThread) ? '(task)' : ''));
     const timestampMs = Number((updatedMs ?? getThreadTimestampMsForRow(row)) || 0);
     const nextTimestampLabel = formatThreadModifiedTime(timestampMs);
     const nextLabel = appendThreadTimestampToLabel(renderedBaseLabel, timestampMs);
@@ -6087,17 +6141,198 @@ function Get-CodexSidebarPagingPayload {
     if (shell) shell.remove();
   }
 
+  function getLiveProjectCatalogGroups() {
+    const groups = [];
+    const liveCatalog = getLiveSidebarCatalog();
+    if (Array.isArray(liveCatalog?.projectGroups)) {
+      for (const group of liveCatalog.projectGroups) {
+        groups.push({
+          projectId: normalizeProjectId(group?.projectId || group?.path || ''),
+          label: getProjectTitleFromGroup(group),
+          path: normalizeProjectId(group?.path || ''),
+          rootPaths: Array.isArray(group?.rootPaths) ? group.rootPaths.map(normalizeProjectId) : (group?.path ? [normalizeProjectId(group.path)] : []),
+          threadKeys: Array.isArray(group?.threadKeys) ? group.threadKeys.map(normalizeLiveThreadKey) : []
+        });
+      }
+    }
+
+    const fiberCandidates = [
+      ...Array.from(document.querySelectorAll('[data-app-action-sidebar-section-toggle], button')),
+      document.querySelector('nav'),
+      document.querySelector('[aria-label="Chat history"]'),
+      document.querySelector(SIDEBAR_ROOT_SELECTOR)
+    ].filter(Boolean);
+
+    for (const el of fiberCandidates) {
+      for (const fiber of getReactFiberCandidates(el)) {
+        let f = fiber;
+        let depth = 0;
+        while (f && depth < 40) {
+          for (const key of ['projectGroups', 'codexProjectGroups', 'visibleThreadLists', 'items', 'projects']) {
+            const val = f.memoizedProps?.[key];
+            if (Array.isArray(val) && val.length > 0 && val[0]?.projectId && (val[0]?.label || val[0]?.name)) {
+              for (const g of val) {
+                const rowId = normalizeProjectId(g?.projectId || g?.path || '');
+                const rowLabel = normalizeText(g?.label || g?.name || '');
+                const groupKey = rowId || normalizeProjectId(g?.path) || normalizeProjectId(rowLabel);
+                const existing = groups.find((item) => normalizeProjectId(item?.projectId || item?.path || item?.label) === groupKey);
+                if (existing) {
+                  if (Array.isArray(g?.threadKeys)) {
+                    const combined = new Set([...existing.threadKeys, ...g.threadKeys.map(normalizeLiveThreadKey)]);
+                    existing.threadKeys = Array.from(combined);
+                  }
+                  if (!existing.path && g?.path) existing.path = normalizeProjectId(g.path);
+                  if (!existing.rootPaths?.length && g?.rootPaths) existing.rootPaths = g.rootPaths.map(normalizeProjectId);
+                  if (!existing.label && rowLabel) existing.label = rowLabel;
+                  if (!existing.projectId && rowId) existing.projectId = rowId;
+                } else {
+                  groups.push({
+                    projectId: rowId,
+                    label: rowLabel,
+                    path: normalizeProjectId(g?.path || ''),
+                    rootPaths: Array.isArray(g?.rootPaths) ? g.rootPaths.map(normalizeProjectId) : (g?.path ? [normalizeProjectId(g.path)] : []),
+                    threadKeys: Array.isArray(g?.threadKeys) ? g.threadKeys.map(normalizeLiveThreadKey) : []
+                  });
+                }
+              }
+            }
+          }
+          let s = f.memoizedState;
+          while (s) {
+            if (s.memoizedState && typeof s.memoizedState === 'object') {
+              for (const key of ['projectGroups', 'codexProjectGroups', 'visibleThreadLists', 'projects', 'groups']) {
+                const val = s.memoizedState[key];
+                if (Array.isArray(val) && val.length > 0 && val[0]?.projectId && (val[0]?.label || val[0]?.name)) {
+                  for (const g of val) {
+                    const rowId = normalizeProjectId(g?.projectId || g?.path || '');
+                    const rowLabel = normalizeText(g?.label || g?.name || '');
+                    const groupKey = rowId || normalizeProjectId(g?.path) || normalizeProjectId(rowLabel);
+                    const existing = groups.find((item) => normalizeProjectId(item?.projectId || item?.path || item?.label) === groupKey);
+                    if (existing) {
+                      if (Array.isArray(g?.threadKeys)) {
+                        const combined = new Set([...existing.threadKeys, ...g.threadKeys.map(normalizeLiveThreadKey)]);
+                        existing.threadKeys = Array.from(combined);
+                      }
+                      if (!existing.path && g?.path) existing.path = normalizeProjectId(g.path);
+                      if (!existing.rootPaths?.length && g?.rootPaths) existing.rootPaths = g.rootPaths.map(normalizeProjectId);
+                      if (!existing.label && rowLabel) existing.label = rowLabel;
+                      if (!existing.projectId && rowId) existing.projectId = rowId;
+                    } else {
+                      groups.push({
+                        projectId: rowId,
+                        label: rowLabel,
+                        path: normalizeProjectId(g?.path || ''),
+                        rootPaths: Array.isArray(g?.rootPaths) ? g.rootPaths.map(normalizeProjectId) : (g?.path ? [normalizeProjectId(g.path)] : []),
+                        threadKeys: Array.isArray(g?.threadKeys) ? g.threadKeys.map(normalizeLiveThreadKey) : []
+                      });
+                    }
+                  }
+                }
+              }
+            }
+            s = s.next;
+          }
+          f = f.return;
+          depth++;
+        }
+      }
+    }
+
+    const projectsList = resolveSidebarSectionList({ key: 'projects', title: 'Projects' });
+    const projectRows = [
+      ...Array.from(document.querySelectorAll('[data-app-action-sidebar-project-row]')),
+      ...(projectsList ? getSidebarRows(projectsList) : [])
+    ];
+    for (const row of projectRows) {
+      const rowId = normalizeProjectId(getProjectIdForRow(row));
+      const rowLabel = getProjectLabelForRow(row) || stripThreadTimestampSuffix(textOf(row));
+      let fiberGroup = null;
+      for (const fiber of getReactFiberCandidates(row)) {
+        const p = fiber?.memoizedProps;
+        const g = p?.project?.group || p?.group || p?.projectGroup;
+        if (g) {
+          fiberGroup = g;
+          break;
+        }
+      }
+      const domThreadKeys = [];
+      for (const threadEl of Array.from(row.querySelectorAll('[data-app-action-sidebar-thread-id]'))) {
+        const tid = threadEl.getAttribute('data-app-action-sidebar-thread-id');
+        if (tid) domThreadKeys.push(tid);
+      }
+      if (rowLabel) {
+        const schedList = getNonSyntheticSidebarSectionListByLabel(document, 'Scheduled tasks in ' + rowLabel);
+        if (schedList) {
+          for (const threadEl of Array.from(schedList.querySelectorAll('[data-app-action-sidebar-thread-id]'))) {
+            const tid = threadEl.getAttribute('data-app-action-sidebar-thread-id');
+            if (tid) domThreadKeys.push(tid);
+          }
+        }
+      }
+      const groupKey = rowId || normalizeProjectId(fiberGroup?.path) || normalizeProjectId(rowLabel);
+      const existingGroup = groups.find((g) => normalizeProjectId(g?.projectId || g?.path || g?.label) === groupKey);
+      if (existingGroup) {
+        const combinedKeys = new Set([
+          ...(Array.isArray(existingGroup.threadKeys) ? existingGroup.threadKeys : []),
+          ...(Array.isArray(fiberGroup?.threadKeys) ? fiberGroup.threadKeys.map(normalizeLiveThreadKey) : []),
+          ...domThreadKeys.map(normalizeLiveThreadKey)
+        ]);
+        existingGroup.threadKeys = Array.from(combinedKeys);
+        if (!existingGroup.path && fiberGroup?.path) existingGroup.path = normalizeProjectId(fiberGroup.path);
+        if (!existingGroup.rootPaths?.length && fiberGroup?.rootPaths) existingGroup.rootPaths = fiberGroup.rootPaths.map(normalizeProjectId);
+        if (!existingGroup.label && (rowLabel || fiberGroup?.label)) existingGroup.label = rowLabel || fiberGroup?.label;
+        if (!existingGroup.projectId && (rowId || fiberGroup?.projectId)) existingGroup.projectId = rowId || normalizeProjectId(fiberGroup?.projectId);
+      } else {
+        groups.push({
+          projectId: rowId || normalizeProjectId(fiberGroup?.projectId || ''),
+          label: rowLabel || fiberGroup?.label || '',
+          path: normalizeProjectId(fiberGroup?.path || ''),
+          rootPaths: Array.isArray(fiberGroup?.rootPaths) ? fiberGroup.rootPaths.map(normalizeProjectId) : (fiberGroup?.path ? [normalizeProjectId(fiberGroup.path)] : []),
+          threadKeys: Array.from(new Set([
+            ...(Array.isArray(fiberGroup?.threadKeys) ? fiberGroup.threadKeys.map(normalizeLiveThreadKey) : []),
+            ...domThreadKeys.map(normalizeLiveThreadKey)
+          ]))
+        });
+      }
+    }
+    return groups;
+  }
+
   function getProjectTitleMap() {
     const map = new Map();
+    const groups = getLiveProjectCatalogGroups();
+    for (const group of groups) {
+      const title = getProjectTitleFromGroup(group);
+      if (!title) continue;
+      if (group.projectId) map.set(normalizeProjectId(group.projectId), title);
+      if (group.path) map.set(normalizeProjectId(group.path), title);
+      for (const root of Array.isArray(group.rootPaths) ? group.rootPaths : []) {
+        if (root) map.set(normalizeProjectId(root), title);
+      }
+    }
     const projectsList = resolveSidebarSectionList({ key: 'projects', title: 'Projects' });
     for (const row of getSidebarRows(projectsList)) {
       const projectId = normalizeProjectId(getProjectIdForRow(row));
       const projectTitle = getProjectLabelForRow(row) || stripThreadTimestampSuffix(textOf(row));
-      if (projectId && projectTitle) {
+      if (projectId && projectTitle && !map.has(projectId)) {
         map.set(projectId, projectTitle);
       }
     }
     return map;
+  }
+
+  function getProjectTitleForPath(cwd, projectTitleMap) {
+    if (!cwd || !projectTitleMap) return '';
+    const normalizedCwd = normalizeProjectId(cwd);
+    if (projectTitleMap.has(normalizedCwd)) return projectTitleMap.get(normalizedCwd);
+    for (const [pathKey, title] of projectTitleMap.entries()) {
+      if (pathKey.includes('\\') || pathKey.includes('/')) {
+        if (normalizedCwd === pathKey || normalizedCwd.startsWith(pathKey + '\\') || normalizedCwd.startsWith(pathKey + '/')) {
+          return title;
+        }
+      }
+    }
+    return '';
   }
 
   function getManagedWorktreeProject(cwd, projectTitleMap) {
@@ -6766,10 +7001,12 @@ function Get-CodexSidebarPagingPayload {
 
     const projectTitleMap = getProjectTitleMap();
     const nativeThreadTitleMap = getNativeThreadTitleMap();
+    const nativeThreadRowsByThreadId = getNativeThreadRowsByThreadId();
     const nativePinnedThreadIds = getNativePinnedThreadIds();
     const entriesByThreadId = new Map();
     const projectGroupByThreadId = new Map();
-    for (const group of catalog?.projectGroups || []) {
+    const projectGroups = getLiveProjectCatalogGroups();
+    for (const group of projectGroups) {
       for (const threadKey of Array.isArray(group?.threadKeys) ? group.threadKeys : []) {
         const threadId = normalizeThreadId(threadKey);
         if (threadId && !projectGroupByThreadId.has(threadId)) {
@@ -6782,31 +7019,81 @@ function Get-CodexSidebarPagingPayload {
       const id = normalizeThreadId(getThreadIdForRow(row));
       if (!id || nativePinnedThreadIds.has(id)) continue;
 
+      const nativeRow = nativeThreadRowsByThreadId.get(id) || row;
+      const nativeProjectRow = nativeRow?.closest?.('[data-app-action-sidebar-project-row]') || null;
+      const nativeProjectListLabel = normalizeText(
+        nativeRow?.closest?.('[role="list"]')?.getAttribute('aria-label')
+      );
+      const nativeProjectTitleFromList = nativeProjectListLabel.startsWith('Scheduled tasks in ')
+        ? normalizeText(nativeProjectListLabel.slice('Scheduled tasks in '.length))
+        : '';
+      const nativeProjectId = normalizeText(getProjectIdForRow(nativeProjectRow));
+
       const reactInfo = getReactThreadSummaryForRow(row);
       const summary = reactInfo?.summary || null;
       const liveRecord = getLiveThreadRecordById(catalog, id);
       const projectGroup = projectGroupByThreadId.get(id) || null;
       const cwd = normalizeProjectId(liveRecord?.cwd || summary?.cwd || reactInfo?.displayCwd);
-      const worktreeProject = !reactInfo?.projectId && reactInfo?.isProjectless !== true
-        ? getManagedWorktreeProject(cwd, projectTitleMap)
-        : null;
+      const hasNativeProjectMembership = Boolean(nativeProjectRow || nativeProjectTitleFromList);
+      const worktreeProject = projectGroup || hasNativeProjectMembership
+        ? null
+        : (!reactInfo?.projectId && reactInfo?.isProjectless !== true ? getManagedWorktreeProject(cwd, projectTitleMap) : null);
+      const nativeProjectIdFromList = nativeProjectTitleFromList
+        ? Array.from(projectTitleMap.entries()).find(([, title]) => (
+          normalizeText(title).toLowerCase() === nativeProjectTitleFromList.toLowerCase()
+        ))?.[0] || ''
+        : '';
       const projectId = normalizeText(
         projectGroup?.projectId
+        || nativeProjectId
+        || nativeProjectIdFromList
         || reactInfo?.projectId
         || summary?.projectId
         || summary?.project?.id
         || worktreeProject?.id
       );
+      const nativeProjectTitle = normalizeText(
+        getProjectLabelForRow(nativeProjectRow)
+        || nativeProjectTitleFromList
+        || getProjectTitleForThreadRow(nativeRow)
+        || projectTitleMap.get(normalizeProjectId(nativeProjectId))
+      );
       const projectTitle = normalizeText(
         getProjectTitleFromGroup(projectGroup)
+        || nativeProjectTitle
         || reactInfo?.projectTitle
         || summary?.projectName
         || summary?.project?.name
         || projectTitleMap.get(projectId)
         || projectTitleMap.get(cwd)
+        || getProjectTitleForPath(cwd, projectTitleMap)
         || worktreeProject?.title
       );
-      const kind = projectGroup || worktreeProject || (projectId && !reactInfo?.isProjectless) ? 'project' : 'task';
+
+      const title = normalizeText(
+        liveRecord?.title
+        || summary?.title
+        || nativeThreadTitleMap.get(id)
+        || getThreadBaseLabel(row)
+        || getThreadTitleForRow(row)
+      );
+      if (!title) continue;
+
+      const isExplicitTask = Boolean(
+        reactInfo?.isTask === true
+        || summary?.isTask === true
+        || liveRecord?.kind === 'task'
+        || row.getAttribute(THREAD_KIND_ATTR) === 'task'
+        || isPlaceholderTaskTitle(title)
+      );
+      const hasProject = Boolean(
+        projectGroup
+        || hasNativeProjectMembership
+        || worktreeProject
+        || projectTitle
+        || (projectId && !reactInfo?.isProjectless)
+      );
+      const kind = hasProject ? 'project' : (isExplicitTask ? 'task' : 'thread');
       if (
         projectWindowContext
         && (
@@ -6819,15 +7106,6 @@ function Get-CodexSidebarPagingPayload {
             || normalizeText(value).toLowerCase() === normalizeText(projectWindowContext.name).toLowerCase())
         )
       ) continue;
-
-      const title = normalizeText(
-        liveRecord?.title
-        || summary?.title
-        || nativeThreadTitleMap.get(id)
-        || getThreadBaseLabel(row)
-        || getThreadTitleForRow(row)
-      );
-      if (!title) continue;
 
       const summaryRecencyMs = toTimestampMs(summary?.recencyAt);
       const lastModifiedMs = Math.max(
@@ -6873,11 +7151,15 @@ function Get-CodexSidebarPagingPayload {
         unread,
         kind,
         lastModifiedMs,
-        sourceListLabel: 'Tasks',
+        sourceListLabel: kind === 'project' ? ('Scheduled tasks in ' + projectTitle) : 'Tasks',
         sourceRowText: title
       };
       const existing = entriesByThreadId.get(id);
-      if (!existing || entry.lastModifiedMs > existing.lastModifiedMs) {
+      if (
+        !existing
+        || (kind === 'project' && existing.kind !== 'project')
+        || (kind === existing.kind && lastModifiedMs > existing.lastModifiedMs)
+      ) {
         entriesByThreadId.set(id, entry);
       }
     }
@@ -6908,7 +7190,8 @@ function Get-CodexSidebarPagingPayload {
     const nativePinnedThreadIds = getNativePinnedThreadIds();
     const suppressedArchivedThreadIds = getSuppressedArchivedThreadIds(catalog);
     const projectGroupByThreadId = new Map();
-    for (const group of catalog.projectGroups || []) {
+    const projectGroups = getLiveProjectCatalogGroups();
+    for (const group of projectGroups) {
       for (const threadKey of Array.isArray(group?.threadKeys) ? group.threadKeys : []) {
         const threadId = normalizeThreadId(threadKey);
         if (threadId && !projectGroupByThreadId.has(threadId)) {
@@ -6924,22 +7207,48 @@ function Get-CodexSidebarPagingPayload {
 
       const cwd = normalizeProjectId(record.cwd);
       const id = normalizeThreadId(record.id);
+      const nativeRow = nativeThreadRowsByThreadId.get(id) || null;
+      const nativeProjectRow = nativeRow?.closest?.('[data-app-action-sidebar-project-row]') || null;
+      const nativeProjectListLabel = normalizeText(
+        nativeRow?.closest?.('[role="list"]')?.getAttribute('aria-label')
+      );
+      const nativeProjectTitleFromList = nativeProjectListLabel.startsWith('Scheduled tasks in ')
+        ? normalizeText(nativeProjectListLabel.slice('Scheduled tasks in '.length))
+        : '';
+      const nativeProjectId = normalizeText(getProjectIdForRow(nativeProjectRow));
+      const nativeProjectTitle = normalizeText(
+        getProjectLabelForRow(nativeProjectRow)
+        || nativeProjectTitleFromList
+        || getProjectTitleForThreadRow(nativeRow)
+        || projectTitleMap.get(normalizeProjectId(nativeProjectId))
+      );
+      const nativeProjectIdFromList = nativeProjectTitleFromList
+        ? Array.from(projectTitleMap.entries()).find(([, title]) => (
+          normalizeText(title).toLowerCase() === nativeProjectTitleFromList.toLowerCase()
+        ))?.[0] || ''
+        : '';
       const projectGroup = projectGroupByThreadId.get(id) || getProjectGroupForThreadKey(catalog, threadKey);
-      const worktreeProject = projectGroup ? null : getManagedWorktreeProject(cwd, projectTitleMap);
+      const hasNativeProjectMembership = Boolean(nativeProjectRow || nativeProjectTitleFromList);
+      const worktreeProject = projectGroup || hasNativeProjectMembership
+        ? null
+        : getManagedWorktreeProject(cwd, projectTitleMap);
       // A task can use the same checkout as a project without belonging to it.
-      // Only explicit membership or a uniquely matched Codex-managed worktree
-      // establishes ownership; an ordinary cwd is only a display-name hint.
+      // Check native Projects membership before falling back to task; it is
+      // explicit ownership even when the live catalog's projectGroups lag.
+      // A uniquely matched Codex-managed worktree is the other safe fallback;
+      // an ordinary cwd is only a display-name hint.
       const projectTitle = getProjectTitleFromGroup(projectGroup)
+        || nativeProjectTitle
         || worktreeProject?.title
         || projectTitleMap.get(cwd)
+        || getProjectTitleForPath(cwd, projectTitleMap)
         || '';
-      const kind = projectGroup || worktreeProject ? 'project' : 'task';
+      const kind = projectGroup || hasNativeProjectMembership || worktreeProject ? 'project' : 'task';
       const isPinned = nativePinnedThreadIds.has(id);
       if (isPinned) continue;
       if (suppressedArchivedThreadIds.has(id)) continue;
       const liveTitle = normalizeText(record.title);
       const nativeTitle = nativeThreadTitleMap.get(id) || '';
-      const nativeRow = nativeThreadRowsByThreadId.get(id) || null;
       const needsInput = isNeedsInputStatus(record.threadRuntimeStatus)
         || isNeedsInputStatus(getReactThreadStatusState(nativeRow))
         || hasNeedsInputMarker(nativeRow);
@@ -6969,7 +7278,15 @@ function Get-CodexSidebarPagingPayload {
         projectWindowContext
         && (
           kind !== 'project'
-          || normalizeProjectId(projectGroup?.projectId || worktreeProject?.id || cwd) !== normalizeProjectId(projectWindowContext.id)
+          || ![
+            projectGroup?.projectId,
+            nativeProjectId,
+            nativeProjectIdFromList,
+            worktreeProject?.id,
+            cwd,
+            projectTitle
+          ].some((value) => normalizeProjectId(value) === normalizeProjectId(projectWindowContext.id)
+            || normalizeText(value).toLowerCase() === normalizeText(projectWindowContext.name).toLowerCase())
         )
       ) continue;
 
@@ -6979,7 +7296,7 @@ function Get-CodexSidebarPagingPayload {
         displayTitle: title,
         cwd,
         projectTitle,
-        projectId: normalizeText(projectGroup?.projectId || worktreeProject?.id),
+        projectId: normalizeText(projectGroup?.projectId || nativeProjectId || nativeProjectIdFromList || worktreeProject?.id),
         branch: normalizeText(record.branch || record.branchName || record.gitBranch || record.gitInfo?.branch || projectGroup?.branch || projectGroup?.branchName),
         parentThreadId: parentThreadIdByChildId.get(id) || '',
         needsInput,
@@ -6993,6 +7310,7 @@ function Get-CodexSidebarPagingPayload {
       if (
         !existing
         || (kind === 'project' && existing.kind === 'task')
+        || (kind === 'project' && existing.kind !== 'project')
         || (kind === existing.kind && lastModifiedMs > existing.lastModifiedMs)
       ) {
         entriesByThreadId.set(id, entry);
@@ -7011,6 +7329,7 @@ function Get-CodexSidebarPagingPayload {
         ...nativeEntry,
         ...existing,
         kind: existing.kind === 'project' || nativeEntry.kind === 'project' ? 'project' : 'task',
+        isRealThread: existing.isRealThread ?? nativeEntry.isRealThread,
         projectTitle: existing.projectTitle || nativeEntry.projectTitle,
         projectId: existing.projectId || nativeEntry.projectId,
         branch: existing.branch || nativeEntry.branch,

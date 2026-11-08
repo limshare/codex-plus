@@ -28,3 +28,26 @@ foreach ($count in @(0,1,2,99)) {
     } finally { $bitmap.Dispose(); if ($base) { $base.Dispose() } }
 }
 Write-Output 'Working gear, preserved unread pixels, sizes and cached handles passed.'
+
+foreach ($size in @(16, 20, 24, 32, 40, 48)) {
+    foreach ($count in @(1, 2, 10, 99)) {
+        $unreadHandle = Get-CodexPlusUnreadTaskbarOverlayIconHandle -UnreadCount $count -IconSize $size
+        if ($unreadHandle -eq [IntPtr]::Zero) { throw "Unread overlay handle zero for size $size count $count" }
+        $unreadHandleCached = Get-CodexPlusUnreadTaskbarOverlayIconHandle -UnreadCount $count -IconSize $size
+        if ($unreadHandle -ne $unreadHandleCached) { throw "Unread overlay cache mismatch for size $size count $count" }
+        $bmp = [Drawing.Icon]::FromHandle($unreadHandle).ToBitmap()
+        try {
+            if ($bmp.Width -ne $size -or $bmp.Height -ne $size) { throw "Unread overlay raster size mismatch: expected $size, got $($bmp.Width)" }
+        } finally { $bmp.Dispose() }
+
+        $workingHandle = Get-CodexPlusWorkingTaskbarOverlayIconHandle -UnreadCount $count -IconSize $size
+        if ($workingHandle -eq [IntPtr]::Zero) { throw "Working overlay handle zero for size $size count $count" }
+        $workingHandleCached = Get-CodexPlusWorkingTaskbarOverlayIconHandle -UnreadCount $count -IconSize $size
+        if ($workingHandle -ne $workingHandleCached) { throw "Working overlay cache mismatch for size $size count $count" }
+        $wbmp = [Drawing.Icon]::FromHandle($workingHandle).ToBitmap()
+        try {
+            if ($wbmp.Width -ne $size -or $wbmp.Height -ne $size) { throw "Working overlay raster size mismatch: expected $size, got $($wbmp.Width)" }
+        } finally { $wbmp.Dispose() }
+    }
+}
+Write-Output 'DPI-scaled unread and working overlay icon sizes and cache verification passed.'

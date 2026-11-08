@@ -1076,6 +1076,35 @@ function Start-CodexPlusGlobalManager {
             }
         }
 
+        function Set-ManagerInjectionFailureNotice {
+            param(
+                [Parameter(Mandatory)]$Instance,
+                [Parameter(Mandatory)][bool]$Failed
+            )
+
+            if (-not $Instance) { return }
+            $phase = [string]$Instance.PageHealthNativeNoticePhase
+            if ($Failed) {
+                # Never overwrite a page-health incident notice that is already shown.
+                if ($phase -and $phase -ne 'injection-failed') { return }
+                if ($phase -eq 'injection-failed') { return }
+                $Instance.PageHealthNativeNotice = '[Codex Plus: payload failed]'
+                $Instance.PageHealthNativeNoticePhase = 'injection-failed'
+            } else {
+                if ($phase -ne 'injection-failed') { return }
+                $Instance.PageHealthNativeNotice = ''
+                $Instance.PageHealthNativeNoticePhase = ''
+            }
+            foreach ($process in @(Get-ManagerMatchingProcesses -Instance $Instance)) {
+                foreach ($windowHandle in @(Get-CodexVisibleWindowHandles -ProcessId ([int]$process.ProcessId))) {
+                    Set-ManagerNativeWindowTitle `
+                        -Instance $Instance `
+                        -ProcessId ([int]$process.ProcessId) `
+                        -WindowHandle ([int64]$windowHandle) | Out-Null
+                }
+            }
+        }
+
         function Get-ManagerProcessTreeDiagnostics {
             param([Parameter(Mandatory)]$Instance)
 
@@ -1439,6 +1468,8 @@ function Send-CdpJson {
             )
             if (-not $Instance -or [string]::IsNullOrWhiteSpace($TargetId)) { return }
             if ($Instance.InjectedTargetIds.ContainsKey($TargetId) -or $Instance.InjectingTargetIds.ContainsKey($TargetId)) { return }
+            if ($Instance.InjectionFailedAt -and $Instance.InjectionFailedAt.ContainsKey($TargetId) -and
+                ([DateTime]::UtcNow - [DateTime]$Instance.InjectionFailedAt[$TargetId]).TotalSeconds -lt 30) { return }
 
             $Instance.InjectingTargetIds[$TargetId] = $true
             $worker = [PowerShell]::Create()
@@ -2081,9 +2112,12 @@ if (-not $errorMessage -and $targetCount -gt 0 -and $responsiveTargetCount -eq 0
             $runId = [guid]::NewGuid().ToString('N')
             $worker = [PowerShell]::Create()
             $workerScript = @'
-param($Shared, [string]$LauncherKey, [int]$Port, [string]$RunId, [string]$PatchScript, [object[]]$KnownTargetIds, [int]$ProbeTimeoutMilliseconds)
+param($Shared, [string]$LauncherKey, [int]$Port, [string]$RunId, [string]$PatchScript, [object[]]$KnownTargetIds, $ScanProgress, [int]$ProbeTimeoutMilliseconds)
 $errorMessage = $null
+$scanCompleted = $false
 try {
+    $ScanProgress.phase = 'loading-runtime'
+    $ScanProgress.updated_at = [DateTimeOffset]::UtcNow.ToString('o')
     . $PatchScript -SkipMain
     $knownTargetIdMap = @{}
     foreach ($knownTargetId in @($KnownTargetIds)) {
@@ -2159,12 +2193,21 @@ try {
   });
 })()
 "@
-    foreach ($target in @(Get-CodexDevToolsTargets -Port $Port | Where-Object {
+    $ScanProgress.phase = 'enumerating-targets'
+    $ScanProgress.updated_at = [DateTimeOffset]::UtcNow.ToString('o')
+    $targets = @(Get-CodexDevToolsTargets -Port $Port | Where-Object {
         $_.type -eq 'page' -and $_.webSocketDebuggerUrl -and (
             ([string]$_.url -like 'app://*') -or
             ([string]::IsNullOrWhiteSpace([string]$_.url) -and $knownTargetIdMap.ContainsKey([string]$_.id))
         )
-    })) {
+    })
+    $ScanProgress.targets = @($targets | ForEach-Object {
+        [ordered]@{ target_id=[string]$_.id; target_type=[string]$_.type; target_url=[string]$_.url }
+    })
+    $ScanProgress.target_count = @($targets).Count
+    $ScanProgress.phase = 'probing-targets'
+    $ScanProgress.updated_at = [DateTimeOffset]::UtcNow.ToString('o')
+    foreach ($target in $targets) {
         $targetStopwatch = [Diagnostics.Stopwatch]::StartNew()
         $targetStatus = 'unknown'
         $targetError = $null
@@ -2181,6 +2224,14 @@ try {
         $retryMarkerFound = $false
         $snagMarkerVisible = $false
         $retryMarkerVisible = $false
+        $ScanProgress.phase = 'probing-target'
+        $ScanProgress.active_target = [ordered]@{
+            target_id=[string]$target.id
+            target_type=[string]$target.type
+            target_url=[string]$target.url
+            started_at=[DateTimeOffset]::UtcNow.ToString('o')
+        }
+        $ScanProgress.updated_at = [DateTimeOffset]::UtcNow.ToString('o')
         [void]$Shared.Queue.Enqueue([pscustomobject]@{
             kind='page-health-target-started'
             launcher_key=$LauncherKey
@@ -2289,12 +2340,27 @@ try {
                     snag_match_context=$snagMatchContext
                 })
             }
+            $ScanProgress.last_target_result = [ordered]@{
+                target_id=[string]$target.id
+                target_type=[string]$target.type
+                target_url=[string]$target.url
+                status=$targetStatus
+                duration_ms=[int]$targetStopwatch.Elapsed.TotalMilliseconds
+                error=$targetError
+            }
+            $ScanProgress.updated_at = [DateTimeOffset]::UtcNow.ToString('o')
             [void]$Shared.Signal.Set()
         }
     }
+    $scanCompleted = $true
 } catch {
     $errorMessage = $_.Exception.Message
+    $ScanProgress.phase = 'failed'
+    $ScanProgress.error = $errorMessage
+    $ScanProgress.updated_at = [DateTimeOffset]::UtcNow.ToString('o')
 } finally {
+    if ($scanCompleted) { $ScanProgress.phase = 'complete' }
+    $ScanProgress.updated_at = [DateTimeOffset]::UtcNow.ToString('o')
     [void]$Shared.Queue.Enqueue([pscustomobject]@{
         kind='page-health-scan-complete'
         launcher_key=$LauncherKey
@@ -2307,9 +2373,19 @@ try {
 '@
             $patchScript = Join-Path $runtimeRoot 'patch.ps1'
             $knownTargetIds = @($Instance.KnownTargetUrls.Keys | ForEach-Object { [string]$_ })
-            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($runId).AddArgument($patchScript).AddArgument($knownTargetIds).AddArgument($pageHealthProbeTimeoutMilliseconds)
+            $scanProgress = [hashtable]::Synchronized(@{
+                phase = 'starting'
+                updated_at = [DateTimeOffset]::UtcNow.ToString('o')
+                target_count = 0
+                targets = @()
+                active_target = $null
+                last_target_result = $null
+                error = ''
+            })
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($runId).AddArgument($patchScript).AddArgument($knownTargetIds).AddArgument($scanProgress).AddArgument($pageHealthProbeTimeoutMilliseconds)
             $Instance.PageHealthScanPowerShell = $worker
             $Instance.PageHealthScanRunId = $runId
+            $Instance.PageHealthScanProgress = $scanProgress
             $Instance.PageHealthScanStartedAt = [DateTime]::UtcNow
             $Instance.PageHealthActiveTarget = $null
             $Instance.PageHealthTargetResults.Clear()
@@ -2387,6 +2463,7 @@ try {
                 target_id = [string]$incident.target_id
                 target_url = [string]$incident.target_url
                 target_status = [string]$incident.target_status
+                scan_progress = $incident.scan_progress
                 body_text = [string]$incident.body_text
                 body_text_length = $incident.body_text_length
                 snag_marker_found = [bool]$incident.snag_marker_found
@@ -2567,19 +2644,25 @@ try {
                 [string]$Reason,
                 [string]$TargetStatus,
                 [string]$TargetUrl,
+                [string]$TargetId,
                 [object[]]$TargetResults = @()
             )
 
             $results = @($TargetResults)
             if ($TargetStatus -eq 'document-not-created' -or
-                ($results | Where-Object { [string]$_.status -eq 'document-not-created' }).Count -gt 0 -or
-                ($Reason -eq 'scan-timeout' -and [string]::IsNullOrWhiteSpace($TargetUrl))) {
+                ($results | Where-Object { [string]$_.status -eq 'document-not-created' }).Count -gt 0) {
                 return 'renderer-stuck-before-document'
             }
-            if ($TargetStatus -in @('timeout','no-response','empty-response') -or
-                ($results | Where-Object { [string]$_.status -in @('timeout','no-response','empty-response') }).Count -gt 0) {
+            if (($results | Where-Object { [string]$_.status -in @('timeout','no-response','empty-response') }).Count -gt 0) {
                 return 'renderer-unresponsive'
             }
+            if ($Reason -eq 'scan-timeout') {
+                if ([string]::IsNullOrWhiteSpace($TargetId) -and $results.Count -eq 0) {
+                    return 'page-health-scan-worker-timeout-before-target'
+                }
+                return 'page-health-scan-worker-timeout'
+            }
+            if ($TargetStatus -in @('timeout','no-response','empty-response')) { return 'renderer-unresponsive' }
             return $Reason
         }
 
@@ -2611,7 +2694,19 @@ try {
                 -Reason $Reason `
                 -TargetStatus $TargetStatus `
                 -TargetUrl $TargetUrl `
+                -TargetId $TargetId `
                 -TargetResults @($TargetResults)
+            $scanProgress = if ($Instance.PageHealthScanProgress) {
+                [ordered]@{
+                    phase = [string]$Instance.PageHealthScanProgress.phase
+                    updated_at = [string]$Instance.PageHealthScanProgress.updated_at
+                    target_count = [int]$Instance.PageHealthScanProgress.target_count
+                    targets = @($Instance.PageHealthScanProgress.targets | Select-Object -First 20)
+                    active_target = $Instance.PageHealthScanProgress.active_target
+                    last_target_result = $Instance.PageHealthScanProgress.last_target_result
+                    error = [string]$Instance.PageHealthScanProgress.error
+                }
+            } else { $null }
             $bodySummary = [string]$BodyText
             if ($bodySummary.Length -gt 240) { $bodySummary = $bodySummary.Substring(0, 240) }
             $processDiagnostics = @()
@@ -2633,6 +2728,7 @@ try {
                 target_id = $TargetId
                 target_url = $TargetUrl
                 target_status = $TargetStatus
+                scan_progress = $scanProgress
                 body_text = $bodySummary
                 body_text_length = $BodyTextLength
                 snag_marker_found = $SnagMarkerFound
@@ -2929,6 +3025,7 @@ try {
                 scan_age_ms=$ageMilliseconds
                 active_target=$activeTarget
                 target_results=$targetResults
+                scan_progress=$incident.scan_progress
                 pending=$pending
             }
 
@@ -4094,6 +4191,7 @@ try {
                         AssignedProcessIds = [hashtable]::Synchronized(@{})
                         InjectedTargetIds = [hashtable]::Synchronized(@{})
                         InjectingTargetIds = [hashtable]::Synchronized(@{})
+                        InjectionFailedAt = [hashtable]::Synchronized(@{})
                         InjectionWorkers = [hashtable]::Synchronized(@{})
                         KnownWindowHandles = [hashtable]::Synchronized(@{})
                         PrimaryWindowHandles = [hashtable]::Synchronized(@{})
@@ -4127,6 +4225,7 @@ try {
                         PageHealthScanPending = $false
                         PageHealthScanStartedAt = [DateTime]::MinValue
                         PageHealthScanRunId = ''
+                        PageHealthScanProgress = $null
                         PageHealthScanLastTimeoutAt = [DateTime]::MinValue
                         PageHealthScanTimeoutCount = 0
                         PageHealthActiveTarget = $null
@@ -4541,10 +4640,16 @@ try {
                         $instance.InjectingTargetIds.Remove($targetId)
                         if ($Message.error) {
                             $instance.LastError = [string]$Message.error
-                            Write-ManagerLog -Event 'cdp-injection-error' -Fields @{ launcher_key=$key; target_id=$targetId; error=[string]$Message.error }
+                            $instance.InjectionFailedAt[$targetId] = [DateTime]::UtcNow
+                            Write-ManagerLog -Event 'cdp-injection-error' -Fields @{ launcher_key=$key; target_id=$targetId; target_url=[string]$Message.target_url; error=[string]$Message.error }
+                            Set-ManagerInjectionFailureNotice -Instance $instance -Failed $true
                         } else {
                             $instance.LastError = $null
+                            $instance.InjectionFailedAt.Remove($targetId)
                             $instance.InjectedTargetIds[$targetId] = $true
+                            if ($instance.InjectionFailedAt.Count -eq 0) {
+                                Set-ManagerInjectionFailureNotice -Instance $instance -Failed $false
+                            }
                             Start-TaskbarStateReporter -Instance $instance -TargetId $targetId
                             Write-ManagerLog -Event 'cdp-injected' -Fields @{ launcher_key=$key; target_id=$targetId }
                             $lastIncidentTargetId = if ($instance.PageHealthLastIncident) { [string]$instance.PageHealthLastIncident.target_id } else { '' }
