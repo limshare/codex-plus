@@ -243,8 +243,8 @@ Assert-True ($sidebarPayload.Contains('projectGroups')) 'Sidebar payload should 
 Assert-True ($sidebarPayload.Contains('threadRecencyAtByKey')) 'Sidebar payload should use live thread recency for timestamp fallbacks.'
 Assert-True ($sidebarPayload.Contains('conversation.updatedAt')) 'Sidebar payload should use live conversation update times.'
 Assert-True ($sidebarPayload.Contains('conversation.recencyAt')) 'Sidebar payload should preserve Codex activity recency separately from metadata update time.'
-Assert-True ($sidebarPayload.Contains('record.recencyAt')) 'Sidebar payload should prefer the live activity recency field when rendering timestamps.'
-Assert-True ($sidebarPayload.Contains('liveRecencyMs || toTimestampMs(record.updatedAt)')) 'Sidebar timestamps should fall back to updatedAt only when activity recency is unavailable.'
+Assert-True ($sidebarPayload.Contains('record.recencyAt')) 'Sidebar payload should read the live activity recency field when rendering timestamps.'
+Assert-True ($sidebarPayload.Contains('getConversationTurnActivityTimestampMs(record)')) 'Sidebar timestamps should include the latest turn and message activity timestamps.'
 Assert-True ($sidebarPayload.Contains('getLiveThreadTimestampMsById')) 'Native task timestamps should resolve the matching live thread record.'
 Assert-True ($sidebarPayload.Contains('const liveTimestamp = getLiveThreadTimestampMsById(catalog, threadId);')) 'Native Tasks should use the same live update time source as synthetic Recents.'
 Assert-True ($sidebarPayload.Contains('NATIVE_TIMESTAMP_ELEMENT_ATTR')) 'Sidebar payload should render timestamps as dedicated row elements.'
@@ -1968,6 +1968,53 @@ Assert-Equal 0 $interruptedAlerts.Count 'A user-aborted session should not produ
     Update-CodexPrematureSessionState -Paths @($intermediateItemSessionPath)
     Assert-True ($null -ne $script:CodexPlusPrematurePending[$intermediateItemSessionPath]) 'An intermediate CommandExecution item_completed must not be treated as a terminal event.'
     Assert-Equal 1 @(Get-CodexPrematureSessionAlerts | Where-Object { $_.path -eq $intermediateItemSessionPath }).Count 'An intermediate item_completed should remain eligible for a watchdog alert.'
+
+    $rateLimitSessionIdA = '019fe0b7-f7ad-78e3-81aa-f6e581da20bd'
+    $rateLimitSessionPathA = Join-Path $tmpPrematureSessionRoot ".codex\sessions\2026\08\08\rollout-2026-08-08T12-42-00-$rateLimitSessionIdA.jsonl"
+    $rateLimitSessionIdB = '019fe0b7-f7ad-78e3-81aa-f6e581da20be'
+    $rateLimitSessionPathB = Join-Path $tmpPrematureSessionRoot ".codex\sessions\2026\08\08\rollout-2026-08-08T12-42-05-$rateLimitSessionIdB.jsonl"
+    $rateLimitErrTs = ([DateTime]::UtcNow.AddMinutes(-1)).ToString('o')
+    $rateLimitItemTs = ([DateTime]::UtcNow.AddSeconds(-40)).ToString('o')
+    @(
+        (@{ type='session_meta'; payload=@{ id=$rateLimitSessionIdA; cwd='C:\Users\Noam\Documents\code\codex-plus' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$rateLimitErrTs; payload=@{ type='task_started'; turn_id='turn-rl-a' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$rateLimitErrTs; payload=@{ type='task_complete'; turn_id='turn-rl-a'; error=@{ message='You hit your usage limit. Try again at 2:41 PM.'; codex_error_info='usage_limit_exceeded' } } } | ConvertTo-Json -Depth 8 -Compress)
+        (@{ type='event_msg'; timestamp=$rateLimitItemTs; payload=@{ type='item_completed'; turn_id='turn-rl-a'; item=@{ type='CommandExecution'; id='rl-item-a' } } } | ConvertTo-Json -Depth 8 -Compress)
+    ) | Set-Content -LiteralPath $rateLimitSessionPathA -Encoding UTF8
+    @(
+        (@{ type='session_meta'; payload=@{ id=$rateLimitSessionIdB; cwd='C:\Users\Noam\Documents\code\codex-plus' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$rateLimitErrTs; payload=@{ type='task_started'; turn_id='turn-rl-b' } } | ConvertTo-Json -Compress)
+        (@{ type='event_msg'; timestamp=$rateLimitErrTs; payload=@{ type='task_complete'; turn_id='turn-rl-b'; error=@{ message='Your rate limit resets on 2:41 PM.'; codex_error_info='usage_limit_exceeded' } } } | ConvertTo-Json -Depth 8 -Compress)
+    ) | Set-Content -LiteralPath $rateLimitSessionPathB -Encoding UTF8
+
+    Update-CodexPrematureSessionState -Paths @($rateLimitSessionPathA, $rateLimitSessionPathB)
+    Assert-True ($null -ne $script:CodexPlusPrematurePending[$rateLimitSessionPathA]) 'An errored task_complete followed by item_completed must stay pending for usage-limit auto-continue.'
+    Assert-True ($null -ne $script:CodexPlusPrematurePending[$rateLimitSessionPathB]) 'Multiple concurrent usage-limit sessions must all be tracked.'
+    $rlDiagA = Get-CodexSessionDiagnostic -Path $rateLimitSessionPathA
+    Assert-True (-not $rlDiagA.active_turn_terminal) 'Errored task_complete followed by item_completed must not be marked cleanly terminal.'
+    Assert-True $rlDiagA.shell_error 'Errored task_complete followed by item_completed must preserve shell_error.'
+    Assert-Equal 'usage_limit_exceeded' $rlDiagA.error_code 'Errored task_complete followed by item_completed must preserve error_code.'
+    $rlAlerts = @(Get-CodexPrematureSessionAlerts | Where-Object { $_.path -in @($rateLimitSessionPathA, $rateLimitSessionPathB) })
+    Assert-Equal 2 $rlAlerts.Count 'Both concurrent usage-limit sessions should produce alerts.'
+    Assert-True (Test-CodexUsageLimitError -Alert $rlAlerts[0]) 'Usage-limit alert A should be classified as a usage limit error.'
+    Assert-True (Test-CodexUsageLimitError -Alert $rlAlerts[1]) 'Usage-limit alert B should be classified as a usage limit error.'
+
+    $resetsOnPlan = Get-CodexUsageLimitContinuationPlan -RateLimitCache $null -ErrorMessage 'Your rate limit resets on 2:41 PM.' -Now ([DateTimeOffset]::Parse('2026-09-05T10:20:49Z'))
+    Assert-Equal 'error-message' $resetsOnPlan.source 'resets on <time> phrasing should be parsed as a fallback reset time.'
+    $staleErrorPlan = Get-CodexUsageLimitContinuationPlan -RateLimitCache $null -ErrorMessage 'Try again at 1:33 PM.' -Now ([DateTimeOffset]::Parse('2026-09-06T11:20:49Z')) -ErrorTimestamp ([DateTime]::Parse('2026-09-05T10:20:49Z').ToUniversalTime())
+    Assert-True ($null -eq $staleErrorPlan) 'A stale usage-limit error whose reset time already passed must not be scheduled for the next day.'
+    Assert-True ($autoContinuePayload.Contains('attemptStorageKey')) 'Auto-continue should key sessionStorage attempts per attempt token so concurrent threads do not collide.'
+
+    $script:CodexPlusPrematureSessionMonitoringEnabled = $false
+    $script:CodexPlusAutoContinuePending.Clear()
+    $script:CodexPlusAutoContinueAlerted.Clear()
+    Update-CodexAutoContinueSessionState -Paths @($rateLimitSessionPathA, $intermediateItemSessionPath)
+    Assert-True ($null -ne $script:CodexPlusAutoContinuePending[$rateLimitSessionPathA]) 'Auto-continue monitoring must still track usage-limit sessions when premature monitoring is disabled.'
+    Assert-True ($null -eq $script:CodexPlusAutoContinuePending[$intermediateItemSessionPath]) 'Auto-continue monitoring must not track orphaned non-error sessions when premature monitoring is disabled.'
+    $acAlerts = @(Get-CodexAutoContinueSessionAlerts | Where-Object { $_.path -eq $rateLimitSessionPathA })
+    Assert-Equal 1 $acAlerts.Count 'Get-CodexAutoContinueSessionAlerts should return usage-limit alerts even when premature monitoring is disabled.'
+    Assert-True ($managerSource.Contains('Update-CodexAutoContinueSessionState')) 'Global manager should invoke Update-CodexAutoContinueSessionState independently of premature monitoring.'
+    Assert-True ($managerSource.Contains('Get-CodexAutoContinueSessionAlerts')) 'Global manager should process Get-CodexAutoContinueSessionAlerts in Publish-PrematureAlert.'
 } finally {
     $env:USERPROFILE = $oldUserProfileForPrematureSession
     $script:CodexPlusPrematureSessionMonitoringEnabled = $oldPrematureMonitoringEnabled

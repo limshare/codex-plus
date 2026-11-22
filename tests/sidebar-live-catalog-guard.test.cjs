@@ -44,4 +44,89 @@ assert.equal(result.state, catalog, 'enumerable legacy bindings should remain re
 assert.match(source, /const holdCatalog = shouldHoldSidebarCatalog\(\);\s*if \(syntheticNavigationReveal && Date\.now\(\) >= syntheticNavigationReveal\.expiresAt\)\s*\{\s*syntheticNavigationReveal = null;/,
   'the synthetic navigation guard must expire before the catalog hold check');
 
+// Verify WeakMap-backed manager lookup only probes preferred host keys ('local', 'codex', 'remote')
+// and never evaluates unrelated selector family keys during sidebar catalog resolution.
+const managerStart = source.indexOf('  function getThreadHydrationManager(');
+const managerEnd = source.indexOf('\n  async function preloadStartupThreads(', managerStart);
+assert.ok(managerStart >= 0 && managerEnd > managerStart, 'hydration manager function should be present');
+const localManager = {
+  getConversation() { return null; },
+  hydrateBackgroundThreads() { return Promise.resolve(); }
+};
+const badFamily = {};
+const hostFamily = {};
+let managerReads = 0;
+const weakScope = {
+  node: {
+    cachedBindings: new WeakMap(),
+    familyBindings: new Map([
+      [badFamily, new Map([['pinnedTargets', {}], ['thread-1', {}]])],
+      [hostFamily, new Map([['local', {}]])]
+    ])
+  },
+  get(family, key) {
+    managerReads += 1;
+    if (family === badFamily) throw new Error('must not evaluate arbitrary family key: ' + key);
+    if (family === hostFamily && key === 'local') return localManager;
+    return null;
+  }
+};
+const managerContext = {
+  threadHydrationManagerCache: new WeakMap()
+};
+vm.runInNewContext(source.slice(managerStart, managerEnd), managerContext);
+assert.equal(managerContext.getThreadHydrationManager(weakScope, false), localManager);
+assert.equal(managerReads, 1, 'WeakMap-backed manager lookup should only read the matching local host key');
+
+// Verify turn activity and updatedAt timestamps advance thread recency when recencyAt lags.
+const turnTsStart = source.indexOf('  function getTurnLatestTimestampMs(');
+const turnTsEnd = source.indexOf('\n  function addLiveThreadRecord(', turnTsStart);
+const toTsStart = source.indexOf('  function toTimestampMs(');
+const toTsEnd = source.indexOf('\n  function getThreadTitleElement(', toTsStart);
+assert.ok(turnTsStart >= 0 && turnTsEnd > turnTsStart && toTsStart >= 0 && toTsEnd > toTsStart);
+const tsContext = {
+  Math, Number, Object, Array, Date,
+  normalizeLiveThreadKey: v => String(v || '').trim().toLowerCase(),
+  normalizeThreadId: v => String(v || '').trim().replace(/^local:/, ''),
+  parseThreadTimestampMs: () => 1700000000000,
+  getThreadGroupFromRow: () => null,
+  getProjectGroupFromRow: () => null,
+  normalizeText: v => String(v || '').trim(),
+  textOf: () => '',
+  getThreadTitleElement: () => null
+};
+vm.runInNewContext(
+  `${source.slice(turnTsStart, turnTsEnd)}\n${source.slice(toTsStart, toTsEnd)}`,
+  tsContext
+);
+assert.equal(
+  tsContext.toTimestampMs('2026-11-17T09:38:04.000Z'),
+  Date.parse('2026-11-17T09:38:04.000Z'),
+  'toTimestampMs should parse ISO dateString values from native metaContent props'
+);
+assert.equal(
+  tsContext.getLiveThreadTimestampMs({
+    id: 'thread-1',
+    key: 'local:thread-1',
+    recencyAt: 1700000100000,
+    updatedAt: 1700000500000
+  }, null),
+  1700000500000,
+  'getLiveThreadTimestampMs should not ignore a newer updatedAt when recencyAt is stale'
+);
+assert.equal(
+  tsContext.getLiveThreadTimestampMs({
+    id: 'thread-1',
+    key: 'local:thread-1',
+    recencyAt: 1700000100000,
+    updatedAt: 1700000100000,
+    turns: [{
+      turnStartedAtMs: 1700000100000,
+      agentMessageCompletedAtMsById: { 'item-1': 1700000900000 }
+    }]
+  }, null),
+  1700000900000,
+  'getLiveThreadTimestampMs should advance to the latest completed assistant message timestamp'
+);
+
 console.log('Sidebar live catalog startup guard tests passed.');

@@ -1,5 +1,9 @@
+function Get-CodexPlusPayloadBundleVersion {
+    return 'smooth-startup-20261122.2'
+}
+
 function Get-CodexPlusPayloadBundle {
-    $payloadVersion = 'wide-scrollbars-20260923.1'
+    $payloadVersion = Get-CodexPlusPayloadBundleVersion
     $payloadVersionLiteral = $payloadVersion | ConvertTo-Json -Compress
     return @(
         "(function(){window.__CODEX_PLUS_PAYLOAD_VERSION=$payloadVersionLiteral;})();"

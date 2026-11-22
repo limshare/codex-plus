@@ -404,9 +404,14 @@ function Get-CodexNewChatButtonPayload {
 
   function findComposerUtilityBarAnchor(row) {
     if (!isElement(row)) return null;
-    return Array.from(row.children)
+    // Plus buttons cannot anchor one another: for branches other than main,
+    // that swaps New chat/Commit on every pass and creates an observer loop.
+    const nativeChildren = Array.from(row.children).filter((child) => (
+      !child.matches('[' + BUTTON_ATTR + '],[' + COMMIT_PUSH_BUTTON_ATTR + ']')
+    ));
+    return nativeChildren
       .find((candidate) => normalizeText(candidate.textContent) === 'main')
-      || row.lastElementChild
+      || nativeChildren[nativeChildren.length - 1]
       || null;
   }
 
@@ -522,7 +527,9 @@ function Get-CodexNewChatButtonPayload {
 
   function ensureNativeUtilityBarStyle(root) {
     if (!isElement(root)) return;
-    root.setAttribute(NATIVE_UTILITY_BAR_SCOPE_ATTR, 'true');
+    if (root.getAttribute(NATIVE_UTILITY_BAR_SCOPE_ATTR) !== 'true') {
+      root.setAttribute(NATIVE_UTILITY_BAR_SCOPE_ATTR, 'true');
+    }
     if (document.getElementById(NATIVE_UTILITY_BAR_STYLE_ID)) return;
 
     const style = document.createElement('style');
@@ -612,7 +619,9 @@ function Get-CodexNewChatButtonPayload {
       row.style.transition = 'none';
     }
     if (isElement(rail) && isElement(row)) {
-      document.documentElement?.setAttribute(NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR, 'true');
+      if (document.documentElement?.getAttribute(NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR) !== 'true') {
+        document.documentElement?.setAttribute(NATIVE_UTILITY_BAR_BOOTSTRAP_READY_ATTR, 'true');
+      }
     }
   }
 
@@ -855,8 +864,7 @@ function Get-CodexNewChatButtonPayload {
     });
   }
 
-  function installPersistentComposerUtilityBar() {
-    const root = findComposerRoot();
+  function installPersistentComposerUtilityBar(root = findComposerRoot(), taskMode = isTaskUtilityContext()) {
     const host = findComposerContentHost(root);
     if (!root || !host) return;
 
@@ -870,7 +878,7 @@ function Get-CodexNewChatButtonPayload {
     const existingPersistentBars = Array.from(host.querySelectorAll(':scope > [' + PERSISTENT_UTILITY_BAR_ATTR + ']'));
     if (existingPersistentBars.length > 0) syncPersistentBranchLabels();
     const conversationId = currentComposerConversationId(root);
-    existingPersistentBars.forEach((bar) => applyTaskUtilityBarMode(bar, isTaskUtilityContext()));
+    existingPersistentBars.forEach((bar) => applyTaskUtilityBarMode(bar, taskMode));
 
     // A blank/new chat owns a live native utility row. Do not show the
     // persisted row alongside it; the persisted copy is only needed after a
@@ -1062,9 +1070,10 @@ function Get-CodexNewChatButtonPayload {
     for (const button of document.querySelectorAll(PROJECT_BUTTON_SELECTOR)) {
       if (!button.closest('[' + PERSISTENT_UTILITY_BAR_ATTR + ']')) continue;
       const value = button.querySelector('[data-tooltip-overflow-target]') || button.querySelector('._dropdownLabelValueContent_2l838_2');
-      if (value) value.textContent = label;
-      else button.textContent = label;
-      button.setAttribute('aria-label', projectName ? 'Change project: ' + projectName : (taskMode ? 'Task' : 'Choose project'));
+      const labelNode = value || button;
+      if (labelNode.textContent !== label) labelNode.textContent = label;
+      const ariaLabel = projectName ? 'Change project: ' + projectName : (taskMode ? 'Task' : 'Choose project');
+      if (button.getAttribute('aria-label') !== ariaLabel) button.setAttribute('aria-label', ariaLabel);
     }
   }
 
@@ -1631,9 +1640,9 @@ function Get-CodexNewChatButtonPayload {
     if (anchor.nextElementSibling !== button) row.insertBefore(button, anchor.nextSibling);
   }
 
-  function installCommitPushButton(row) {
+  function installCommitPushButton(row, projectName) {
     const existingButton = row.querySelector('button[' + COMMIT_PUSH_BUTTON_ATTR + ']');
-    if (!normalizeText(currentProjectName())) {
+    if (!normalizeText(projectName)) {
       existingButton?.remove();
       return;
     }
@@ -1671,6 +1680,9 @@ function Get-CodexNewChatButtonPayload {
     syncSelectedThreadFromDom();
     const root = findComposerRoot();
     if (!root) return;
+    // Resolve layout-dependent state before changing composer geometry.
+    const projectName = currentProjectName();
+    const taskMode = isTaskUtilityContext();
 
     ensureHomeComposerDock(root);
     styleFlatComposerSurface(root);
@@ -1682,7 +1694,7 @@ function Get-CodexNewChatButtonPayload {
 
     const row = findComposerUtilityBarRow(root);
     if (!row) {
-      installPersistentComposerUtilityBar();
+      installPersistentComposerUtilityBar(root, taskMode);
       syncCommitPushAvailability();
       return;
     }
@@ -1696,10 +1708,10 @@ function Get-CodexNewChatButtonPayload {
     const existingButton = row.querySelector('[' + BUTTON_ATTR + ']');
     if (existingButton) {
       placeNewChatButton(row, existingButton);
-      installCommitPushButton(row);
-      applyTaskUtilityBarMode(row, isTaskUtilityContext());
+      installCommitPushButton(row, projectName);
+      applyTaskUtilityBarMode(row, taskMode);
       syncCommitPushAvailability();
-      installPersistentComposerUtilityBar();
+      installPersistentComposerUtilityBar(root, taskMode);
       return;
     }
 
@@ -1730,30 +1742,54 @@ function Get-CodexNewChatButtonPayload {
     });
 
     placeNewChatButton(row, button);
-    installCommitPushButton(row);
-    applyTaskUtilityBarMode(row, isTaskUtilityContext());
+    installCommitPushButton(row, projectName);
+    applyTaskUtilityBarMode(row, taskMode);
     syncCommitPushAvailability();
-    installPersistentComposerUtilityBar();
+    installPersistentComposerUtilityBar(root, taskMode);
   }
 
   let installPending = false;
   const COMPOSER_SURFACE_SELECTOR = [
+    COMPOSER_ROOT_SELECTOR,
     COMPOSER_ACCESS_CELL_SELECTOR,
     '[' + BUTTON_ATTR + ']',
     '[' + COMMIT_PUSH_BUTTON_ATTR + ']',
-    NATIVE_NEW_CHAT_SELECTOR
+    NATIVE_NEW_CHAT_SELECTOR,
+    PROJECT_OPTION_SELECTOR,
+    '[data-app-action-sidebar-thread-active="true"]'
   ].join(',');
 
-  const schedule = () => {
+  function mutationTouchesComposerSurface(record) {
+    const target = record.target instanceof Element ? record.target : record.target?.parentElement;
+    // Typing and ProseMirror decorations do not change the utility controls.
+    if (target?.closest(COMPOSER_EDITOR_SELECTOR)) return false;
+    if (target?.matches(COMPOSER_SURFACE_SELECTOR) || target?.closest(COMPOSER_SURFACE_SELECTOR)) return true;
+    return [...Array.from(record.addedNodes || []), ...Array.from(record.removedNodes || [])].some((node) => (
+      node instanceof Element && (node.matches(COMPOSER_SURFACE_SELECTOR) || Boolean(node.querySelector(COMPOSER_SURFACE_SELECTOR)))
+    ));
+  }
+
+  const observeComposerSurface = () => composerSurfaceObserver.observe(document.documentElement, { childList: true, subtree: true });
+  const reconcileComposerSurface = () => {
+    // Do not schedule ourselves again because a Plus label or button moved.
+    composerSurfaceObserver.disconnect();
+    try {
+      install();
+      restorePendingNewChatContext();
+    } finally {
+      observeComposerSurface();
+    }
+  };
+  const schedule = (records) => {
+    if (records && !records.some(mutationTouchesComposerSurface)) return;
     if (installPending) return;
     installPending = true;
     window.setTimeout(() => {
       installPending = false;
-      install();
       // A native new-chat navigation can mount the chooser options in a
       // later mutation pass. Retry from that pass as well as the interval so
       // silent project restoration runs as soon as the option exists.
-      restorePendingNewChatContext();
+      reconcileComposerSurface();
     }, 80);
   };
 
@@ -1764,8 +1800,9 @@ function Get-CodexNewChatButtonPayload {
     document.addEventListener(eventType, handleUserProjectSelectionIntent, true);
   }
   document.addEventListener('click', rememberSyntheticThreadProject, true);
-  new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
-  window.setInterval(install, 5000);
+  const composerSurfaceObserver = new MutationObserver(schedule);
+  observeComposerSurface();
+  window.setInterval(reconcileComposerSurface, 5000);
   window.setInterval(restorePendingNewChatContext, RESTORE_POLL_INTERVAL_MS);
 })();
 '@

@@ -165,6 +165,7 @@ function Get-CodexProjectSelectorGuardPayload {
   function installStyle() {
     if (!document.head) return;
     let style = document.getElementById(STYLE_ID);
+    if (style) return;
     if (!style) {
       style = document.createElement('style');
       style.id = STYLE_ID;

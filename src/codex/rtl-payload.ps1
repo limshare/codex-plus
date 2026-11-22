@@ -1,5 +1,5 @@
 function Get-CodexPlusRtlPayloadVersion {
-    '2026.09.30.3'
+    '2026.11.22.2'
 }
 
 function Get-CodexPlusPayload {
@@ -134,6 +134,7 @@ function Get-CodexPlusPayload {
     function setPillarHidden(hidden) {
       const currentPillar = findPillar();
       if (!currentPillar) return;
+      if (currentPillar.hasAttribute(APP_NAV_PILLAR_HIDDEN_ATTR) === hidden) return;
       const width = currentPillar.getBoundingClientRect().width;
       if (width > 0) rememberedWidth = width;
       if (hidden) currentPillar.setAttribute(APP_NAV_PILLAR_HIDDEN_ATTR, 'true');
@@ -164,7 +165,6 @@ function Get-CodexPlusPayload {
     }
 
     window.addEventListener('pointermove', handlePointerMove, true);
-    window.addEventListener('mousemove', handlePointerMove, true);
     window.addEventListener('blur', handlePointerLeave, true);
     window.addEventListener('focus', updateVisibility, true);
     document.addEventListener('focusin', updateVisibility, true);
@@ -191,7 +191,6 @@ function Get-CodexPlusPayload {
         observer?.disconnect();
         observer = null;
         window.removeEventListener('pointermove', handlePointerMove, true);
-        window.removeEventListener('mousemove', handlePointerMove, true);
         window.removeEventListener('blur', handlePointerLeave, true);
         window.removeEventListener('focus', updateVisibility, true);
         document.removeEventListener('focusin', updateVisibility, true);
@@ -288,6 +287,7 @@ function Get-CodexPlusPayload {
     if (!document.head) return;
 
     const style = document.head.querySelector('style[' + INLINE_STYLE_ID + ']') || document.createElement('style');
+    if (style.isConnected) return;
     if (!style.isConnected) {
       style.setAttribute(INLINE_STYLE_ID, 'true');
     }
@@ -626,7 +626,7 @@ function Get-CodexPlusPayload {
       if (!isDirectComposer && shouldSkipElement(composer)) continue;
       const composerText = composer.matches('textarea') || composer.matches('input')
         ? composer.value || ''
-        : composer.innerText || composer.textContent || '';
+        : composer.textContent || '';
       const composerDirection = classifyDirection(composerText);
       const direction = composerDirection === 'rtl' || composerDirection === 'ltr'
         ? composerDirection
@@ -942,7 +942,22 @@ function Get-CodexPlusPayload {
     return Boolean(target.closest(COMPOSER_SELECTOR));
   }
 
+  const RTL_SURFACE_SELECTOR = [
+    CONVERSATION_SELECTOR, USER_BUBBLE_SELECTOR, TITLE_SELECTOR,
+    COMPOSER_SELECTOR, REQUEST_CARD_SELECTOR, TOOLTIP_SELECTOR
+  ].join(',');
+  function mutationTouchesRtlSurface(record) {
+    const target = record.target instanceof Element ? record.target : record.target?.parentElement;
+    if (target?.matches(RTL_SURFACE_SELECTOR) || target?.closest(RTL_SURFACE_SELECTOR)) return true;
+    return Array.from(record.addedNodes || []).some((node) => (
+      node instanceof Element && (node.matches(RTL_SURFACE_SELECTOR) || Boolean(node.querySelector(RTL_SURFACE_SELECTOR)))
+    ));
+  }
+
   const observer = new MutationObserver((records) => {
+    // Badges, utility bars and unrelated app panels do not alter prose. In a
+    // long conversation a full pass clones many message/list subtrees.
+    if (!records.some(mutationTouchesRtlSurface)) return;
     if (records.length > 0 && records.every(mutationIsInsideComposer)) {
       // The composer already uses dir=auto. Do not rescan and clone the full
       // conversation for every ProseMirror keystroke.

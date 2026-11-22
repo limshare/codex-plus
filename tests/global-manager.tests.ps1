@@ -98,6 +98,7 @@ Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'taskbar-scan-stat
 Assert-True ($managerSource.Contains("Write-ManagerLog -Event 'taskbar-window-update'")) 'Manager logs the native taskbar icon application result.'
 Assert-True ($managerSource.Contains('window_handles=$windowHandles')) 'Taskbar status logs should record which native windows received the state.'
 Assert-True ($managerSource.Contains('[string]$status.runtime_version -eq $runtimeVersion')) 'Launchers should replace a manager that still has an older runtime loaded.'
+Assert-True ($managerSource.Contains('runtime_fingerprint = $runtimeFingerprint')) 'Manager status should expose the runtime fingerprint used by launchers.'
 Assert-True ($managerSource.Contains('runtime_fingerprint=$runtimeFingerprint')) 'Manager startup log should expose the runtime fingerprint.'
 Assert-True ($managerSource.Contains('Get-ManagedFileSha256')) 'Manager fingerprints should work when Get-FileHash is unavailable in a restricted runspace.'
 Assert-True ($managerSource.Contains('Start-CdpTargetInjection')) 'Manager should inject Plus when a CDP target lifecycle event identifies a page.'

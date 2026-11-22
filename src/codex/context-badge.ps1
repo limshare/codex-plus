@@ -788,8 +788,11 @@ function Get-CodexContextBadgePayload {
     const withoutResets = withoutPassed.replace(/\s*(?:[·-]|,)+\s*resets\s+(?:in|now)[^|]*/gi, '');
     const candidates = [fullText, withoutPassed, withoutResets];
     const availableWidth = getBadgeAvailableWidth(scopeDoc);
+    const fitKey = JSON.stringify([fullText, availableWidth]);
+    if (badge.__codexPlusFitKey === fitKey) return;
+    badge.__codexPlusFitKey = fitKey;
     for (const candidate of candidates) {
-      badge.textContent = candidate;
+      if (badge.textContent !== candidate) badge.textContent = candidate;
       if (badge.scrollWidth <= availableWidth || candidate === withoutResets) return;
     }
   }
@@ -845,6 +848,7 @@ function Get-CodexContextBadgePayload {
       usage || percent
     ].filter(Boolean).join(' '));
     if (/^-\s*Preloading\b/i.test(statusText)) {
+      delete badge.__codexPlusFitKey;
       badge.replaceChildren();
       const spinner = scopeDoc.createElement('span');
       spinner.setAttribute('aria-hidden', 'true');
@@ -917,6 +921,7 @@ function Get-CodexContextBadgePayload {
       ? record.target
       : record.target?.parentElement;
     if (target?.hasAttribute(BADGE_ID) || target?.closest('[' + BADGE_ID + ']')) return false;
+    if (target?.closest('.ProseMirror, textarea, [contenteditable="true"]')) return false;
     if (target?.matches(BADGE_RELEVANT_SELECTOR) || target?.closest(BADGE_RELEVANT_SELECTOR)) return true;
     return Array.from(record.addedNodes || []).some((node) => {
       return node instanceof Element && (

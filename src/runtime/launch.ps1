@@ -670,6 +670,8 @@ $script:CodexPlusUsageChangedPaths = @()
 $script:CodexPlusPrematureAlerted = @{}
 $script:CodexPlusAutoContinuationAttempted = @{}
 $script:CodexPlusPrematurePending = [hashtable]::Synchronized(@{})
+$script:CodexPlusAutoContinueAlerted = @{}
+$script:CodexPlusAutoContinuePending = [hashtable]::Synchronized(@{})
 $script:CodexPlusChangedSessionPaths = [hashtable]::Synchronized(@{})
 # The UI composer/feedback guard is the active path. Keep the JSONL/session
 # watchdog implementation below intact as a reusable future fallback, but do
@@ -849,6 +851,7 @@ function Get-CodexSessionDiagnostic {
     $lineNumber = 0
     $latestTaskStartedTurnId = ''
     $latestTaskHasTerminalEvent = $false
+    $latestTaskError = $null
     try {
         foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop) {
             $lineNumber++
@@ -862,20 +865,40 @@ function Get-CodexSessionDiagnostic {
             if ($payload -and $payload.turn_id) { $turnId = [string]$payload.turn_id }
             $payloadType = if ($payload -and $payload.type) { [string]$payload.type } else { '' }
             $recordType = if ($record.type) { [string]$record.type } else { '' }
+            $recordTimestamp = ConvertTo-CodexUtcDateTime -Value $record.timestamp
+            $formattedTimestamp = if ($recordTimestamp) { $recordTimestamp.ToString('o') } elseif ($record.timestamp) { [string]$record.timestamp } else { '' }
             if ($payloadType -eq 'task_started') {
                 $latestTaskStartedTurnId = if ($payload.turn_id) { [string]$payload.turn_id } else { '' }
                 $latestTaskHasTerminalEvent = $false
-            } elseif (Test-CodexTerminalPayload -Payload $payload) {
+                $latestTaskError = $null
+            } elseif ($payload -and (Test-CodexShellError -Payload $payload)) {
                 $terminalTurnId = if ($payload.turn_id) { [string]$payload.turn_id } else { '' }
                 if (-not $latestTaskStartedTurnId -or -not $terminalTurnId -or $terminalTurnId -eq $latestTaskStartedTurnId) {
-                    $latestTaskHasTerminalEvent = $true
+                    $latestTaskHasTerminalEvent = $false
+                    $latestTaskError = [pscustomobject]@{
+                        line = $lineNumber
+                        timestamp = $formattedTimestamp
+                        record_type = $recordType
+                        payload_type = $payloadType
+                        payload_name = if ($payload.name) { [string]$payload.name } else { '' }
+                        record_id = if ($payload.id) { [string]$payload.id } elseif ($record.id) { [string]$record.id } else { '' }
+                        error_message = if ($payload.error -and $payload.error.message) { [string]$payload.error.message } else { '' }
+                        error_code = if ($payload.error -and $payload.error.codex_error_info) { [string]$payload.error.codex_error_info } else { '' }
+                    }
+                }
+            } elseif ($payload -and (Test-CodexTerminalPayload -Payload $payload)) {
+                $terminalTurnId = if ($payload.turn_id) { [string]$payload.turn_id } else { '' }
+                if (-not $latestTaskStartedTurnId -or -not $terminalTurnId -or $terminalTurnId -eq $latestTaskStartedTurnId) {
+                    if ($payloadType -ne 'item_completed' -or -not $latestTaskError) {
+                        $latestTaskHasTerminalEvent = $true
+                        $latestTaskError = $null
+                    }
                 }
             }
             if ($recordType -in @('session_meta') -or $payloadType -eq 'thread_settings_applied') { continue }
-            $recordTimestamp = ConvertTo-CodexUtcDateTime -Value $record.timestamp
             $last = [pscustomobject]@{
                 line = $lineNumber
-                timestamp = if ($recordTimestamp) { $recordTimestamp.ToString('o') } elseif ($record.timestamp) { [string]$record.timestamp } else { '' }
+                timestamp = $formattedTimestamp
                 record_type = $recordType
                 payload_type = $payloadType
                 payload_name = if ($payload -and $payload.name) { [string]$payload.name } else { '' }
@@ -886,20 +909,21 @@ function Get-CodexSessionDiagnostic {
         }
     } catch { return $null }
     if (-not $last) { return $null }
+    $effective = if ($latestTaskError) { $latestTaskError } else { $last }
     [pscustomobject]@{
         session = $sessionId
         cwd = $cwd
         project = if ($cwd) { Split-Path -Leaf $cwd } else { 'unknown' }
         turn = $turnId
-        last_type = if ($last.payload_type) { $last.payload_type } else { $last.record_type }
-        record_line = $last.line
-        record_timestamp = $last.timestamp
-        record_id = $last.record_id
-        record_type = if ($last.record_type) { $last.record_type } else { $last.payload_type }
-        payload_name = $last.payload_name
-        error_message = $last.error_message
-        error_code = $last.error_code
-        shell_error = [bool]($last.error_message -or $last.error_code)
+        last_type = if ($effective.payload_type) { $effective.payload_type } else { $effective.record_type }
+        record_line = $effective.line
+        record_timestamp = $effective.timestamp
+        record_id = $effective.record_id
+        record_type = if ($effective.record_type) { $effective.record_type } else { $effective.payload_type }
+        payload_name = $effective.payload_name
+        error_message = $effective.error_message
+        error_code = $effective.error_code
+        shell_error = [bool]($effective.error_message -or $effective.error_code)
         active_turn_terminal = $latestTaskHasTerminalEvent
     }
 }
@@ -938,7 +962,8 @@ function Get-CodexUsageLimitContinuationPlan {
     param(
         $RateLimitCache,
         [string]$ErrorMessage = '',
-        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow,
+        [Nullable[DateTime]]$ErrorTimestamp = $null
     )
 
     $exhaustedWindows = @(@($RateLimitCache.primary, $RateLimitCache.secondary) | Where-Object {
@@ -960,7 +985,7 @@ function Get-CodexUsageLimitContinuationPlan {
         }
     }
 
-    $retryMatch = [regex]::Match($ErrorMessage, '(?i)try again at\s+(?<time>\d{1,2}:\d{2}\s*(?:AM|PM))')
+    $retryMatch = [regex]::Match($ErrorMessage, '(?i)(?:try again at|resets (?:on|at))\s+(?<time>\d{1,2}:\d{2}\s*(?:AM|PM))')
     if (-not $retryMatch.Success) { return $null }
     $parsedTime = [DateTime]::MinValue
     if (-not [DateTime]::TryParseExact(
@@ -971,11 +996,16 @@ function Get-CodexUsageLimitContinuationPlan {
         [ref]$parsedTime
     )) { return $null }
 
-    $localNow = $Now.ToLocalTime()
-    $localReset = [DateTime]::new($localNow.Year, $localNow.Month, $localNow.Day, $parsedTime.Hour, $parsedTime.Minute, 0, [DateTimeKind]::Unspecified)
-    if ($localReset -le $localNow.DateTime) { $localReset = $localReset.AddDays(1) }
+    $anchorLocal = if ($null -ne $ErrorTimestamp) {
+        ([DateTimeOffset]([DateTime]::SpecifyKind(([DateTime]$ErrorTimestamp).ToUniversalTime(), [DateTimeKind]::Utc))).ToLocalTime()
+    } else {
+        $Now.ToLocalTime()
+    }
+    $localReset = [DateTime]::new($anchorLocal.Year, $anchorLocal.Month, $anchorLocal.Day, $parsedTime.Hour, $parsedTime.Minute, 0, [DateTimeKind]::Unspecified)
+    if ($localReset -le $anchorLocal.DateTime) { $localReset = $localReset.AddDays(1) }
     $resetOffset = [TimeZoneInfo]::Local.GetUtcOffset($localReset)
     $resetAt = [DateTimeOffset]::new($localReset, $resetOffset)
+    if ($resetAt -le $Now) { return $null }
     return [pscustomobject]@{
         reset_at = $resetAt.ToUnixTimeSeconds()
         window_minutes = 0
@@ -1085,14 +1115,17 @@ function Get-CodexFastTailLines {
     }
 }
 
-function Update-CodexPrematureSessionState {
-    param([Parameter(Mandatory)][string[]]$Paths)
-    if (-not $script:CodexPlusPrematureSessionMonitoringEnabled) { return }
+function Update-CodexSessionWatchdogState {
+    param(
+        [Parameter(Mandatory)][string[]]$Paths,
+        [switch]$AutoContinueOnly
+    )
+    $pendingMap = if ($AutoContinueOnly) { $script:CodexPlusAutoContinuePending } else { $script:CodexPlusPrematurePending }
     $sessionsRoot = Join-Path $env:USERPROFILE '.codex\sessions'
     if (-not (Test-Path -LiteralPath $sessionsRoot -PathType Container)) { return @() }
     foreach ($path in @($Paths | Select-Object -Unique)) {
         if (-not $path.StartsWith($sessionsRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $script:CodexPlusPrematurePending.Remove($path); continue }
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $pendingMap.Remove($path); continue }
         $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
         if (-not $file -or $file.Extension -ne '.jsonl') { continue }
         $rawRecords = if ($file.Length -gt 65536) {
@@ -1107,24 +1140,75 @@ function Update-CodexPrematureSessionState {
         if (-not $payload) { continue }
         $tailHasTerminal = $false
         $tailTaskStartedTurnId = ''
+        $tailShellErrorRecord = $null
         foreach ($record in $sessionRecords) {
             $recordPayload = if ($record -and $record.payload) { $record.payload } elseif ($record -and $record.event_msg) { $record.event_msg } else { $null }
             if (-not $recordPayload) { continue }
             if ($record.type -eq 'event_msg' -and $recordPayload.type -eq 'task_started') {
                 $tailTaskStartedTurnId = if ($recordPayload.turn_id) { [string]$recordPayload.turn_id } else { '' }
+                $tailHasTerminal = $false
+                $tailShellErrorRecord = $null
+            } elseif (Test-CodexShellError -Payload $recordPayload) {
+                $recordTurnId = if ($recordPayload.turn_id) { [string]$recordPayload.turn_id } else { '' }
+                if (-not $tailTaskStartedTurnId -or -not $recordTurnId -or $recordTurnId -eq $tailTaskStartedTurnId) {
+                    $tailShellErrorRecord = $record
+                    $tailHasTerminal = $false
+                }
             } elseif (Test-CodexTerminalPayload -Payload $recordPayload) {
                 $terminalTurnId = if ($recordPayload.turn_id) { [string]$recordPayload.turn_id } else { '' }
                 if (-not $tailTaskStartedTurnId -or -not $terminalTurnId -or $terminalTurnId -eq $tailTaskStartedTurnId) {
-                    $tailHasTerminal = $true
+                    if ($recordPayload.type -ne 'item_completed' -or -not $tailShellErrorRecord) {
+                        $tailHasTerminal = $true
+                        $tailShellErrorRecord = $null
+                    }
                 }
             }
+        }
+        $sessionId = Get-CodexSessionIdFromPath -Path $file.FullName
+        if ($tailShellErrorRecord) {
+            $errPayload = if ($tailShellErrorRecord.payload) { $tailShellErrorRecord.payload } else { $tailShellErrorRecord.event_msg }
+            $errCandidate = [pscustomobject]@{
+                error_message = [string]$errPayload.error.message
+                error_code = [string]$errPayload.error.codex_error_info
+            }
+            if ($AutoContinueOnly -and -not (Test-CodexUsageLimitError -Alert $errCandidate) -and -not (Test-CodexAutomaticContinuationError -Alert $errCandidate)) {
+                $pendingMap.Remove($path)
+                continue
+            }
+            $errProject = if ($errPayload.cwd) { Split-Path -Leaf ([string]$errPayload.cwd) } elseif ($payload.cwd) { Split-Path -Leaf ([string]$payload.cwd) } else { 'unknown' }
+            $errActivity = ConvertTo-CodexUtcDateTime -Value $tailShellErrorRecord.timestamp
+            $errTimestamp = if ($errActivity) { $errActivity.ToString('o') } elseif ($tailShellErrorRecord.timestamp) { [string]$tailShellErrorRecord.timestamp } else { '' }
+            $errLastActivity = if ($errActivity) { $errActivity } else { $file.LastWriteTimeUtc }
+            $pendingMap[$path] = [pscustomobject]@{
+                name = Get-CodexSessionDisplayName -SessionId $sessionId -Path $file.FullName
+                session = $sessionId
+                turn = if ($errPayload.turn_id) { [string]$errPayload.turn_id } else { '' }
+                project = $errProject
+                cwd = if ($errPayload.cwd) { [string]$errPayload.cwd } elseif ($payload.cwd) { [string]$payload.cwd } else { '' }
+                path = $file.FullName
+                last_type = [string]$errPayload.type
+                record_line = 0
+                record_timestamp = $errTimestamp
+                record_id = if ($errPayload.id) { [string]$errPayload.id } else { '' }
+                record_type = 'event_msg'
+                payload_name = if ($errPayload.name) { [string]$errPayload.name } else { '' }
+                error_message = $errCandidate.error_message
+                error_code = $errCandidate.error_code
+                shell_error = $true
+                last_activity = $errLastActivity
+            }
+            continue
+        }
+        if ($AutoContinueOnly) {
+            $pendingMap.Remove($path)
+            continue
         }
         if ($tailHasTerminal) {
             # A late item_completed record may follow task_complete in the
             # bounded tail. Treat the visible terminal event as authoritative;
             # the full diagnostic reader remains the final guard before any
             # alert is shown.
-            $script:CodexPlusPrematurePending.Remove($path)
+            $pendingMap.Remove($path)
             continue
         }
         # This path runs for every FileSystemWatcher notification. The full
@@ -1136,45 +1220,23 @@ function Update-CodexPrematureSessionState {
             # Goal continuations can spend several minutes reconnecting before
             # the first assistant event is appended. That is expected waiting,
             # not evidence that the session stopped early.
-            $script:CodexPlusPrematurePending.Remove($path)
+            $pendingMap.Remove($path)
             continue
         }
         $project = if ($payload.cwd) { Split-Path -Leaf ([string]$payload.cwd) } else { 'unknown' }
-        $sessionId = Get-CodexSessionIdFromPath -Path $file.FullName
         $recordActivity = ConvertTo-CodexUtcDateTime -Value $last[0].timestamp
         $recordTimestamp = if ($recordActivity) { $recordActivity.ToString('o') } elseif ($last[0].timestamp) { [string]$last[0].timestamp } else { '' }
         $lastActivity = if ($recordActivity) { $recordActivity } else { $file.LastWriteTimeUtc }
         if (Test-CodexReasoningRecord -Record $last[0] -Payload $payload) {
-            $script:CodexPlusPrematurePending.Remove($path)
-            continue
-        }
-        if (Test-CodexShellError -Payload $payload) {
-            $script:CodexPlusPrematurePending[$path] = [pscustomobject]@{
-                name = Get-CodexSessionDisplayName -SessionId $sessionId -Path $file.FullName
-                session = $sessionId
-                turn = if ($payload.turn_id) { [string]$payload.turn_id } else { '' }
-                project = $project
-                cwd = if ($payload.cwd) { [string]$payload.cwd } else { '' }
-                path = $file.FullName
-                last_type = [string]$payload.type
-                record_line = 0
-                record_timestamp = $recordTimestamp
-                record_id = if ($payload.id) { [string]$payload.id } else { '' }
-                record_type = 'event_msg'
-                payload_name = if ($payload.name) { [string]$payload.name } else { '' }
-                error_message = [string]$payload.error.message
-                error_code = [string]$payload.error.codex_error_info
-                shell_error = $true
-                last_activity = $lastActivity
-            }
+            $pendingMap.Remove($path)
             continue
         }
         if ((Test-CodexTerminalPayload -Payload $payload) -or (Test-CodexUserInputRequest -Payload $payload)) {
-            $script:CodexPlusPrematurePending.Remove($path)
+            $pendingMap.Remove($path)
             continue
         }
         $hasStartedTurn = @($sessionRecords | Where-Object { $_.type -eq 'event_msg' -and $_.payload.type -eq 'task_started' }).Count -gt 0
-        $script:CodexPlusPrematurePending[$path] = [pscustomobject]@{
+        $pendingMap[$path] = [pscustomobject]@{
             name = Get-CodexSessionDisplayName -SessionId $sessionId -Path $file.FullName
             session = $sessionId
             turn = if ($payload.turn_id) { [string]$payload.turn_id } else { '' }
@@ -1196,21 +1258,34 @@ function Update-CodexPrematureSessionState {
     }
 }
 
-function Get-CodexPrematureSessionAlerts {
-    if (-not $script:CodexPlusPrematureSessionMonitoringEnabled) { return @() }
+function Update-CodexPrematureSessionState {
+    param([Parameter(Mandatory)][string[]]$Paths)
+    if (-not $script:CodexPlusPrematureSessionMonitoringEnabled) { return }
+    Update-CodexSessionWatchdogState -Paths $Paths
+}
+
+function Update-CodexAutoContinueSessionState {
+    param([Parameter(Mandatory)][string[]]$Paths)
+    Update-CodexSessionWatchdogState -Paths $Paths -AutoContinueOnly
+}
+
+function Get-CodexSessionWatchdogAlerts {
+    param([switch]$AutoContinueOnly)
+    $pendingMap = if ($AutoContinueOnly) { $script:CodexPlusAutoContinuePending } else { $script:CodexPlusPrematurePending }
+    $alertedMap = if ($AutoContinueOnly) { $script:CodexPlusAutoContinueAlerted } else { $script:CodexPlusPrematureAlerted }
     $now = [DateTime]::UtcNow
     $alerts = @()
-    foreach ($path in @($script:CodexPlusPrematurePending.Keys)) {
-        $pending = $script:CodexPlusPrematurePending[$path]
+    foreach ($path in @($pendingMap.Keys)) {
+        $pending = $pendingMap[$path]
         if (-not $pending) { continue }
         $diagnostic = Get-CodexSessionDiagnostic -Path $path
         if (-not $diagnostic) { continue }
         if ($diagnostic.active_turn_terminal) {
-            $script:CodexPlusPrematurePending.Remove($path)
+            $pendingMap.Remove($path)
             continue
         }
         if ($diagnostic.record_type -eq 'response_item' -and $diagnostic.last_type -eq 'reasoning') {
-            $script:CodexPlusPrematurePending.Remove($path)
+            $pendingMap.Remove($path)
             continue
         }
         $recordActivity = ConvertTo-CodexUtcDateTime -Value $diagnostic.record_timestamp
@@ -1219,22 +1294,30 @@ function Get-CodexPrematureSessionAlerts {
             $pending | Add-Member -NotePropertyName name -NotePropertyValue $displayName -Force
         }
         if ($recordActivity -and $recordActivity -gt $pending.last_activity) {
-            Update-CodexPrematureSessionState -Paths @($path)
+            Update-CodexSessionWatchdogState -Paths @($path) -AutoContinueOnly:$AutoContinueOnly
             continue
         }
         $ageSeconds = [int]($now - $pending.last_activity).TotalSeconds
         if (-not $diagnostic.shell_error -and $ageSeconds -lt 120) { continue }
         if ($diagnostic.shell_error) {
+            if ($AutoContinueOnly -and -not (Test-CodexUsageLimitError -Alert $diagnostic) -and -not (Test-CodexAutomaticContinuationError -Alert $diagnostic)) {
+                $pendingMap.Remove($path)
+                continue
+            }
             foreach ($property in @('session','cwd','project','turn','last_type','record_line','record_timestamp','record_id','record_type','payload_name','error_message','error_code','shell_error')) {
                 $pending | Add-Member -NotePropertyName $property -NotePropertyValue $diagnostic.$property -Force
             }
             $pending | Add-Member -NotePropertyName age_seconds -NotePropertyValue 0 -Force
             $key = "$path|$($pending.last_activity.Ticks)|shell-error"
-            if (-not $script:CodexPlusPrematureAlerted.ContainsKey($key)) { $script:CodexPlusPrematureAlerted[$key] = $true; $alerts += $pending }
+            if (-not $alertedMap.ContainsKey($key)) { $alertedMap[$key] = $true; $alerts += $pending }
+            continue
+        }
+        if ($AutoContinueOnly) {
+            $pendingMap.Remove($path)
             continue
         }
         if ($diagnostic.last_type -in @('task_complete', 'turn_aborted') -or (Test-CodexUserInputRequest -Payload ([pscustomobject]@{ type = $diagnostic.last_type; name = $diagnostic.payload_name }))) {
-            $script:CodexPlusPrematurePending.Remove($path)
+            $pendingMap.Remove($path)
             continue
         }
         foreach ($property in @('session','cwd','project','turn','last_type','record_line','record_timestamp','record_id','record_type','payload_name')) {
@@ -1242,13 +1325,22 @@ function Get-CodexPrematureSessionAlerts {
         }
         $orphanedTurn = [bool]$pending.orphaned_turn
         $key = "$path|$($pending.last_activity.Ticks)|orphaned"
-        if ($script:CodexPlusPrematureAlerted.ContainsKey($key)) { continue }
-        $script:CodexPlusPrematureAlerted[$key] = $true
+        if ($alertedMap.ContainsKey($key)) { continue }
+        $alertedMap[$key] = $true
         $pending | Add-Member -NotePropertyName age_seconds -NotePropertyValue $ageSeconds -Force
         $pending | Add-Member -NotePropertyName orphaned_turn -NotePropertyValue $orphanedTurn -Force
         $alerts += $pending
     }
     return $alerts
+}
+
+function Get-CodexPrematureSessionAlerts {
+    if (-not $script:CodexPlusPrematureSessionMonitoringEnabled) { return @() }
+    return (Get-CodexSessionWatchdogAlerts)
+}
+
+function Get-CodexAutoContinueSessionAlerts {
+    return (Get-CodexSessionWatchdogAlerts -AutoContinueOnly)
 }
 
 function Show-CodexPrematureSessionAlert {
@@ -4269,6 +4361,29 @@ function Start-CodexNormally {
     Start-CodexPlusApplication -AppExe $AppExe -WorkingDirectory (Split-Path -Parent $AppExe) | Out-Null
 }
 
+function Test-CodexBrowserProcessesHaveWindow {
+    param([Parameter(Mandatory)]$Processes)
+
+    if ($script:MockCodexProcesses) { return $true }
+    $now = Get-Date
+    foreach ($proc in @($Processes)) {
+        $procId = try { [int]$proc.ProcessId } catch { 0 }
+        if ($procId -le 0) { continue }
+        try {
+            $sysProc = Get-Process -Id $procId -ErrorAction SilentlyContinue
+            if ($sysProc -and ($now - $sysProc.StartTime).TotalSeconds -lt 15) {
+                return $true
+            }
+        } catch { }
+        try {
+            if (@(Get-CodexTopLevelWindowHandles -ProcessId $procId).Count -gt 0) {
+                return $true
+            }
+        } catch { }
+    }
+    return $false
+}
+
 function Start-CodexForRtl {
     param(
         [Parameter(Mandatory)]$Inspection,
@@ -4286,10 +4401,15 @@ function Start-CodexForRtl {
         $matchingProcesses = @($browserProcesses | Where-Object { Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Port -LauncherKey $LauncherKey })
 
         if ($matchingProcesses.Count -gt 0) {
-            if ($AllowRestart) {
+            $isStuckWindowless = -not (Test-CodexBrowserProcessesHaveWindow -Processes $matchingProcesses)
+            if ($AllowRestart -or $isStuckWindowless) {
                 $windowTitleOrdinal = Get-CodexNextWindowTitleOrdinal
-                Write-Host 'Restarting Codex with local RTL injection support...' -ForegroundColor Yellow
-                Stop-CodexDesktopProcesses -Port $Port -LauncherKey $LauncherKey -CurrentInstanceOnly
+                if ($isStuckWindowless) {
+                    Write-Warn 'Found a stuck windowless Codex process; closing it before starting a fresh window...'
+                } else {
+                    Write-Host 'Restarting Codex with local RTL injection support...' -ForegroundColor Yellow
+                }
+                Stop-CodexDesktopProcesses -Port $Port -LauncherKey $LauncherKey -CurrentInstanceOnly -KnownProcessIds @($matchingProcesses | ForEach-Object { [int]$_.ProcessId })
                 Start-Sleep -Milliseconds 700
                 Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $windowTitleOrdinal -AgentTitle $AgentTitle
                 return 'restarted'
@@ -4312,10 +4432,15 @@ function Start-CodexForRtl {
     $matchingProcesses = @($browserProcesses | Where-Object { Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Port })
 
     if ($matchingProcesses.Count -gt 0) {
-        if ($AllowRestart) {
+        $isStuckWindowless = -not (Test-CodexBrowserProcessesHaveWindow -Processes $matchingProcesses)
+        if ($AllowRestart -or $isStuckWindowless) {
             $windowTitleOrdinal = Get-CodexNextWindowTitleOrdinal
-            Write-Host 'Restarting Codex with local RTL injection support...' -ForegroundColor Yellow
-            Stop-CodexDesktopProcesses
+            if ($isStuckWindowless) {
+                Write-Warn 'Found a stuck windowless Codex process; closing it before starting a fresh window...'
+            } else {
+                Write-Host 'Restarting Codex with local RTL injection support...' -ForegroundColor Yellow
+            }
+            Stop-CodexDesktopProcesses -Port $Port -CurrentInstanceOnly -KnownProcessIds @($matchingProcesses | ForEach-Object { [int]$_.ProcessId })
             Start-Sleep -Milliseconds 700
             Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -WindowTitleOrdinal $windowTitleOrdinal -AgentTitle $AgentTitle
             return 'restarted'

@@ -720,7 +720,9 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function textOf(element) {
-    return normalizeText(element?.innerText || '');
+    // Sidebar labels are data. innerText forces layout after each preceding
+    // row write, turning a single reconciliation into repeated full layouts.
+    return normalizeText(element?.textContent ?? element?.innerText ?? '');
   }
 
   function getSidebarSectionTitle(scopeDoc, label) {
@@ -1828,6 +1830,64 @@ function Get-CodexSidebarPagingPayload {
     return hostId + ':' + threadId;
   }
 
+  const subscribedHydrationManagers = new WeakSet();
+
+  function getTurnLatestTimestampMs(turn) {
+    if (!turn || typeof turn !== 'object') return 0;
+    let latest = Math.max(
+      toTimestampMs(turn.turnStartedAtMs),
+      toTimestampMs(turn.startedAtMs),
+      toTimestampMs(turn.startedAt),
+      toTimestampMs(turn.completedAtMs),
+      toTimestampMs(turn.completedAt),
+      toTimestampMs(turn.finalAssistantStartedAtMs),
+      toTimestampMs(turn.firstTurnWorkItemStartedAtMs)
+    );
+    for (const mapObj of [
+      turn.agentMessageCompletedAtMsById,
+      turn.aeonAssistantMessageStartedAtMsById,
+      turn.commandExecutionStartedAtMsById
+    ]) {
+      if (mapObj && typeof mapObj === 'object') {
+        for (const val of Object.values(mapObj)) {
+          latest = Math.max(latest, toTimestampMs(val));
+        }
+      }
+    }
+    if (Array.isArray(turn.items)) {
+      for (const item of turn.items) {
+        if (!item || typeof item !== 'object') continue;
+        latest = Math.max(
+          latest,
+          toTimestampMs(item.completedAtMs),
+          toTimestampMs(item.completedAt),
+          toTimestampMs(item.startedAtMs),
+          toTimestampMs(item.startedAt),
+          toTimestampMs(item.updatedAt),
+          toTimestampMs(item.createdAt)
+        );
+      }
+    }
+    return latest;
+  }
+
+  function getConversationTurnActivityTimestampMs(conversation) {
+    if (!conversation || typeof conversation !== 'object') return 0;
+    let latest = 0;
+    if (Array.isArray(conversation.turns)) {
+      for (const turn of conversation.turns) {
+        latest = Math.max(latest, getTurnLatestTimestampMs(turn));
+      }
+    }
+    const entitiesByKey = conversation.turnHistory?.history?.entitiesByKey;
+    if (entitiesByKey && typeof entitiesByKey === 'object') {
+      for (const turn of Object.values(entitiesByKey)) {
+        latest = Math.max(latest, getTurnLatestTimestampMs(turn));
+      }
+    }
+    return latest;
+  }
+
   function addLiveThreadRecord(records, bindings, value, binding, unreadPriority) {
     const task = value?.task || value;
     const conversation = task?.conversation || (
@@ -1859,17 +1919,20 @@ function Get-CodexSidebarPagingPayload {
     const shouldApplyStatus = nextStatusKnown
       && (!previousStatus || nextStatusPriority >= previousStatusPriority);
     const mergedStatus = shouldApplyStatus ? nextStatus : previousStatus;
+    const turnActivityMs = getConversationTurnActivityTimestampMs(conversation);
     const nextUpdatedAt = Math.max(
-      Number(previous.updatedAt || 0),
-      Number(conversation.updatedAt || 0)
+      toTimestampMs(previous.updatedAt),
+      toTimestampMs(conversation.updatedAt),
+      toTimestampMs(conversation.updatedAtMs),
+      turnActivityMs
     ) || conversation.updatedAt || previous.updatedAt || 0;
-    // `updatedAt` can advance for thread metadata/settings changes that are not
-    // conversation activity. Codex's thread summary exposes `recencyAt` for
-    // the timestamp shown in the native sidebar; preserve it separately so a
-    // settings refresh cannot make an old thread look recently active.
+    // `updatedAt` and turn activity advance when a message or turn completes,
+    // while `recencyAt` on local desktop hosts can remain at turn-start time.
     const nextRecencyAt = Math.max(
-      Number(previous.recencyAt || 0),
-      Number(conversation.recencyAt || 0)
+      toTimestampMs(previous.recencyAt),
+      toTimestampMs(conversation.recencyAt),
+      toTimestampMs(conversation.recencyAtMs),
+      turnActivityMs
     ) || conversation.recencyAt || previous.recencyAt || 0;
     const nextCreatedAt = Math.min(
       Number(previous.createdAt || 0) || Number.MAX_SAFE_INTEGER,
@@ -1908,7 +1971,7 @@ function Get-CodexSidebarPagingPayload {
       id: String(conversationId),
       parentThreadId: relations.parentThreadId || previous.parentThreadId || '',
       createdThreadIds: Array.from(createdThreadIds),
-      title: normalizeText(conversation.title) || previous.title || '',
+      title: normalizeText(conversation.title || conversation.name) || previous.title || '',
       cwd: normalizeText(conversation.cwd) || previous.cwd || '',
       gitInfo: conversation.gitInfo || previous.gitInfo || null,
       updatedAt: nextUpdatedAt,
@@ -1927,7 +1990,78 @@ function Get-CodexSidebarPagingPayload {
         ? nextStatusPriority
         : previousStatusPriority
     });
-    bindings.set(key, binding);
+    if (binding) {
+      bindings.set(key, binding);
+    }
+  }
+
+  function subscribeToHydrationManager(manager) {
+    if (!manager || (typeof manager !== 'object' && typeof manager !== 'function')) return;
+    if (subscribedHydrationManagers.has(manager)) return;
+    subscribedHydrationManagers.add(manager);
+    const notify = () => {
+      if (typeof requestSidebarRefresh === 'function') {
+        requestSidebarRefresh();
+      }
+    };
+    for (const register of [
+      manager.addConversationStateCallback,
+      manager.addAnyConversationMetaCallback,
+      manager.addTurnCompletedListener,
+      manager.addThreadSummariesCallback
+    ]) {
+      if (typeof register !== 'function') continue;
+      try {
+        register.call(manager, notify);
+      } catch {
+      }
+    }
+  }
+
+  function collectLiveManagerThreadValues(records, bindings, manager) {
+    if (!manager || (typeof manager !== 'object' && typeof manager !== 'function')) return;
+    subscribeToHydrationManager(manager);
+    const threadStore = manager.threadStore && typeof manager.threadStore === 'object'
+      ? manager.threadStore
+      : null;
+    for (const getter of [
+      () => typeof manager.getRecentThreadSummaries === 'function' ? manager.getRecentThreadSummaries() : null,
+      () => typeof manager.getThreadSummaries === 'function' ? manager.getThreadSummaries() : null,
+      () => typeof manager.getRecentConversations === 'function' ? manager.getRecentConversations() : null,
+      () => typeof manager.getCachedConversations === 'function' ? manager.getCachedConversations() : null,
+      () => Array.isArray(threadStore?.threadSummaries) ? threadStore.threadSummaries : null,
+      () => threadStore?.conversations instanceof Map ? Array.from(threadStore.conversations.values()) : null,
+      () => threadStore?.threadsById instanceof Map ? Array.from(threadStore.threadsById.values()) : null
+    ]) {
+      try {
+        const collection = getter();
+        if (!Array.isArray(collection)) continue;
+        for (const item of collection) {
+          addLiveThreadRecord(records, bindings, item, null, 2);
+        }
+      } catch {
+      }
+    }
+    if (typeof manager.getConversation === 'function' || typeof manager.getThreadSummary === 'function') {
+      for (const row of getNativeThreadRows()) {
+        const threadId = normalizeThreadId(getThreadIdForRow(row));
+        if (!threadId) continue;
+        try {
+          const summary = typeof manager.getThreadSummary === 'function'
+            ? manager.getThreadSummary(threadId)
+            : null;
+          if (summary) addLiveThreadRecord(records, bindings, summary, null, 2);
+        } catch {
+        }
+        try {
+          const conversation = typeof manager.getConversation === 'function'
+            ? manager.getConversation(threadId)
+            : null;
+          if (conversation) addLiveThreadRecord(records, bindings, conversation, null, 2);
+        } catch {
+        }
+      }
+    }
   }
 
   function collectLiveThreadValue(records, bindings, value, binding) {
@@ -2178,7 +2312,48 @@ function Get-CodexSidebarPagingPayload {
     }
 
     const stateResult = getLiveThreadCatalogState(scope, Boolean(forceScan));
-    if (!stateResult) return fallback();
+    const manager = getThreadHydrationManager(scope);
+    if (!stateResult) {
+      if (!manager) return fallback();
+      const records = new Map();
+      const bindings = new Map();
+      const archiveManagers = [];
+      const archiveManagerScanSeen = new WeakSet();
+      collectLiveManagerThreadValues(records, bindings, manager);
+      collectLiveArchiveManagers(manager, archiveManagers, archiveManagerScanSeen);
+      if (manager.threadStore) {
+        collectLiveArchiveManagers(manager.threadStore, archiveManagers, archiveManagerScanSeen);
+      }
+      const managerThreadKeys = Array.from(records.keys())
+        .map(normalizeLiveThreadKey)
+        .filter(Boolean);
+      if (managerThreadKeys.length === 0) return fallback();
+      liveCatalogCache = {
+        scope,
+        records,
+        bindings,
+        archiveManagers,
+        archiveManagerScanSeen,
+        scannedBindings: null,
+        bindingCount: 0
+      };
+      const managerCatalog = {
+        scope,
+        state: {
+          threadKeys: managerThreadKeys,
+          projectGroups: [],
+          threadRecencyAtByKey: new Map()
+        },
+        threadKeys: managerThreadKeys,
+        records,
+        archiveManagers,
+        projectGroups: [],
+        cachedBindings: new Map()
+      };
+      lastLiveSidebarCatalog = managerCatalog;
+      lastLiveSidebarCatalogAt = Date.now();
+      return managerCatalog;
+    }
 
     subscribeToLiveThreadBindings(scope, stateResult.cachedBindings);
 
@@ -2188,6 +2363,9 @@ function Get-CodexSidebarPagingPayload {
       cachedBindings: stateResult.cachedBindings
     };
     refreshLiveThreadBindings(catalog, Boolean(forceScan));
+    if (manager && liveCatalogCache?.records && liveCatalogCache?.bindings) {
+      collectLiveManagerThreadValues(liveCatalogCache.records, liveCatalogCache.bindings, manager);
+    }
     const threadKeys = Array.from(new Set([
       ...(Array.isArray(stateResult.state.threadKeys)
         ? stateResult.state.threadKeys.map(normalizeLiveThreadKey).filter(Boolean)
@@ -2323,6 +2501,48 @@ function Get-CodexSidebarPagingPayload {
       ];
       for (const cand of candidates) {
         newestTimestampMs = Math.max(newestTimestampMs, toTimestampMs(cand));
+      }
+    }
+
+    const nativeRow = getNativeThreadRowsByThreadId().get(normalizedThreadId) || null;
+    if (nativeRow) {
+      const reactInfo = getReactThreadSummaryForRow(nativeRow);
+      newestTimestampMs = Math.max(
+        newestTimestampMs,
+        toTimestampMs(reactInfo?.latestTimestampMs),
+        toTimestampMs(reactInfo?.summary?.recencyAt),
+        toTimestampMs(reactInfo?.summary?.updatedAt)
+      );
+    }
+
+    const manager = getThreadHydrationManager(catalog?.scope || getAppScopeFromSidebar());
+    if (manager) {
+      try {
+        const conversation = typeof manager.getConversation === 'function'
+          ? manager.getConversation(normalizedThreadId)
+          : null;
+        if (conversation) {
+          newestTimestampMs = Math.max(
+            newestTimestampMs,
+            toTimestampMs(conversation.recencyAt),
+            toTimestampMs(conversation.updatedAt),
+            getConversationTurnActivityTimestampMs(conversation)
+          );
+        }
+      } catch {
+      }
+      try {
+        const summary = typeof manager.getThreadSummary === 'function'
+          ? manager.getThreadSummary(normalizedThreadId)
+          : null;
+        if (summary) {
+          newestTimestampMs = Math.max(
+            newestTimestampMs,
+            toTimestampMs(summary.recencyAt),
+            toTimestampMs(summary.updatedAt)
+          );
+        }
+      } catch {
       }
     }
 
@@ -3396,8 +3616,7 @@ function Get-CodexSidebarPagingPayload {
     for (const nativeRow of Array.from(row.querySelectorAll('[data-app-action-sidebar-thread-row]'))) {
       const statusSlot = Array.from(nativeRow.querySelectorAll('*')).find((candidate) => {
         return candidate.classList.contains('shrink-0')
-          && candidate.classList.contains('group-hover:hidden')
-          && candidate.getBoundingClientRect().width > 0;
+          && candidate.classList.contains('group-hover:hidden');
       });
       if (!statusSlot || !statusSlot.parentElement) continue;
 
@@ -4166,11 +4385,25 @@ function Get-CodexSidebarPagingPayload {
     const familyBindings = scope?.node?.familyBindings;
     if (familyBindings && typeof familyBindings.entries === 'function') {
       for (const [family, members] of familyBindings.entries()) {
-        for (const key of members?.keys?.() || []) {
-          const candidate = resolveCandidate(() => scope.get(family, key));
+        if (!members || typeof members.has !== 'function') continue;
+        for (const preferredKey of ['local', 'codex', 'remote']) {
+          if (!members.has(preferredKey)) continue;
+          const candidate = resolveCandidate(() => scope.get(family, preferredKey));
           if (candidate) {
             threadHydrationManagerCache.set(scope, candidate);
             return candidate;
+          }
+        }
+      }
+      if (requireCompleteTurnApis || (cachedBindings && typeof cachedBindings.entries === 'function')) {
+        for (const [family, members] of familyBindings.entries()) {
+          for (const key of members?.keys?.() || []) {
+            if (key === 'local' || key === 'codex' || key === 'remote') continue;
+            const candidate = resolveCandidate(() => scope.get(family, key));
+            if (candidate) {
+              threadHydrationManagerCache.set(scope, candidate);
+              return candidate;
+            }
           }
         }
       }
@@ -4512,7 +4745,11 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function toTimestampMs(value) {
-    const timestamp = Number(value || 0);
+    if (!value) return 0;
+    let timestamp = Number(value);
+    if (!Number.isFinite(timestamp) && typeof value === 'string') {
+      timestamp = Date.parse(value);
+    }
     if (!Number.isFinite(timestamp) || timestamp <= 0) return 0;
     return timestamp < 1e12 ? Math.round(timestamp * 1000) : Math.round(timestamp);
   }
@@ -4575,11 +4812,10 @@ function Get-CodexSidebarPagingPayload {
       toTimestampMs(record.recencyAt),
       toTimestampMs(recencyValue)
     );
-    // Prefer Codex's activity recency over the broader updatedAt field. The
-    // latter also changes when thread settings are applied or metadata is
-    // refreshed, which must not move the visible modified-time label forward.
     return Math.max(
-      liveRecencyMs || toTimestampMs(record.updatedAt),
+      liveRecencyMs,
+      toTimestampMs(record.updatedAt),
+      getConversationTurnActivityTimestampMs(record),
       parseThreadTimestampMs(record.id)
     );
   }
@@ -5337,39 +5573,132 @@ function Get-CodexSidebarPagingPayload {
     const threadId = normalizeThreadId(getThreadIdForRow(row));
     if (!threadId) return null;
 
+    const parseFiberTimestampMs = (value) => {
+      if (!value) return 0;
+      let ts = Number(value);
+      if (!Number.isFinite(ts) && typeof value === 'string') {
+        ts = Date.parse(value);
+      }
+      if (!Number.isFinite(ts) || ts <= 0) return 0;
+      return ts < 1e12 ? Math.round(ts * 1000) : Math.round(ts);
+    };
+
+    const readHookTimestampMs = (fiber) => {
+      let updatedAtMs = 0;
+      let recencyAtMs = 0;
+      const inspectCandidate = (candidate) => {
+        if (!candidate || typeof candidate !== 'object') return;
+        const candidateId = candidate.id || candidate.conversationId || candidate.threadId;
+        if (candidateId && normalizeThreadId(candidateId) !== threadId) return;
+        updatedAtMs = Math.max(
+          updatedAtMs,
+          parseFiberTimestampMs(candidate.updatedAtMs),
+          parseFiberTimestampMs(candidate.updatedAt)
+        );
+        recencyAtMs = Math.max(
+          recencyAtMs,
+          parseFiberTimestampMs(candidate.recencyAtMs),
+          parseFiberTimestampMs(candidate.recencyAt)
+        );
+      };
+      let hook = fiber?.memoizedState;
+      let hookDepth = 0;
+      while (hook && hookDepth < 40) {
+        const stateVal = hook.memoizedState;
+        if (Array.isArray(stateVal)) {
+          const limit = Math.min(stateVal.length, 160);
+          for (let i = 0; i < limit; i += 1) {
+            inspectCandidate(stateVal[i]);
+          }
+        } else if (stateVal && typeof stateVal === 'object') {
+          inspectCandidate(stateVal);
+        }
+        hook = hook.next;
+        hookDepth += 1;
+      }
+      return { updatedAtMs, recencyAtMs };
+    };
+
     const visited = new Set();
     let fallback = null;
+    let bestTimestampMs = 0;
+    let bestRecencyMs = 0;
+    let bestUpdatedMs = 0;
     for (const fiber of getReactFiberCandidates(row)) {
       let currentFiber = fiber;
       let fiberDepth = 0;
       while (currentFiber && fiberDepth < 80 && !visited.has(currentFiber)) {
         visited.add(currentFiber);
         const props = currentFiber.memoizedProps;
-        const summary = props?.threadSummary || props?.conversationSummary || null;
+        const entry = props?.entry || props?.entryFallback || null;
+        const summary = props?.threadSummary || props?.conversationSummary || entry?.summary || null;
         const summaryThreadId = normalizeThreadId(
           summary?.conversationId || summary?.id || summary?.threadId
         );
+        const entryThreadId = normalizeThreadId(
+          entry?.conversationId || entry?.id || entry?.key || props?.sidebarThreadKey || props?.threadKey
+        );
         if ((summary && summaryThreadId === threadId)
-          || (!summary && normalizeThreadId(props?.conversationId) === threadId)) {
+          || (!summary && normalizeThreadId(props?.conversationId) === threadId)
+          || entryThreadId === threadId) {
+          const metaDateMs = parseFiberTimestampMs(
+            props?.metaContent?.props?.dateString || props?.dateString
+          );
+          const hookTimestamps = readHookTimestampMs(currentFiber);
+          bestRecencyMs = Math.max(
+            bestRecencyMs,
+            parseFiberTimestampMs(summary?.recencyAt),
+            parseFiberTimestampMs(summary?.recencyAtMs),
+            parseFiberTimestampMs(entry?.recencyAt),
+            parseFiberTimestampMs(entry?.recencyAtMs),
+            metaDateMs,
+            hookTimestamps.recencyAtMs
+          );
+          bestUpdatedMs = Math.max(
+            bestUpdatedMs,
+            parseFiberTimestampMs(summary?.updatedAt),
+            parseFiberTimestampMs(summary?.updatedAtMs),
+            parseFiberTimestampMs(entry?.updatedAt),
+            parseFiberTimestampMs(entry?.updatedAtMs),
+            metaDateMs,
+            hookTimestamps.updatedAtMs
+          );
+          bestTimestampMs = Math.max(bestTimestampMs, bestRecencyMs, bestUpdatedMs);
+          const baseSummary = summary || fallback?.summary || null;
+          const mergedSummary = baseSummary
+            ? {
+                ...baseSummary,
+                recencyAt: Math.max(parseFiberTimestampMs(baseSummary.recencyAt), bestRecencyMs) || baseSummary.recencyAt,
+                updatedAt: Math.max(parseFiberTimestampMs(baseSummary.updatedAt), bestUpdatedMs) || baseSummary.updatedAt
+              }
+            : (bestTimestampMs > 0
+              ? {
+                  conversationId: threadId,
+                  recencyAt: bestRecencyMs || bestTimestampMs,
+                  updatedAt: bestUpdatedMs || bestTimestampMs
+                }
+              : null);
           const info = {
-            summary,
-            displayCwd: normalizeProjectId(props.displayCwd),
+            summary: mergedSummary,
+            latestTimestampMs: bestTimestampMs,
+            displayCwd: normalizeProjectId(props?.displayCwd || fallback?.displayCwd),
             projectId: normalizeText(
-              props.hoverCardProjectId
-              || props.projectId
+              props?.hoverCardProjectId
+              || props?.projectId
               || summary?.projectId
               || summary?.project?.id
+              || fallback?.projectId
             ),
             projectTitle: normalizeText(
-              props.hoverCardProjectLabel
-              || props.projectLabel
+              props?.hoverCardProjectLabel
+              || props?.projectLabel
               || summary?.projectName
               || summary?.project?.name
+              || fallback?.projectTitle
             ),
-            isProjectless: props.isProjectlessHoverCard === true
+            isProjectless: props?.isProjectlessHoverCard === true || fallback?.isProjectless === true
           };
-          if (info.projectId || info.projectTitle || info.isProjectless) return info;
-          fallback ||= info;
+          fallback = info;
         }
         currentFiber = currentFiber.return;
         fiberDepth += 1;
@@ -5646,22 +5975,27 @@ function Get-CodexSidebarPagingPayload {
       titleElement.style.boxSizing = 'border-box';
       titleElement.style.paddingRight = nextTimestampLabel ? THREAD_TIMESTAMP_GUTTER : '';
 
-      for (const existingMarker of Array.from(titleHost?.querySelectorAll('[' + THREAD_PROJECT_MARKER_ATTR + ']') || [])) {
-        existingMarker.remove();
-      }
-      titleElement.textContent = renderedBaseLabel;
-      let markerElement = null;
-      if (markerText && titleHost) {
-        markerElement = labelRow.ownerDocument.createElement('span');
-        markerElement.setAttribute(THREAD_PROJECT_MARKER_ATTR, 'true');
-        markerElement.className = 'whitespace-nowrap';
-        titleElement.appendChild(labelRow.ownerDocument.createTextNode(' '));
-        titleElement.appendChild(markerElement);
-        markerElement.textContent = markerText;
-        markerElement.style.direction = 'ltr';
-        markerElement.style.unicodeBidi = 'isolate';
-        markerElement.style.whiteSpace = 'nowrap';
-        markerElement.style.display = 'inline';
+      const existingMarkers = Array.from(titleHost?.querySelectorAll('[' + THREAD_PROJECT_MARKER_ATTR + ']') || []);
+      const expectedTitle = normalizeText(renderedBaseLabel + (markerText ? ' ' + markerText : ''));
+      const markerIsCurrent = markerText
+        ? existingMarkers.length === 1 && existingMarkers[0].parentElement === titleElement
+          && existingMarkers[0].textContent === markerText
+        : existingMarkers.length === 0;
+      if (normalizeText(titleElement.textContent) !== expectedTitle || !markerIsCurrent) {
+        for (const existingMarker of existingMarkers) existingMarker.remove();
+        titleElement.textContent = renderedBaseLabel;
+        if (markerText && titleHost) {
+          const markerElement = labelRow.ownerDocument.createElement('span');
+          markerElement.setAttribute(THREAD_PROJECT_MARKER_ATTR, 'true');
+          markerElement.className = 'whitespace-nowrap';
+          titleElement.appendChild(labelRow.ownerDocument.createTextNode(' '));
+          titleElement.appendChild(markerElement);
+          markerElement.textContent = markerText;
+          markerElement.style.direction = 'ltr';
+          markerElement.style.unicodeBidi = 'isolate';
+          markerElement.style.whiteSpace = 'nowrap';
+          markerElement.style.display = 'inline';
+        }
       }
       for (const timestampSpan of Array.from(labelRow.querySelectorAll(LEGACY_TIMESTAMP_SUFFIX_SELECTOR))) {
         timestampSpan.remove();
@@ -5713,9 +6047,16 @@ function Get-CodexSidebarPagingPayload {
       const explicit = getExplicitUpdatedTimestampMs(row);
       const catalog = getLiveSidebarCatalog();
       const liveTimestamp = getLiveThreadTimestampMsById(catalog, threadId);
+      const reactInfo = !isSyntheticRecentRow(row) ? getReactThreadSummaryForRow(row) : null;
+      const reactTimestamp = Math.max(
+        toTimestampMs(reactInfo?.latestTimestampMs),
+        toTimestampMs(reactInfo?.summary?.recencyAt),
+        toTimestampMs(reactInfo?.summary?.updatedAt)
+      );
       return Math.max(
         explicit,
         liveTimestamp,
+        reactTimestamp,
         parseThreadTimestampMs(threadId)
       );
     });
@@ -6142,6 +6483,10 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function getLiveProjectCatalogGroups() {
+    return getReconciliationValue('liveProjectCatalogGroups', collectLiveProjectCatalogGroups);
+  }
+
+  function collectLiveProjectCatalogGroups() {
     const groups = [];
     const liveCatalog = getLiveSidebarCatalog();
     if (Array.isArray(liveCatalog?.projectGroups)) {
@@ -6163,11 +6508,20 @@ function Get-CodexSidebarPagingPayload {
       document.querySelector(SIDEBAR_ROOT_SELECTOR)
     ].filter(Boolean);
 
+    const seenProjectFibers = new Set();
     for (const el of fiberCandidates) {
       for (const fiber of getReactFiberCandidates(el)) {
         let f = fiber;
         let depth = 0;
         while (f && depth < 40) {
+          // Toolbar buttons share most ancestors. Process each Fiber once,
+          // while still walking above previously visited depth-limited paths.
+          if (seenProjectFibers.has(f)) {
+            f = f.return;
+            depth++;
+            continue;
+          }
+          seenProjectFibers.add(f);
           for (const key of ['projectGroups', 'codexProjectGroups', 'visibleThreadLists', 'items', 'projects']) {
             const val = f.memoizedProps?.[key];
             if (Array.isArray(val) && val.length > 0 && val[0]?.projectId && (val[0]?.label || val[0]?.name)) {
@@ -6299,6 +6653,10 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function getProjectTitleMap() {
+    return getReconciliationValue('projectTitleMap', collectProjectTitleMap);
+  }
+
+  function collectProjectTitleMap() {
     const map = new Map();
     const groups = getLiveProjectCatalogGroups();
     for (const group of groups) {
@@ -6518,7 +6876,7 @@ function Get-CodexSidebarPagingPayload {
     for (const element of [row, ...Array.from(row.querySelectorAll('*'))]) {
       if (element === button) continue;
       element.classList.remove('pl-2', 'pl-6');
-      if (getComputedStyle(element).paddingLeft !== '0px') {
+      if (element.style.paddingLeft !== '0px') {
         element.style.paddingLeft = '0px';
       }
     }
@@ -6528,7 +6886,7 @@ function Get-CodexSidebarPagingPayload {
       && !ancestor.hasAttribute(SYNTHETIC_SECTION_ATTR);
       ancestor = ancestor.parentElement) {
       ancestor.classList.remove('pl-2', 'pl-6');
-      if (getComputedStyle(ancestor).paddingLeft !== '0px') {
+      if (ancestor.style.paddingLeft !== '0px') {
         ancestor.style.paddingLeft = '0px';
       }
     }
@@ -6997,7 +7355,17 @@ function Get-CodexSidebarPagingPayload {
   function getNativeRecentThreadEntries(catalog) {
     const nativeRecentsShell = getNativeRecentsSectionShell(document);
     const nativeRecentsList = nativeRecentsShell?.querySelector('[role="list"]') || null;
-    if (!nativeRecentsList) return [];
+    const candidateRows = [];
+    const seenCandidateRows = new Set();
+    for (const candidateRow of [
+      ...(nativeRecentsList ? getSidebarRows(nativeRecentsList) : []),
+      ...getNativeThreadRows()
+    ]) {
+      if (!candidateRow || seenCandidateRows.has(candidateRow)) continue;
+      seenCandidateRows.add(candidateRow);
+      candidateRows.push(candidateRow);
+    }
+    if (candidateRows.length === 0) return [];
 
     const projectTitleMap = getProjectTitleMap();
     const nativeThreadTitleMap = getNativeThreadTitleMap();
@@ -7015,7 +7383,7 @@ function Get-CodexSidebarPagingPayload {
       }
     }
 
-    for (const row of getSidebarRows(nativeRecentsList)) {
+    for (const row of candidateRows) {
       const id = normalizeThreadId(getThreadIdForRow(row));
       if (!id || nativePinnedThreadIds.has(id)) continue;
 
@@ -7110,7 +7478,9 @@ function Get-CodexSidebarPagingPayload {
       const summaryRecencyMs = toTimestampMs(summary?.recencyAt);
       const lastModifiedMs = Math.max(
         liveRecord ? getLiveThreadTimestampMs(liveRecord, catalog) : 0,
-        summaryRecencyMs || toTimestampMs(summary?.updatedAt),
+        summaryRecencyMs,
+        toTimestampMs(summary?.updatedAt),
+        toTimestampMs(reactInfo?.latestTimestampMs),
         parseThreadTimestampMs(id)
       );
       if (lastModifiedMs <= 0) continue;
@@ -7564,6 +7934,23 @@ function Get-CodexSidebarPagingPayload {
   function renderSidebarSection(sectionList, visibleCount, sectionKey) {
     if (!sectionList) return;
 
+    // Pager buttons render directly, outside apply(). Share the same catalog
+    // and row caches for the whole render instead of rescanning React state
+    // for every timestamp/sort comparison. Suppress our own DOM mutations as
+    // apply() does, so revealing rows does not enqueue a second full refresh.
+    const previousReconciliationCache = reconciliationCache;
+    const wasObserving = observing;
+    if (!reconciliationCache) reconciliationCache = new Map();
+    if (wasObserving) disconnect();
+    try {
+      renderSidebarSectionRows(sectionList, visibleCount, sectionKey);
+    } finally {
+      reconciliationCache = previousReconciliationCache;
+      if (wasObserving) observe();
+    }
+  }
+
+  function renderSidebarSectionRows(sectionList, visibleCount, sectionKey) {
     const rows = getSidebarRows(sectionList);
     if (rows.length === 0) return;
 

@@ -687,8 +687,8 @@ function Start-CodexPlusGlobalManager {
                             cdp_connected = [bool]$instance.CdpConnected
                             cdp_attempt = [int]$instance.CdpAttempt
                             targets_seen = [bool]$instance.HasSeenTarget
-                            injection_ready = [bool]($instance.InjectedTargetIds.Count -gt 0)
-                            injection_target_count = $instance.InjectedTargetIds.Count
+                            injection_ready = (Get-ManagerVerifiedPayloadTargetCount -Instance $instance) -gt 0
+                            injection_target_count = Get-ManagerVerifiedPayloadTargetCount -Instance $instance
                             last_error = $instance.LastError
                             page_health_scan_running = [bool]$instance.PageHealthScanRunning
                             page_health_scan_age_ms = if ($instance.PageHealthScanRunning -and $instance.PageHealthScanStartedAt -ne [DateTime]::MinValue) { [int][Math]::Max(0, ([DateTime]::UtcNow - $instance.PageHealthScanStartedAt).TotalMilliseconds) } else { 0 }
@@ -1472,9 +1472,10 @@ function Send-CdpJson {
                 ([DateTime]::UtcNow - [DateTime]$Instance.InjectionFailedAt[$TargetId]).TotalSeconds -lt 30) { return }
 
             $Instance.InjectingTargetIds[$TargetId] = $true
+            $skipNewDocumentInstall = $Instance.DocumentScriptInstalledTargetIds.ContainsKey($TargetId)
             $worker = [PowerShell]::Create()
             $workerScript = @'
-param($Shared, [string]$LauncherKey, [int]$Port, [string]$TargetId, [string]$TargetUrl, [string]$PatchScript, $InjectedTargetIds, $InjectingTargetIds)
+param($Shared, [string]$LauncherKey, [int]$Port, [string]$TargetId, [string]$TargetUrl, [string]$PatchScript, $InjectedTargetIds, $InjectingTargetIds, $DocumentScriptInstalledTargetIds, [bool]$SkipNewDocumentInstall)
 $errorMessage = $null
 try {
     . $PatchScript -SkipMain
@@ -1486,8 +1487,9 @@ try {
         title = ''
         webSocketDebuggerUrl = "ws://127.0.0.1:$Port/devtools/page/$TargetId"
     }
-    Invoke-CodexPlusInjectionForTarget -Target $target -Payload $Payload
+    Invoke-CodexPlusInjectionForTarget -Target $target -Payload $Payload -SkipNewDocumentInstall:$SkipNewDocumentInstall
     $InjectedTargetIds[$TargetId] = $true
+    if (-not $SkipNewDocumentInstall) { $DocumentScriptInstalledTargetIds[$TargetId] = $true }
 } catch {
     $errorMessage = $_.Exception.Message
 } finally {
@@ -1503,9 +1505,19 @@ try {
 }
 '@
             $patchScript = Join-Path $runtimeRoot 'patch.ps1'
-            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($TargetId).AddArgument($TargetUrl).AddArgument($patchScript).AddArgument($Instance.InjectedTargetIds).AddArgument($Instance.InjectingTargetIds)
+            [void]$worker.AddScript($workerScript).AddArgument($shared).AddArgument([string]$Instance.Key).AddArgument([int]$Instance.Port).AddArgument($TargetId).AddArgument($TargetUrl).AddArgument($patchScript).AddArgument($Instance.InjectedTargetIds).AddArgument($Instance.InjectingTargetIds).AddArgument($Instance.DocumentScriptInstalledTargetIds).AddArgument([bool]$skipNewDocumentInstall)
             $async = $worker.BeginInvoke()
             $Instance.InjectionWorkers[$TargetId] = [pscustomobject]@{ Worker = $worker; Async = $async }
+        }
+
+        function Get-ManagerVerifiedPayloadTargetCount {
+            param([Parameter(Mandatory)]$Instance)
+            $expectedPayloadVersion = Get-CodexPlusPayloadBundleVersion
+            return @($Instance.PageHealthTargetResults.Values | Where-Object {
+                [string]$_.target_url -eq 'app://-/index.html' -and
+                [string]$_.status -eq 'responsive' -and
+                [string]$_.payload_version -eq $expectedPayloadVersion
+            }).Count
         }
 
         function Reconcile-CdpTargets {
@@ -2186,6 +2198,7 @@ try {
     match_context: matchContext,
     text: text.slice(0, 240),
     document_url: documentUrl,
+    document_time_origin: Number(window.performance?.timeOrigin || 0),
     document_ready_state: readyState,
     document_present: Boolean(document.documentElement),
     payload_version: String(window.__CODEX_PLUS_PAYLOAD_VERSION || ''),
@@ -2265,6 +2278,7 @@ try {
             $documentUrl = [string]$health.document_url
             $documentReadyState = [string]$health.document_ready_state
             $documentPresent = [bool]$health.document_present
+            $documentTimeOrigin = [double]$health.document_time_origin
             $payloadVersion = [string]$health.payload_version
             $pageHealthListener = [bool]$health.page_health_listener
             $snagDetected = [bool]$health.snag
@@ -2301,6 +2315,7 @@ try {
                 target_type=[string]$target.type
                 target_url=[string]$target.url
                 document_url=$documentUrl
+                document_time_origin=$documentTimeOrigin
                 document_ready_state=$documentReadyState
                 document_present=$documentPresent
                 payload_version=$payloadVersion
@@ -3808,12 +3823,15 @@ try {
             }
             if (@($Paths).Count -gt 0) {
                 Update-CodexPrematureSessionState -Paths $Paths
-                foreach ($path in @($script:CodexPlusPrematurePending.Keys)) {
-                    $pending = $script:CodexPlusPrematurePending[$path]
-                    if (-not $pending) { continue }
-                    $due = if ($pending.shell_error) { [DateTime]::UtcNow } else { $pending.last_activity.AddSeconds(120) }
-                    $delay = [Math]::Max(1, [int][Math]::Min([int]::MaxValue, ($due - [DateTime]::UtcNow).TotalMilliseconds))
-                    Set-ManagerTask -Key ("session-alert:$path") -DelayMilliseconds $delay -Kind 'session-alert' -Data $path
+                Update-CodexAutoContinueSessionState -Paths $Paths
+                foreach ($pendingMap in @($script:CodexPlusPrematurePending, $script:CodexPlusAutoContinuePending)) {
+                    foreach ($path in @($pendingMap.Keys)) {
+                        $pending = $pendingMap[$path]
+                        if (-not $pending) { continue }
+                        $due = if ($pending.shell_error) { [DateTime]::UtcNow } else { $pending.last_activity.AddSeconds(120) }
+                        $delay = [Math]::Max(1, [int][Math]::Min([int]::MaxValue, ($due - [DateTime]::UtcNow).TotalMilliseconds))
+                        Set-ManagerTask -Key ("session-alert:$path") -DelayMilliseconds $delay -Kind 'session-alert' -Data $path
+                    }
                 }
             }
         }
@@ -3823,13 +3841,18 @@ try {
             if (-not (Test-Path -LiteralPath $sessionsRoot -PathType Container)) { return }
             $paths = @(Get-ChildItem -LiteralPath $sessionsRoot -Recurse -Filter '*.jsonl' -File -ErrorAction SilentlyContinue |
                 Sort-Object LastWriteTime -Descending | Select-Object -First 100 | ForEach-Object { $_.FullName })
-            if ($paths.Count -gt 0) { Update-CodexPrematureSessionState -Paths $paths }
-            foreach ($path in @($script:CodexPlusPrematurePending.Keys)) {
-                $pending = $script:CodexPlusPrematurePending[$path]
-                if (-not $pending) { continue }
-                $due = if ($pending.shell_error) { [DateTime]::UtcNow } else { $pending.last_activity.AddSeconds(120) }
-                $delay = [Math]::Max(1, [int][Math]::Min([int]::MaxValue, ($due - [DateTime]::UtcNow).TotalMilliseconds))
-                Set-ManagerTask -Key ("session-alert:$path") -DelayMilliseconds $delay -Kind 'session-alert' -Data $path
+            if ($paths.Count -gt 0) {
+                Update-CodexPrematureSessionState -Paths $paths
+                Update-CodexAutoContinueSessionState -Paths $paths
+            }
+            foreach ($pendingMap in @($script:CodexPlusPrematurePending, $script:CodexPlusAutoContinuePending)) {
+                foreach ($path in @($pendingMap.Keys)) {
+                    $pending = $pendingMap[$path]
+                    if (-not $pending) { continue }
+                    $due = if ($pending.shell_error) { [DateTime]::UtcNow } else { $pending.last_activity.AddSeconds(120) }
+                    $delay = [Math]::Max(1, [int][Math]::Min([int]::MaxValue, ($due - [DateTime]::UtcNow).TotalMilliseconds))
+                    Set-ManagerTask -Key ("session-alert:$path") -DelayMilliseconds $delay -Kind 'session-alert' -Data $path
+                }
             }
         }
 
@@ -3939,8 +3962,13 @@ try {
 
         function Schedule-CodexUsageLimitContinuation {
             param([Parameter(Mandatory)]$Alert)
-            $plan = Get-CodexUsageLimitContinuationPlan -RateLimitCache $script:CodexPlusRateLimitTitleCache -ErrorMessage ([string]$Alert.error_message)
+            $errorTimestamp = if ($Alert.last_activity) { [DateTime]$Alert.last_activity } else { $null }
+            $plan = Get-CodexUsageLimitContinuationPlan -RateLimitCache $script:CodexPlusRateLimitTitleCache -ErrorMessage ([string]$Alert.error_message) -ErrorTimestamp $errorTimestamp
             if (-not $plan) {
+                if ($errorTimestamp -and ([DateTime]::UtcNow - $errorTimestamp).TotalMinutes -gt 5) {
+                    Write-ManagerLog -Event 'usage-limit-schedule-skipped' -Fields @{ session=[string]$Alert.session; reason='stale-or-already-reset' }
+                    return
+                }
                 $message = 'Auto-continue could not be scheduled because the reset time was unavailable.'
                 Publish-CodexUsageLimitNotice -Alert $Alert -Message $message
                 Write-ManagerLog -Event 'usage-limit-schedule-failed' -Fields @{ session=[string]$Alert.session; reason='reset-time-unavailable' }
@@ -3977,10 +4005,18 @@ try {
         function Publish-PrematureAlert {
             param([string]$Path)
             Update-CodexPrematureSessionState -Paths @($Path)
-            foreach ($alert in @(Get-CodexPrematureSessionAlerts)) {
+            Update-CodexAutoContinueSessionState -Paths @($Path)
+            $allAlerts = @(Get-CodexPrematureSessionAlerts) + @(Get-CodexAutoContinueSessionAlerts)
+            $seenAlertKeys = @{}
+            foreach ($alert in $allAlerts) {
+                $alertPath = if ($alert.path) { [string]$alert.path } else { $Path }
+                $dedupeKey = "$alertPath|$([string]$alert.session)|$([string]$alert.record_timestamp)"
+                if ($seenAlertKeys.ContainsKey($dedupeKey)) { continue }
+                $seenAlertKeys[$dedupeKey] = $true
                 if (Test-CodexUsageLimitError -Alert $alert) {
                     Schedule-CodexUsageLimitContinuation -Alert $alert
-                    $script:CodexPlusPrematurePending.Remove($Path)
+                    $script:CodexPlusPrematurePending.Remove($alertPath)
+                    $script:CodexPlusAutoContinuePending.Remove($alertPath)
                     continue
                 }
                 if (Test-CodexAutomaticContinuationError -Alert $alert) {
@@ -3988,7 +4024,8 @@ try {
                     # capacity retries keyed by thread so a failed continuation
                     # cannot recursively create another immediate attempt.
                     Invoke-CodexAutoContinuation -Alert $alert -AttemptKey ([string]$alert.session) -Trigger 'model-capacity'
-                    $script:CodexPlusPrematurePending.Remove($Path)
+                    $script:CodexPlusPrematurePending.Remove($alertPath)
+                    $script:CodexPlusAutoContinuePending.Remove($alertPath)
                     continue
                 }
                 $runtimeState = Get-CodexPlusSessionRuntimeState -Session ([string]$alert.session) -Instances $instances
@@ -4059,10 +4096,10 @@ try {
                     user_data_dir = $instance.UserDataDirectory
                     cdp_connected = [bool]$instance.CdpConnected
                     targets_seen = [bool]$instance.HasSeenTarget
-                    injection_ready = [bool]($instance.InjectedTargetIds.Count -gt 0)
+                    injection_ready = (Get-ManagerVerifiedPayloadTargetCount -Instance $instance) -gt 0
                     visible_window_seen = [bool]$instance.HasSeenWindow
                     process_ids = @($instance.SeenProcessIds.Keys | ForEach-Object { [int]$_ })
-                    injected_target_count = $instance.InjectedTargetIds.Count
+                    injected_target_count = Get-ManagerVerifiedPayloadTargetCount -Instance $instance
                     taskbar_needs_input = [bool]$instance.TaskbarNeedsInput
                     taskbar_needs_input_known = [bool]$instance.TaskbarNeedsInputKnown
                     taskbar_needs_input_count = [int]$instance.TaskbarNeedsInputCount
@@ -4080,6 +4117,7 @@ try {
                 ok = $true
                 protocol_version = $identity.ProtocolVersion
                 runtime_version = $runtimeVersion
+                runtime_fingerprint = $runtimeFingerprint
                 manager_pid = $PID
                 manager_key = $identity.ManagerKey
                 pipe_name = $identity.PipeName
@@ -4192,6 +4230,9 @@ try {
                         InjectedTargetIds = [hashtable]::Synchronized(@{})
                         InjectingTargetIds = [hashtable]::Synchronized(@{})
                         InjectionFailedAt = [hashtable]::Synchronized(@{})
+                        PayloadRecoveryAttemptAt = [hashtable]::Synchronized(@{})
+                        PayloadVerifiedDocumentOrigin = [hashtable]::Synchronized(@{})
+                        DocumentScriptInstalledTargetIds = [hashtable]::Synchronized(@{})
                         InjectionWorkers = [hashtable]::Synchronized(@{})
                         KnownWindowHandles = [hashtable]::Synchronized(@{})
                         PrimaryWindowHandles = [hashtable]::Synchronized(@{})
@@ -4602,6 +4643,9 @@ try {
                             $instance.KnownTargetUrls.Remove($targetId)
                             $instance.InjectedTargetIds.Remove($targetId)
                             $instance.InjectingTargetIds.Remove($targetId)
+                            $instance.PayloadRecoveryAttemptAt.Remove($targetId)
+                            $instance.PayloadVerifiedDocumentOrigin.Remove($targetId)
+                            $instance.DocumentScriptInstalledTargetIds.Remove($targetId)
                             $instance.PageHealthTargetResults.Remove($targetId)
                             $instance.PageHealthSnagStates.Remove($targetId)
                             $instance.PageHealthDiagnostics.Remove($targetId)
@@ -4981,6 +5025,7 @@ try {
                             target_type = [string]$Message.target_type
                             target_url = [string]$Message.target_url
                             document_url = [string]$Message.document_url
+                            document_time_origin = [double]$Message.document_time_origin
                             document_ready_state = [string]$Message.document_ready_state
                             document_present = [bool]$Message.document_present
                             payload_version = [string]$Message.payload_version
@@ -4998,6 +5043,39 @@ try {
                             error = [string]$Message.error
                         }
                         $resolved.Instance.PageHealthTargetResults[$targetId] = $result
+                        if ([string]$Message.target_url -eq 'app://-/index.html') {
+                            $expectedPayloadVersion = Get-CodexPlusPayloadBundleVersion
+                            $documentOrigin = [string]$Message.document_time_origin
+                            if ([string]$Message.status -eq 'responsive' -and [string]$Message.payload_version -eq $expectedPayloadVersion) {
+                                if ($documentOrigin -and [double]$documentOrigin -gt 0) {
+                                    $resolved.Instance.PayloadVerifiedDocumentOrigin[$targetId] = $documentOrigin
+                                    $resolved.Instance.PayloadRecoveryAttemptAt[$targetId] = $documentOrigin
+                                }
+                            } elseif ([string]$Message.status -eq 'responsive') {
+                                $lastRecoveryOrigin = if ($resolved.Instance.PayloadRecoveryAttemptAt.ContainsKey($targetId)) {
+                                    [string]$resolved.Instance.PayloadRecoveryAttemptAt[$targetId]
+                                } else { '' }
+                                $verifiedOrigin = if ($resolved.Instance.PayloadVerifiedDocumentOrigin.ContainsKey($targetId)) {
+                                    [string]$resolved.Instance.PayloadVerifiedDocumentOrigin[$targetId]
+                                } else { '' }
+                                if ($documentOrigin -and [double]$documentOrigin -gt 0 -and
+                                    $documentOrigin -ne $verifiedOrigin -and $documentOrigin -ne $lastRecoveryOrigin) {
+                                    $resolved.Instance.PayloadRecoveryAttemptAt[$targetId] = $documentOrigin
+                                    $resolved.Instance.InjectedTargetIds.Remove($targetId)
+                                    $resolved.Instance.InjectionFailedAt.Remove($targetId)
+                                    Write-ManagerLog -Event 'renderer-payload-missing' -Fields @{
+                                        launcher_key=$resolved.Key
+                                        port=[int]$Message.port
+                                        target_id=$targetId
+                                        target_url=[string]$Message.target_url
+                                        expected_payload_version=$expectedPayloadVersion
+                                        actual_payload_version=[string]$Message.payload_version
+                                        document_time_origin=[double]$Message.document_time_origin
+                                    }
+                                    Start-CdpTargetInjection -Instance $resolved.Instance -TargetId $targetId -TargetUrl ([string]$Message.target_url)
+                                }
+                            }
+                        }
                         if ([string]$Message.status -ne 'responsive-snag' -and $resolved.Instance.PageHealthSnagStates.ContainsKey($targetId)) {
                             $previousSnag = $resolved.Instance.PageHealthSnagStates[$targetId]
                             $resolved.Instance.PageHealthSnagStates.Remove($targetId)

@@ -94,9 +94,11 @@ function Get-CodexAutoContinuePayload {
     const activeFlags = readCapacityFlags();
     const hasCapacityFlag = activeFlags.some((flag) => CAPACITY_FLAG_PATTERN.test(flag));
     const retryButtons = Array.from(document.querySelectorAll('button,[role="button"]'))
-      .filter((button) => isVisible(button) && !button.disabled && /^retry$/i.test(normalizeText(
-        button.innerText || button.textContent || button.getAttribute('aria-label')
-      )));
+      // Filter text first: visibility checks can force layout and almost all
+      // buttons in a normal conversation have nothing to do with retrying.
+      .filter((button) => !button.disabled && /^retry$/i.test(normalizeText(
+        button.textContent || button.getAttribute('aria-label')
+      )) && isVisible(button));
     for (const button of retryButtons) {
       let scope = button.parentElement;
       let depth = 0;
@@ -167,17 +169,27 @@ function Get-CodexAutoContinuePayload {
     return null;
   };
 
+  const localManagerCache = new WeakMap();
   const getLocalManager = () => {
     const scope = getReactScope();
-    for (const [family, members] of scope?.node?.familyBindings?.entries?.() || []) {
-      for (const [key] of members?.entries?.() || []) {
-        try {
-          const manager = scope.get(family, key);
-          if (manager && typeof manager.sendRequest === 'function' && typeof manager.hydrateBackgroundThreads === 'function') {
-            return manager;
-          }
-        } catch {}
-      }
+    if (!scope || typeof scope.get !== 'function') return null;
+    if (localManagerCache.has(scope)) return localManagerCache.get(scope);
+    // Reading a selector may instantiate more families. Never evaluate every
+    // binding or walk the live map while those reads can grow it. Only the
+    // existing local-host bindings can own the requests used below.
+    const candidates = Array.from(scope.node?.familyBindings?.entries?.() || [])
+      .filter(([, members]) => members?.has?.('local'));
+    for (const [family] of candidates) {
+      try {
+        const manager = scope.get(family, 'local');
+        // Current Codex exposes the request client without the older
+        // hydration API. Auto-continue only needs sendRequest.
+        if (typeof manager?.sendRequest === 'function'
+            && (manager.hostId === 'local' || typeof manager.hydrateBackgroundThreads === 'function')) {
+          localManagerCache.set(scope, manager);
+          return manager;
+        }
+      } catch {}
     }
     return null;
   };
@@ -430,20 +442,21 @@ function Get-CodexAutoContinuePayload {
   const continueErroredThread = async (session, attempt) => {
     const threadId = String(session || '').trim();
     const attemptToken = String(attempt || threadId).trim();
+    const attemptStorageKey = `${AUTO_STATE_KEY}:${attemptToken}`;
     if (!threadId) {
       const result = { ok: false, reason: 'missing-session' };
       emitStatus({ ...result, message: 'Auto-continue could not start: missing session id.' });
       return result;
     }
-    if (sessionStorage.getItem(AUTO_STATE_KEY) === attemptToken) {
+    if (sessionStorage.getItem(attemptStorageKey) === '1') {
       const result = { ok: false, reason: 'already-attempted', session: threadId };
       emitStatus({ ...result, message: 'Auto-continue was already attempted for this session.' });
       return result;
     }
-    sessionStorage.setItem(AUTO_STATE_KEY, attemptToken);
+    sessionStorage.setItem(attemptStorageKey, '1');
     const manager = getLocalManager();
     if (!manager) {
-      sessionStorage.removeItem(AUTO_STATE_KEY);
+      sessionStorage.removeItem(attemptStorageKey);
       const result = { ok: false, reason: 'conversation-manager-unavailable', session: threadId };
       emitStatus({ ...result, message: 'Auto-continue could not start: the conversation manager was unavailable.' });
       return result;
@@ -452,7 +465,7 @@ function Get-CodexAutoContinuePayload {
       try {
         await manager.sendRequest('thread/resume', { threadId });
       } catch (error) {
-        sessionStorage.removeItem(AUTO_STATE_KEY);
+        sessionStorage.removeItem(attemptStorageKey);
         const result = { ok: false, reason: 'thread-resume-failed', session: threadId, error: errorText(error) };
         emitStatus({ ...result, message: 'Auto-continue failed while resuming the thread: ' + result.error });
         return result;
@@ -464,7 +477,7 @@ function Get-CodexAutoContinuePayload {
           input: [{ type: 'text', text: 'continue', text_elements: [] }]
         });
       } catch (error) {
-        sessionStorage.removeItem(AUTO_STATE_KEY);
+        sessionStorage.removeItem(attemptStorageKey);
         const result = { ok: false, reason: 'turn-start-failed', session: threadId, error: errorText(error) };
         emitStatus({ ...result, message: 'Auto-continue failed while starting the new turn: ' + result.error });
         return result;
@@ -473,7 +486,7 @@ function Get-CodexAutoContinuePayload {
       emitStatus({ ...result, message: 'Auto-continue started.' });
       return result;
     } catch (error) {
-      sessionStorage.removeItem(AUTO_STATE_KEY);
+      sessionStorage.removeItem(attemptStorageKey);
       const result = { ok: false, reason: 'unexpected-error', session: threadId, error: errorText(error) };
       emitStatus({ ...result, message: 'Auto-continue failed: ' + result.error });
       return result;
