@@ -28,6 +28,8 @@ const context = {
   disconnect() { context.observing = false; disconnects++; },
   observe() { context.observing = true; reconnects++; },
   Map, WeakMap, PAGE_SIZE: 3, PAGER_ATTR: 'pager', ACTION_ATTR: 'action', SYNTHETIC_LIST_ATTR: 'synthetic',
+  SYNTHETIC_RECENT_RENDER_BATCH_SIZE: 100, syntheticRecentRenderLimit: 100, syntheticRecentTotalCount: 100,
+  requestSidebarRefresh: () => {},
   THREAD_PRELOAD_ENABLED: false,
   readLoaded: () => Number(attrs.get('loaded') || 0),
   writeLoaded: (_, n) => attrs.set('loaded', n),
@@ -96,13 +98,35 @@ list.hasAttribute = () => true;
 for (const row of rows) row.getAttribute = name => name === 'root' ? String(row.id) : null;
 context.writeLoaded(list, 0);
 const beforeRecents = scans;
-context.renderSidebarSection(list, 3, 'threads');
-assert.equal(visible(), 3);
+context.renderSidebarSection(list, 5, 'threads');
+assert.equal(visible(), 5);
 more.activate(context.event);
-assert.equal(visible(), 6, 'Recents reveals three more roots');
+assert.equal(visible(), 10, 'Recents reveals five more roots');
 less.activate(context.event);
-assert.equal(visible(), 3, 'Recents collapses back to three roots');
+assert.equal(visible(), 5, 'Recents collapses back to five roots');
 assert.equal(scans - beforeRecents, 3, 'each Recents activation scans the catalog once');
+
+// A task can finish a turn after its last user message. Recents must use the
+// latest activity from thread/list even when the native Tasks list is closed.
+const timestampContext = {
+  threadListSnapshot: new Map([['old-chat', {
+    id: 'old-chat', name: 'Old chat', updatedAt: 1_800_000_000,
+    recencyAt: 1_700_000_000, createdAt: 1_600_000_000
+  }]]),
+  projectWindowContext: null,
+  getAppScopeFromSidebar: () => null,
+  getBoundSidebarValue: () => null,
+  getProjectTitleMap: () => new Map(),
+  normalizeThreadId: value => String(value || '').toLowerCase(),
+  normalizeProjectId: value => String(value || '').toLowerCase(),
+  normalizeThreadRelationId: value => String(value || '').toLowerCase(),
+  normalizeText: value => String(value || '').trim(),
+  toTimestampMs: value => Number(value || 0) * 1000,
+  isNeedsInputStatus: () => false
+};
+vm.createContext(timestampContext);
+vm.runInContext(section('  function getAppServerRecentThreadEntries()', '  function getRecentThreadEntries()'), timestampContext);
+assert.equal(timestampContext.getAppServerRecentThreadEntries()[0].lastModifiedMs, 1_800_000_000_000);
 
 context.reconciliationCache = null;
 context.observing = true;
@@ -110,4 +134,19 @@ context.getSidebarRows = () => { throw Error('detached list'); };
 assert.throws(() => context.renderSidebarSection(list, 3, 'tasks'), /detached list/);
 assert.equal(context.reconciliationCache, null, 'failure must not leak a stale catalog');
 assert.equal(context.observing, true, 'failure must restore observation');
+
+// Current Codex exposes the root app scope as a React ref whose node holds
+// family member read handles, rather than get/set methods on the ref itself.
+const family = {};
+const manager = {sendRequest() {}};
+const familyBindings = new Map([[family, new Map([['local', {value: {get: () => manager}}]])]]);
+for (let i = 0; i < 99; i++) familyBindings.set({i}, new Map());
+const scopeNode = {familyBindings, store: {get() {}, set() {}}};
+const fiber = {memoizedState: {memoizedState: {current: {node: scopeNode}}, next: null}, return: null};
+const scopeContext = {WeakMap};
+vm.createContext(scopeContext);
+vm.runInContext(section('  const appScopeAdapters = new WeakMap();', '  function isUsableAppScope('), scopeContext);
+const scope = scopeContext.getAppScopeFromFiber(fiber);
+assert.equal(scope.get(family, 'local'), manager, 'current scope family reads remain available');
+assert.equal(scopeContext.getAppScopeFromFiber(fiber), scope, 'scope adapter stays stable across scans');
 console.log('Sidebar paging responsiveness regressions passed.');

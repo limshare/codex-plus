@@ -7,7 +7,16 @@ function Get-CodexSplitModelEffortSelectorPayload {
   const HOST_ATTR = 'data-codex-plus-split-model-effort-selector';
   const STYLE_ATTR = 'data-codex-plus-split-model-effort-style';
   const NATIVE_HIDDEN_ATTR = 'data-codex-plus-native-selector-hidden';
-  const NATIVE_TRIGGER_SELECTOR = '[data-codex-intelligence-trigger="true"]';
+  const NATIVE_TRIGGER_SELECTOR = '[data-codex-intelligence-trigger="true"],button[data-composer-navigation-target="reasoning"]';
+  const DRAFT_SELECTION_KEY = 'codex-plus-thread-model-drafts-v1';
+  let draftSelections = {};
+  try { draftSelections = JSON.parse(sessionStorage.getItem(DRAFT_SELECTION_KEY) || '{}') || {}; } catch {}
+  const applyingDrafts = new Set();
+  const attemptedDrafts = new WeakSet();
+
+  function saveDraftSelections() {
+    try { sessionStorage.setItem(DRAFT_SELECTION_KEY, JSON.stringify(draftSelections)); } catch {}
+  }
   const EFFORT_LABELS = {
     low: 'Light',
     medium: 'Medium',
@@ -93,6 +102,8 @@ function Get-CodexSplitModelEffortSelectorPayload {
     if (!nativeTrigger) return null;
     const fiberKey = Object.keys(nativeTrigger).find((key) => key.startsWith('__reactFiber$'));
     let fiber = fiberKey ? nativeTrigger[fiberKey] : null;
+    let nativeController = null;
+    let draftController = null;
     for (let depth = 0; fiber && depth < 60; depth += 1, fiber = fiber.return) {
       const props = fiber.memoizedProps || {};
       if (
@@ -100,10 +111,47 @@ function Get-CodexSplitModelEffortSelectorPayload {
         typeof props.onSelectModel === 'function' &&
         Array.isArray(props.powerSelections)
       ) {
-        return props;
+        nativeController = props;
       }
+      // A locked thread has a native loading button even though its catalog
+      // and current selection are already available. Read the compiler cache
+      // by object shape, without depending on minified names or cache offsets.
+      const id = props.conversationId;
+      if (!id || draftController) continue;
+      const values = fiber.updateQueue?.memoCache?.data?.flat() || [];
+      const selection = values.find(value => value?.modelSettings
+        && typeof value.setModelAndReasoningEffortForNextTurn === 'function');
+      const models = values.find(value => Array.isArray(value) && value.length
+        && value.every(model => typeof model?.model === 'string' && Array.isArray(model.supportedReasoningEfforts)));
+      if (!selection || !models) continue;
+      const settings = selection.modelSettings;
+      const draft = draftSelections[id];
+      if (draft && !settings.isLoading && !applyingDrafts.has(id) && !attemptedDrafts.has(draft)) {
+        applyingDrafts.add(id);
+        attemptedDrafts.add(draft);
+        Promise.resolve().then(() => selection.setModelAndReasoningEffortForNextTurn(draft.model, draft.reasoningEffort))
+          .then(result => {
+            if (result !== false && draftSelections[id] === draft) {
+              delete draftSelections[id];
+              saveDraftSelections();
+            }
+          }).catch(() => {}).finally(() => { applyingDrafts.delete(id); schedule(); });
+      }
+      draftController = {
+        conversationId: id, models, model: draft?.model || settings.model,
+        reasoningEffort: draft?.reasoningEffort || settings.reasoningEffort,
+        powerSelections: [], draftOnly: Boolean(settings.isLoading),
+        onSelectModel(model, reasoningEffort) {
+          // Keep locked-thread choices local. The native next-turn setter is
+          // used only after resume; never fall back to global model defaults.
+          draftSelections[id] = { model, reasoningEffort };
+          saveDraftSelections();
+          schedule();
+        }
+      };
     }
-    return null;
+    return draftController && (draftController.draftOnly || draftSelections[draftController.conversationId])
+      ? draftController : (nativeController || draftController);
   }
 
   function getLiveSelector() {
@@ -223,14 +271,97 @@ function Get-CodexSplitModelEffortSelectorPayload {
     if (button.style.width !== width) button.style.width = width;
   }
 
-  function findToolbar(nativeTrigger) {
-    let node = nativeTrigger.parentElement;
-    while (node && node !== document.body) {
+  function findComposerDictationGroup(nativeTrigger) {
+    const composerRoot = nativeTrigger.closest('[data-codex-composer-root]');
+    const dictateButton = composerRoot?.querySelector('button[aria-label="Dictate"]');
+    const voiceButton = composerRoot?.querySelector('button[aria-label="Start new voice chat"]');
+    if (!composerRoot || !dictateButton || !voiceButton) return null;
+
+    let node = dictateButton.parentElement;
+    while (node && node !== composerRoot) {
       const style = getComputedStyle(node);
-      if ((style.display === 'flex' || style.display === 'inline-flex') && parseFloat(style.columnGap || style.gap || '0') > 0) return node;
+      if (
+        (style.display === 'flex' || style.display === 'inline-flex') &&
+        (style.flexDirection === 'row' || style.flexDirection === 'row-reverse') &&
+        style.position !== 'absolute' &&
+        node.contains(voiceButton)
+      ) {
+        const dictateSlot = directChildContaining(node, dictateButton);
+        const voiceSlot = directChildContaining(node, voiceButton);
+        if (dictateSlot && voiceSlot && dictateSlot !== voiceSlot) return node;
+      }
       node = node.parentElement;
     }
-    return nativeTrigger.parentElement;
+    return null;
+  }
+
+  function findToolbar(nativeTrigger) {
+    const dictationGroup = findComposerDictationGroup(nativeTrigger);
+    if (dictationGroup) return dictationGroup;
+
+    const composerRoot = nativeTrigger.closest('[data-codex-composer-root]');
+    if (composerRoot) {
+      let node = nativeTrigger.parentElement;
+      let nearestHorizontalRow = null;
+      let widestHorizontalRow = null;
+      let widestHorizontalRowWidth = 0;
+      while (node) {
+        const style = getComputedStyle(node);
+        if (
+          (style.display === 'flex' || style.display === 'inline-flex') &&
+          (style.flexDirection === 'row' || style.flexDirection === 'row-reverse') &&
+          style.position !== 'absolute'
+        ) {
+          const width = node.getBoundingClientRect().width;
+          if (width > 0) {
+            if (!nearestHorizontalRow) nearestHorizontalRow = node;
+            if (width > widestHorizontalRowWidth) {
+              widestHorizontalRow = node;
+              widestHorizontalRowWidth = width;
+            }
+          }
+        }
+        if (node === composerRoot) break;
+        node = node.parentElement;
+      }
+      // The composer controls can sit inside several nested flex rows. Use
+      // the widest visible row inside the composer so the replacement joins
+      // its footer toolbar, not a narrower control wrapper or a vertical shell.
+      return widestHorizontalRow || nearestHorizontalRow || nativeTrigger.parentElement;
+    }
+
+    let node = nativeTrigger.parentElement;
+    let nearestHorizontalRow = null;
+    while (node && node !== document.body) {
+      const style = getComputedStyle(node);
+      if (
+        (style.display === 'flex' || style.display === 'inline-flex') &&
+        (style.flexDirection === 'row' || style.flexDirection === 'row-reverse') &&
+        style.position !== 'absolute'
+      ) {
+        if (!nearestHorizontalRow) nearestHorizontalRow = node;
+        if (parseFloat(style.columnGap || style.gap || '0') > 0) return node;
+      }
+      node = node.parentElement;
+    }
+    return nearestHorizontalRow || nativeTrigger.parentElement;
+  }
+
+  function getToolbarAnchor(toolbar, nativeTrigger) {
+    if (toolbar && findComposerDictationGroup(nativeTrigger) === toolbar) {
+      const composerRoot = nativeTrigger.closest('[data-codex-composer-root]');
+      const dictateButton = composerRoot?.querySelector('button[aria-label="Dictate"]');
+      const dictateSlot = directChildContaining(toolbar, dictateButton);
+      if (dictateSlot) {
+        const style = getComputedStyle(toolbar);
+        const domOrderMovesRight = (style.flexDirection === 'row' && style.direction === 'ltr')
+          || (style.flexDirection === 'row-reverse' && style.direction === 'rtl');
+        // Insert before the microphone in visual order so the selectors stay
+        // immediately to its left in both LTR and RTL composer layouts.
+        return domOrderMovesRight ? dictateSlot : dictateSlot.nextElementSibling;
+      }
+    }
+    return directChildContaining(toolbar, nativeTrigger) || nativeTrigger;
   }
 
   function isOpaqueColor(color) {
@@ -498,6 +629,9 @@ function Get-CodexSplitModelEffortSelectorPayload {
     const effortButton = host.querySelector('[data-codex-plus-effort-button]');
     const speedButton = host.querySelector('[data-codex-plus-speed-button]');
     const speedIcon = host.querySelector('[data-codex-plus-speed-icon]');
+    const draftHint = controller.draftOnly ? 'Draft selection; applied when this chat resumes.' : '';
+    if (modelButton.title !== draftHint) modelButton.title = draftHint;
+    if (effortButton.title !== draftHint) effortButton.title = draftHint;
 
     const selectedModelValue = selectedModel.model || selectedModel.id;
     const selectedEffort = efforts.includes(controller.reasoningEffort) ? controller.reasoningEffort : (selectedModel.defaultReasoningEffort || efforts[0]);
@@ -565,7 +699,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
   function buildUi(nativeTrigger, controller) {
     const toolbar = findToolbar(nativeTrigger);
     if (!toolbar) return;
-    const anchor = directChildContaining(toolbar, nativeTrigger) || nativeTrigger;
+    const anchor = getToolbarAnchor(toolbar, nativeTrigger);
     host = document.createElement('span');
     host.setAttribute(HOST_ATTR, 'true');
     host.innerHTML = `<span class="cp-split-selector-wrap"><button type="button" class="cp-split-selector cp-split-selector-model ${SELECT_CLASSES}" data-codex-plus-model-button data-codex-plus-selector-button aria-haspopup="listbox" aria-expanded="false" aria-label="Model"><span data-codex-plus-selector-label></span>${CHEVRON}</button><div class="cp-split-selector-menu" data-codex-plus-model-menu role="listbox" hidden></div></span><span class="cp-split-selector-wrap"><button type="button" class="cp-split-selector cp-split-selector-effort ${SELECT_CLASSES}" data-codex-plus-effort-button data-codex-plus-selector-button aria-haspopup="listbox" aria-expanded="false" aria-label="Effort"><span data-codex-plus-selector-label></span>${CHEVRON}</button><div class="cp-split-selector-menu" data-codex-plus-effort-menu role="listbox" hidden></div></span><span class="cp-split-selector-wrap cp-split-selector-speed-wrap"><button type="button" class="cp-split-selector-speed-button ${SELECT_CLASSES}" data-codex-plus-speed-button aria-label="Speed"><span class="cp-split-selector-speed-icon" data-codex-plus-speed-icon aria-hidden="true"></span></button></span>`;
@@ -624,7 +758,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
     activeNativeTrigger = nativeTrigger;
     hideNativeTrigger(nativeTrigger);
     const toolbar = findToolbar(nativeTrigger);
-    const anchor = directChildContaining(toolbar, nativeTrigger) || nativeTrigger;
+    const anchor = getToolbarAnchor(toolbar, nativeTrigger);
     // Keep the Plus surface object across a composer remount. React can remove
     // its toolbar (and therefore disconnect host) for a frame while keeping
     // the document and menu nodes alive; rebuilding here makes the selector
@@ -663,7 +797,7 @@ function Get-CodexSplitModelEffortSelectorPayload {
   function isSurfaceAttachedTo(nativeTrigger) {
     if (!nativeTrigger || !host?.isConnected || host.hidden) return false;
     const toolbar = findToolbar(nativeTrigger);
-    const anchor = directChildContaining(toolbar, nativeTrigger) || nativeTrigger;
+    const anchor = getToolbarAnchor(toolbar, nativeTrigger);
     const rect = host.getBoundingClientRect();
     return Boolean(
       toolbar

@@ -15,6 +15,7 @@ param(
     [switch]$LaunchByAgent,
     [switch]$Update,
     [switch]$NoUpdate,
+    [switch]$Doctor,
     [switch]$DeveloperDiagnostics,
     [AllowEmptyString()]
     [string]$ReplyLanguage = '',
@@ -97,6 +98,11 @@ if ($LaunchByAgent) {
 
 if ($Launch) {
     Launch-Codex -PreferredPort $PreferredPort -LauncherKey $LauncherKey -ReplyLanguage $ReplyLanguage -NoUpdate:$NoUpdate
+    return
+}
+
+if ($Doctor) {
+    Invoke-CodexPlusDoctor -Port $PreferredPort
     return
 }
 

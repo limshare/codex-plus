@@ -43,6 +43,10 @@ function Get-CodexSidebarPagingPayload {
   const SIDEBAR_POLL_INTERVAL_MS = 30000;
   const USER_ACTIVITY_SETTLE_MS = 500;
   const STARTUP_SORT_RETRY_DELAYS_MS = [0, 100, 500, 1500, 3000, 6000, 10000];
+  const THREAD_LIST_PAGE_SIZE = 100;
+  const THREAD_LIST_REFRESH_MS = 30000;
+  const THREAD_LIST_RETRY_MS = 5000;
+  const SYNTHETIC_RECENT_RENDER_BATCH_SIZE = 100;
   const PAGER_ATTR = 'data-codex-plus-sidebar-pager';
   const ACTION_ATTR = 'data-codex-plus-sidebar-action';
   const STATE_ATTR = 'data-codex-plus-sidebar-loaded';
@@ -71,6 +75,9 @@ function Get-CodexSidebarPagingPayload {
   const THREADS_HEADER_ATTR = 'data-codex-plus-sidebar-threads-header';
   const THREADS_CONTAINER_ATTR = 'data-codex-plus-sidebar-threads-container';
   const THREADS_HEADER_ACTIONS_ATTR = 'data-codex-plus-sidebar-threads-actions';
+  const DOTS_SECTION_TOGGLE_ATTR = 'data-codex-plus-dots-section-toggle';
+  const DOTS_SECTION_COLLAPSED_ATTR = 'data-codex-plus-dots-section-collapsed';
+  const DOTS_SECTION_CONTENT_ATTR = 'data-codex-plus-dots-section-content';
   const PROJECT_THREADS_HIDDEN_ATTR = 'data-codex-plus-project-threads-hidden';
   const PROJECTS_SECTION_COLLAPSED_ATTR = 'data-codex-plus-projects-section-collapsed';
   const PROJECTS_LIST_HIDDEN_ATTR = 'data-codex-plus-projects-list-hidden';
@@ -119,6 +126,15 @@ function Get-CodexSidebarPagingPayload {
   let routerFallbackLastScanAt = 0;
   let lastLiveSidebarCatalog = null;
   let lastLiveSidebarCatalogAt = 0;
+  let threadListScope = null;
+  let threadListManager = null;
+  let threadListSnapshot = new Map();
+  let clientThreadIdAliases = new Map();
+  let threadListUpdatedAt = 0;
+  let threadListLastAttemptAt = 0;
+  let threadListRequest = null;
+  let syntheticRecentRenderLimit = SYNTHETIC_RECENT_RENDER_BATCH_SIZE;
+  let syntheticRecentTotalCount = 0;
   const LIVE_CATALOG_GAP_GRACE_MS = 2000;
   // The first React mount also exposes partially initialized bindings. Let
   // native rows seed Recents before reading the app catalog on a new page.
@@ -493,7 +509,7 @@ function Get-CodexSidebarPagingPayload {
   const sidebarExpansionRestoreCancelledKeys = new Set();
 
   const SECTION_SPECS = [
-    { key: 'threads', title: 'Recents', minVisibleCount: 3, synthetic: true },
+    { key: 'threads', title: 'Recents', minVisibleCount: 5, synthetic: true },
     { key: 'projects', title: 'Projects', minVisibleCount: 3 },
     { key: 'tasks', title: 'Tasks', labels: ['Tasks', 'Chats'], minVisibleCount: 3 }
   ];
@@ -554,6 +570,7 @@ function Get-CodexSidebarPagingPayload {
   function getSidebarSectionKeyForToggle(toggle) {
     if (!toggle) return '';
     if (toggle.closest('[' + SYNTHETIC_SECTION_ATTR + '="threads"]')) return 'threads';
+    if (toggle.hasAttribute(DOTS_SECTION_TOGGLE_ATTR)) return 'dots';
 
     const section = toggle.closest('[data-app-action-sidebar-section]');
     const heading = normalizeText(
@@ -570,6 +587,10 @@ function Get-CodexSidebarPagingPayload {
 
   function getSidebarSectionToggleExpanded(toggle) {
     if (!toggle) return null;
+    if (toggle.hasAttribute(DOTS_SECTION_TOGGLE_ATTR)) {
+      const section = toggle.closest('[' + DOTS_SECTION_COLLAPSED_ATTR + ']');
+      return section?.getAttribute(DOTS_SECTION_COLLAPSED_ATTR) === 'true' ? false : true;
+    }
     const section = toggle.closest('[data-app-action-sidebar-section]');
     const collapsed = section?.getAttribute('data-app-action-sidebar-section-collapsed');
     if (collapsed === 'true') return false;
@@ -579,8 +600,174 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function findSidebarSectionToggle(sectionKey) {
-    return Array.from(document.querySelectorAll('[data-app-action-sidebar-section-toggle]'))
-      .find((toggle) => getSidebarSectionKeyForToggle(toggle) === sectionKey) || null;
+    const nativeToggle = Array.from(document.querySelectorAll('[data-app-action-sidebar-section-toggle]'))
+      .find((toggle) => getSidebarSectionKeyForToggle(toggle) === sectionKey);
+    if (nativeToggle) return nativeToggle;
+    if (sectionKey === 'dots') return document.querySelector('[' + DOTS_SECTION_TOGGLE_ATTR + ']');
+    return null;
+  }
+
+  function getPinnedSectionToggleTemplate() {
+    return document.querySelector('[data-app-action-sidebar-section-heading="Pinned"] [data-app-action-sidebar-section-toggle]')
+      || document.querySelector('[data-app-action-sidebar-section-heading="Projects"] [data-app-action-sidebar-section-toggle]');
+  }
+
+  function cloneSidebarSectionToggle(label) {
+    const template = getPinnedSectionToggleTemplate();
+    const toggle = template ? template.cloneNode(true) : document.createElement('button');
+    toggle.type = 'button';
+    toggle.removeAttribute('data-app-action-sidebar-section-toggle');
+    toggle.removeAttribute('aria-describedby');
+    toggle.removeAttribute('aria-disabled');
+    toggle.removeAttribute('aria-roledescription');
+    toggle.removeAttribute('data-state');
+
+    if (template) {
+      const computed = getComputedStyle(template);
+      for (const property of ['font-family', 'font-size', 'font-weight', 'line-height']) {
+        toggle.style.setProperty(property, computed.getPropertyValue(property));
+      }
+    }
+    toggle.classList.add('text-sm', 'font-medium', 'text-tertiary', 'browser:leading-4.5');
+
+    let labelSpan = toggle.querySelector('span');
+    if (!labelSpan) {
+      labelSpan = document.createElement('span');
+      labelSpan.className = 'min-w-0 truncate';
+      toggle.prepend(labelSpan);
+    }
+    labelSpan.textContent = label;
+    toggle.setAttribute('aria-expanded', 'true');
+    toggle.setAttribute('aria-label', 'Hide ' + label + ' list');
+    toggle.title = 'Hide ' + label + ' list';
+
+    const icon = toggle.querySelector('svg');
+    if (icon) {
+      icon.classList.remove('-rotate-90');
+      icon.classList.add('opacity-100');
+    }
+    return toggle;
+  }
+
+  function syncDotsSectionToggle(toggle, collapsed) {
+    if (!toggle) return;
+    const nextLabel = (collapsed ? 'Show' : 'Hide') + ' Dots list';
+    toggle.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    toggle.setAttribute('aria-label', nextLabel);
+    toggle.title = nextLabel;
+    const icon = toggle.querySelector('svg');
+    if (icon) {
+      icon.classList.toggle('-rotate-90', collapsed);
+      icon.classList.add('opacity-100');
+    }
+  }
+
+  function alignSidebarSectionLabels() {
+    const toggles = Array.from(document.querySelectorAll(
+      '[data-app-action-sidebar-section-toggle], [' + DOTS_SECTION_TOGGLE_ATTR + '], [' + THREADS_HEADER_ATTR + '] > button'
+    ));
+    // Synthetic headers have different wrappers. Align their label starts to
+    // the native Projects label, keeping each disclosure icon beside its name.
+    const referenceLabel = document.querySelector(
+      '[data-app-action-sidebar-section-heading="Projects"] [data-app-action-sidebar-section-toggle] span'
+    );
+    if (referenceLabel) {
+      const labelLeft = referenceLabel.getBoundingClientRect().left;
+      for (const toggle of toggles) {
+        if (toggle.hasAttribute('data-app-action-sidebar-section-toggle')) continue;
+        toggle.style.position = 'relative';
+        toggle.style.left = '0px';
+        const label = toggle.querySelector('span');
+        if (label) toggle.style.left = (labelLeft - label.getBoundingClientRect().left) + 'px';
+      }
+    }
+  }
+
+  function ensureDotsSectionToggle() {
+    let section = document.querySelector('[data-codex-plus-dots-section]')
+      || Array.from(document.querySelectorAll('[data-app-action-sidebar-section]')).find((candidate) => {
+      const heading = normalizeText(candidate.getAttribute('data-app-action-sidebar-section-heading')).toLowerCase();
+      return heading === 'dots' || heading === 'my dots';
+    });
+    if (!section) {
+      const title = getSidebarSectionTitle(document, 'Dots') || getSidebarSectionTitle(document, 'My dots');
+      section = getSectionShellFromTitle(title);
+    }
+    if (!section) {
+      const dotButton = Array.from(document.querySelectorAll('nav[aria-label="Home"] button'))
+        .find((candidate) => textOf(candidate).toLowerCase() === 'dot');
+      const dotRow = dotButton?.closest('[role="listitem"]');
+      const dotList = dotRow?.parentElement?.getAttribute('role') === 'list' ? dotRow.parentElement : null;
+      const sectionList = dotList?.parentElement;
+      const sectionTemplate = document.querySelector('[data-app-action-sidebar-section]');
+      const headerTemplate = sectionTemplate?.querySelector('[data-app-action-sidebar-section-toggle]')?.closest('[class*="heading-"]');
+      if (!dotList || !sectionList) return;
+
+      section = document.createElement('section');
+      section.className = sectionTemplate?.className || 'relative px-row-x';
+      section.setAttribute('data-codex-plus-dots-section', 'true');
+
+      const header = headerTemplate?.cloneNode(false) || document.createElement('div');
+      if (!headerTemplate) header.className = 'flex min-h-[var(--height-token-row)] items-center ps-[var(--padding-row-x)]';
+      sectionList.insertBefore(section, dotList);
+      section.append(header);
+    }
+    if (!section) return;
+
+    // Keep Codex's React-owned Dot row in its original list. Moving that list
+    // under a synthetic section can make React discard the section on remount.
+    if (section.hasAttribute('data-codex-plus-dots-section')) {
+      const dotButton = Array.from(document.querySelectorAll('nav[aria-label="Home"] button'))
+        .find((candidate) => textOf(candidate).toLowerCase() === 'dot');
+      const dotList = dotButton?.closest('[role="listitem"]')?.parentElement;
+      if (dotList?.getAttribute('role') === 'list' && dotList.parentElement) {
+        if (section.parentElement !== dotList.parentElement || section.nextSibling !== dotList) {
+          dotList.parentElement.insertBefore(section, dotList);
+        }
+        dotList.setAttribute(DOTS_SECTION_CONTENT_ATTR, 'true');
+      }
+    }
+
+    const nativeToggle = section.querySelector('[data-app-action-sidebar-section-toggle]');
+    if (nativeToggle) return;
+
+    let header = section.querySelector('[class*="group/nav-section-title"], h2, h3') || section.firstElementChild;
+    if (!header) return;
+    let toggle = section.querySelector('[' + DOTS_SECTION_TOGGLE_ATTR + ']');
+    if (!toggle) {
+      toggle = cloneSidebarSectionToggle('Dots');
+      toggle.setAttribute(DOTS_SECTION_TOGGLE_ATTR, 'true');
+      header.replaceChildren(toggle);
+      toggle.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const expanded = section.getAttribute(DOTS_SECTION_COLLAPSED_ATTR) !== 'true';
+        section.setAttribute(DOTS_SECTION_COLLAPSED_ATTR, expanded ? 'true' : 'false');
+        toggle.setAttribute('aria-expanded', expanded ? 'false' : 'true');
+        toggle.setAttribute('aria-label', (expanded ? 'Show' : 'Hide') + ' Dots list');
+        toggle.title = (expanded ? 'Show' : 'Hide') + ' Dots list';
+        syncDotsSectionToggle(toggle, expanded);
+        saveSidebarSectionExpansion('dots', !expanded);
+      });
+    }
+
+    for (const child of Array.from(section.children)) {
+      if (child !== header && !child.contains(header)) child.setAttribute(DOTS_SECTION_CONTENT_ATTR, 'true');
+    }
+    if (!document.getElementById('codex-plus-dots-collapse-style')) {
+      const style = document.createElement('style');
+      style.id = 'codex-plus-dots-collapse-style';
+      style.textContent = '[' + DOTS_SECTION_COLLAPSED_ATTR + '="true"] [' + DOTS_SECTION_CONTENT_ATTR + '], '
+        + '[' + DOTS_SECTION_COLLAPSED_ATTR + '="true"] + [' + DOTS_SECTION_CONTENT_ATTR + '] { display: none !important; }';
+      (document.head || document.documentElement).appendChild(style);
+    }
+
+    const storedExpanded = getStoredSidebarSectionExpansion('dots');
+    if (storedExpanded !== null && section.getAttribute(DOTS_SECTION_COLLAPSED_ATTR) !== String(!storedExpanded)) {
+      section.setAttribute(DOTS_SECTION_COLLAPSED_ATTR, storedExpanded ? 'false' : 'true');
+    }
+    const collapsed = section.getAttribute(DOTS_SECTION_COLLAPSED_ATTR) === 'true';
+    syncDotsSectionToggle(toggle, collapsed);
   }
 
   function getSidebarProjectExpanded(projectRow) {
@@ -1222,6 +1409,11 @@ function Get-CodexSidebarPagingPayload {
     }
     const immediateThreadId = normalizeThreadId(immediateComposerWorkingThreadId);
     if (immediateThreadId) workingThreadIds.add(immediateThreadId);
+    for (const [clientThreadId, persistedThreadId] of clientThreadIdAliases) {
+      if (!workingThreadIds.has(clientThreadId)) continue;
+      workingThreadIds.delete(clientThreadId);
+      workingThreadIds.add(persistedThreadId);
+    }
     return workingThreadIds;
   }
 
@@ -1470,6 +1662,37 @@ function Get-CodexSidebarPagingPayload {
     return null;
   }
 
+  const appScopeAdapters = new WeakMap();
+  function adaptAppScope(candidate) {
+    if (!candidate?.node?.store) return null;
+    if (typeof candidate.get === 'function' && typeof candidate.set === 'function') return candidate;
+
+    // Current Codex exposes a scope entry through the React ref. Its family
+    // members own the read handles; the entry itself no longer has get/set.
+    const node = candidate.node;
+    if (node.familyBindings?.size < 100 || typeof node.store.get !== 'function') return null;
+    let adapter = appScopeAdapters.get(node);
+    if (!adapter) {
+      adapter = {
+        node,
+        get(binding, key) {
+          if (arguments.length > 1) {
+            return node.familyBindings.get(binding)?.get(key)?.value?.get?.();
+          }
+          return node.store.get(binding);
+        },
+        set(binding, key, value) {
+          if (arguments.length > 2) {
+            return node.familyBindings.get(binding)?.get(key)?.value?.set?.(value);
+          }
+          return node.store.set(binding, key);
+        }
+      };
+      appScopeAdapters.set(node, adapter);
+    }
+    return adapter;
+  }
+
   function getAppScopeFromFiber(fiber) {
     let currentFiber = fiber;
     let fiberDepth = 0;
@@ -1479,14 +1702,8 @@ function Get-CodexSidebarPagingPayload {
       while (hook && hookDepth < 80) {
         const memoizedState = hook.memoizedState;
         const candidate = memoizedState?.current;
-        if (
-          candidate
-          && candidate.node?.store
-          && typeof candidate.get === 'function'
-          && typeof candidate.set === 'function'
-        ) {
-          return candidate;
-        }
+        const scope = adaptAppScope(candidate);
+        if (scope) return scope;
         hook = hook.next;
         hookDepth += 1;
       }
@@ -4702,6 +4919,22 @@ function Get-CodexSidebarPagingPayload {
         return true;
       }
 
+      // The app-server list includes older chats that Codex has not mounted
+      // in Tasks yet. Its thread id and host are authoritative, so use the
+      // same in-memory route as a native row without touching the thread
+      // store or forcing Tasks to expand and page through its history.
+      const listedThread = threadListSnapshot.get(threadId);
+      if (listedThread?.hostId === 'local') {
+        const navigator = getReactRouterNavigatorFromSidebar();
+        if (navigator) {
+          navigator.push('/local/' + threadId);
+          window.setTimeout(syncSyntheticThreadActiveState, 0);
+          window.setTimeout(syncSyntheticThreadActiveState, 50);
+          window.setTimeout(syncSyntheticThreadActiveState, 250);
+          return true;
+        }
+      }
+
       // A collapsed native project can unmount its rows. Give the existing
       // source-row lookup a short, bounded chance to observe the row after
       // Codex's own section reconciliation, without opening a second router
@@ -4946,6 +5179,7 @@ function Get-CodexSidebarPagingPayload {
     if (button.getAttribute('aria-label') !== nextLabel) {
       button.setAttribute('aria-label', nextLabel);
     }
+    if (button.title !== nextLabel) button.title = nextLabel;
     if (button.getAttribute('aria-expanded') !== nextExpanded) {
       button.setAttribute('aria-expanded', nextExpanded);
     }
@@ -4964,11 +5198,19 @@ function Get-CodexSidebarPagingPayload {
     if (button.hasAttribute('data-state')) {
       button.removeAttribute('data-state');
     }
-    const labelSpan = button.querySelector('span');
-    if (labelSpan && normalizeText(labelSpan.textContent) !== normalizedHeadingLabel) {
+    const icon = button.querySelector('svg');
+    let labelSpan = button.querySelector('span');
+    if (!labelSpan) {
+      labelSpan = document.createElement('span');
+      for (const child of Array.from(button.childNodes)) {
+        if (child.nodeType === Node.TEXT_NODE) child.remove();
+      }
+      if (icon) button.insertBefore(labelSpan, icon);
+      else button.appendChild(labelSpan);
+    }
+    if (normalizeText(labelSpan.textContent) !== normalizedHeadingLabel) {
       labelSpan.textContent = normalizedHeadingLabel;
     }
-    const icon = button.querySelector('svg');
     if (icon) {
       if (icon.classList.contains('-rotate-90') !== collapsed) {
         icon.classList.toggle('-rotate-90', collapsed);
@@ -6045,6 +6287,9 @@ function Get-CodexSidebarPagingPayload {
     return getReconciliationRowValue('threadTimestampForRow', row, () => {
       const threadId = getThreadIdForRow(row);
       const explicit = getExplicitUpdatedTimestampMs(row);
+      // Recents already carries the activity date from thread/list, including
+      // turns that completed while the native Tasks section was unmounted.
+      if (isSyntheticRecentRow(row)) return explicit || parseThreadTimestampMs(threadId);
       const catalog = getLiveSidebarCatalog();
       const liveTimestamp = getLiveThreadTimestampMsById(catalog, threadId);
       const reactInfo = !isSyntheticRecentRow(row) ? getReactThreadSummaryForRow(row) : null;
@@ -6268,7 +6513,6 @@ function Get-CodexSidebarPagingPayload {
     return getReconciliationValue('projectTimestampMap', () => {
     const map = new Map();
     const catalog = getLiveSidebarCatalog();
-    if (!catalog) return map;
 
     const updateProjectTimestamp = (projectId, timestampMs) => {
       if (!projectId || timestampMs <= 0) return;
@@ -6276,30 +6520,28 @@ function Get-CodexSidebarPagingPayload {
       if (timestampMs > current) map.set(projectId, timestampMs);
     };
 
-    // Recents is the live, already-sorted activity feed. Prefer its newest
-    // project thread because project row ids and working-directory paths are
-    // not always represented consistently across local and cloud projects.
-    for (const entry of getRecentThreadEntries()) {
-      if (entry?.kind !== 'project' || entry.lastModifiedMs <= 0) continue;
-      updateProjectTimestamp(normalizeProjectId(entry.projectId), entry.lastModifiedMs);
-      updateProjectTimestamp(normalizeProjectId(entry.cwd), entry.lastModifiedMs);
-    }
-
-    for (const group of catalog.projectGroups) {
+    for (const group of catalog?.projectGroups || []) {
       const projectId = normalizeProjectId(group?.projectId || group?.path);
       if (!projectId) continue;
 
-      updateProjectTimestamp(projectId, getProjectGroupTimestampMs(group));
       for (const threadKey of Array.isArray(group?.threadKeys) ? group.threadKeys : []) {
         const record = catalog.records.get(normalizeLiveThreadKey(threadKey));
         updateProjectTimestamp(projectId, getLiveThreadTimestampMs(record, catalog));
       }
     }
 
-    for (const record of catalog.records.values()) {
-      const projectId = normalizeProjectId(record?.cwd);
-      updateProjectTimestamp(projectId, getLiveThreadTimestampMs(record, catalog));
+    // Use the newest assigned conversation from the complete app-server feed
+    // as the project's date. Project metadata can change independently of its
+    // conversations, so it must not override an observed chat activity date.
+    const feedTimestampMap = new Map();
+    for (const entry of getRecentThreadEntries()) {
+      if (entry?.kind !== 'project' || entry.lastModifiedMs <= 0) continue;
+      const projectId = normalizeProjectId(entry.projectId);
+      const cwd = normalizeProjectId(entry.cwd);
+      if (projectId) feedTimestampMap.set(projectId, Math.max(Number(feedTimestampMap.get(projectId) || 0), entry.lastModifiedMs));
+      if (cwd) feedTimestampMap.set(cwd, Math.max(Number(feedTimestampMap.get(cwd) || 0), entry.lastModifiedMs));
     }
+    for (const [projectId, timestampMs] of feedTimestampMap) map.set(projectId, timestampMs);
 
     return map;
     });
@@ -6350,11 +6592,16 @@ function Get-CodexSidebarPagingPayload {
       liveTimestamp = Number(getProjectTimestampMap().get(projectId) || 0);
     }
     const projectTitle = normalizeText(getProjectLabelForRow(row)).toLowerCase();
+    if (liveTimestamp > 0) return liveTimestamp;
     const recentTitleTimestamp = projectTitle
       ? Number(getRecentProjectTimestampByTitle().get(projectTitle) || 0)
       : 0;
 
     if (recentTitleTimestamp > 0) return recentTitleTimestamp;
+
+    // Once the complete history is loaded, a project without a conversation
+    // has no chat activity date. Do not substitute its metadata update time.
+    if (threadListSnapshot.size > 0) return 0;
 
     return Math.max(
       explicit,
@@ -7538,19 +7785,194 @@ function Get-CodexSidebarPagingPayload {
       .sort((left, right) => right.lastModifiedMs - left.lastModifiedMs);
   }
 
+  function getBoundSidebarValue(scope, key) {
+    for (const [family, members] of scope?.node?.familyBindings?.entries?.() || []) {
+      if (!members?.has?.(key)) continue;
+      try {
+        const value = scope.get(family, key);
+        if (value && typeof value === 'object' && !('status' in value)) return value;
+      } catch {
+      }
+    }
+    return null;
+  }
+
+  function getThreadListManagers(scope) {
+    if (threadListScope === scope && threadListManager) return threadListManager;
+    const managers = [];
+    for (const [family, members] of scope?.node?.familyBindings?.entries?.() || []) {
+      for (const hostId of ['local', 'durable']) {
+        if (!members?.has?.(hostId)) continue;
+        try {
+          const manager = scope.get(family, hostId);
+          if (typeof manager?.sendRequest !== 'function'
+            || typeof manager?.supportsPaginatedThreadHistory !== 'function'
+            || manager.supportsPaginatedThreadHistory() !== true) continue;
+          if (!managers.some((entry) => entry.hostId === hostId)) managers.push({ hostId, manager });
+        } catch {
+        }
+      }
+      if (managers.length === 2) break;
+    }
+    threadListScope = scope;
+    threadListManager = managers.length ? managers : null;
+    return managers;
+  }
+
+  function requestThreadListSnapshot() {
+    const now = Date.now();
+    if (threadListRequest || now - threadListUpdatedAt < THREAD_LIST_REFRESH_MS
+      || now - threadListLastAttemptAt < THREAD_LIST_RETRY_MS) return;
+    const scope = getAppScopeFromSidebar();
+    if (!scope) return;
+    const managers = getThreadListManagers(scope);
+    if (!managers.length) return;
+    threadListLastAttemptAt = now;
+
+    const readHost = async ({ hostId, manager }) => {
+      const records = new Map();
+      const seenCursors = new Set();
+      let cursor = '';
+      for (let page = 0; page < 200; page++) {
+        const params = cursor ? { limit: THREAD_LIST_PAGE_SIZE, cursor } : { limit: THREAD_LIST_PAGE_SIZE };
+        const response = await manager.sendRequest('thread/list', params, { timeoutMs: 20000 });
+        if (!Array.isArray(response?.data)) throw new Error('Invalid thread/list response');
+        for (const thread of response.data) {
+          const id = normalizeThreadId(thread?.id);
+          if (id) records.set(id, { ...thread, hostId });
+        }
+        const nextCursor = normalizeText(response.nextCursor);
+        if (!nextCursor || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      }
+      return records;
+    };
+    const publishHost = async (entry) => {
+      const records = await readHost(entry);
+      const next = new Map(Array.from(threadListSnapshot.entries())
+        .filter(([, thread]) => thread.hostId !== entry.hostId));
+      for (const [id, thread] of records) {
+        const previous = next.get(id);
+        if (!previous || toTimestampMs(thread.updatedAt) >= toTimestampMs(previous.updatedAt)) {
+          next.set(id, thread);
+        }
+      }
+      threadListSnapshot = next;
+      threadListUpdatedAt = Date.now();
+      requestSidebarRefresh();
+    };
+    threadListRequest = Promise.allSettled(managers.map(publishHost)).finally(() => {
+      threadListRequest = null;
+    });
+  }
+
+  function getAppServerRecentThreadEntries() {
+    if (threadListSnapshot.size === 0) return [];
+    const scope = getAppScopeFromSidebar();
+    const assignments = getBoundSidebarValue(scope, 'thread-project-assignments') || {};
+    const localProjects = getBoundSidebarValue(scope, 'local-projects') || {};
+    const remoteProjects = getBoundSidebarValue(scope, 'remote-projects') || {};
+    const projectTitleMap = getProjectTitleMap();
+    const entries = [];
+    for (const thread of threadListSnapshot.values()) {
+      const id = normalizeThreadId(thread.id);
+      const title = normalizeText(thread.name || thread.preview);
+      const lastModifiedMs = Math.max(
+        toTimestampMs(thread.updatedAt),
+        toTimestampMs(thread.recencyAt),
+        toTimestampMs(thread.createdAt)
+      );
+      if (!id || !title || lastModifiedMs <= 0 || thread.archived === true) continue;
+      const projectId = normalizeText(assignments[id]?.projectId || thread.projectId);
+      const projectKey = normalizeProjectId(projectId);
+      const projectTitle = normalizeText(
+        localProjects[projectId]?.name
+        || remoteProjects[projectId]?.name
+        || projectTitleMap.get(projectKey)
+      );
+      if (projectWindowContext && projectKey !== normalizeProjectId(projectWindowContext.id)) continue;
+      const kind = projectId ? 'project' : 'task';
+      entries.push({
+        id,
+        title,
+        displayTitle: title,
+        cwd: normalizeProjectId(thread.cwd),
+        projectId,
+        projectTitle,
+        branch: normalizeText(thread.gitInfo?.branch),
+        parentThreadId: normalizeThreadRelationId(thread.parentThreadId || thread.forkedFromId),
+        needsInput: isNeedsInputStatus(thread.status),
+        unread: Boolean(thread.extra?.hasUnreadTurn),
+        kind,
+        lastModifiedMs,
+        sourceListLabel: kind === 'project' ? ('Scheduled tasks in ' + projectTitle) : 'Tasks',
+        sourceRowText: title
+      });
+    }
+    return entries;
+  }
+
+  function reconcileActiveClientThreadAlias(entriesByThreadId) {
+    clientThreadIdAliases = new Map();
+    const activeThreadId = normalizeThreadId(getActiveThreadId());
+    const activeEntry = activeThreadId ? entriesByThreadId.get(activeThreadId) : null;
+    if (!activeEntry) return;
+
+    const activeTitle = normalizeText(activeEntry.title).toLowerCase();
+    const activeCwd = normalizeProjectId(activeEntry.cwd);
+    if (!activeTitle) return;
+
+    // A new task can briefly exist under a client-only id while its persisted
+    // thread/list row already has the same title. When the route identifies
+    // that persisted row and the client-only row is the sole matching active
+    // alias, keep one Recents row and transfer its working state to the
+    // persisted id. Do not merge similarly named inactive or ambiguous tasks.
+    const activeWorkingIds = getWorkingThreadIds();
+    const aliases = Array.from(entriesByThreadId.values()).filter((entry) => {
+      const clientThreadId = normalizeThreadId(entry?.id);
+      if (!clientThreadId.startsWith('client-new-thread:')
+        || clientThreadId === activeThreadId
+        || !activeWorkingIds.has(clientThreadId)
+        || normalizeText(entry.title).toLowerCase() !== activeTitle) return false;
+      const clientCwd = normalizeProjectId(entry.cwd);
+      return !activeCwd || !clientCwd || activeCwd === clientCwd;
+    });
+    if (aliases.length !== 1) return;
+
+    const clientThreadId = normalizeThreadId(aliases[0].id);
+    entriesByThreadId.delete(clientThreadId);
+    clientThreadIdAliases.set(clientThreadId, activeThreadId);
+  }
+
   function getRecentThreadEntries() {
     return getReconciliationValue('recentThreadEntries', () => {
+    requestThreadListSnapshot();
     const catalog = getLiveSidebarCatalog();
     const nativeRecentEntries = getNativeRecentThreadEntries(catalog);
+    const appServerEntries = getAppServerRecentThreadEntries();
     if (!catalog) {
+      const byId = new Map(appServerEntries.map((entry) => [entry.id, entry]));
+      for (const entry of nativeRecentEntries) {
+        const previous = byId.get(entry.id);
+        byId.set(entry.id, previous ? {
+          ...previous,
+          ...entry,
+          projectId: previous.projectId || entry.projectId,
+          projectTitle: previous.projectTitle || entry.projectTitle,
+          lastModifiedMs: previous.lastModifiedMs
+        } : entry);
+      }
+      reconcileActiveClientThreadAlias(byId);
+      const entries = Array.from(byId.values()).sort((left, right) => right.lastModifiedMs - left.lastModifiedMs);
       cachedTaskbarUnreadThreadIds = new Set(
-        nativeRecentEntries
+        entries
           .filter((entry) => entry?.unread === true)
           .map((entry) => normalizeThreadId(entry.id))
           .filter(Boolean)
       );
       scheduleCodexTaskbarBadgeUpdate();
-      return nativeRecentEntries;
+      return entries;
     }
 
     const parentThreadIdByChildId = getRecentThreadParentMap(catalog.records);
@@ -7569,7 +7991,7 @@ function Get-CodexSidebarPagingPayload {
         }
       }
     }
-    const entriesByThreadId = new Map();
+    const entriesByThreadId = new Map(appServerEntries.map((entry) => [entry.id, entry]));
 
     for (const threadKey of catalog.threadKeys) {
       const record = catalog.records.get(threadKey);
@@ -7710,6 +8132,18 @@ function Get-CodexSidebarPagingPayload {
       });
     }
 
+    // The app-server updatedAt includes completed turns even while Tasks is
+    // folded. Keep it authoritative after enriching native and catalog rows.
+    for (const sourceEntry of appServerEntries) {
+      const merged = entriesByThreadId.get(sourceEntry.id);
+      if (merged) entriesByThreadId.set(sourceEntry.id, {
+        ...merged,
+        lastModifiedMs: sourceEntry.lastModifiedMs
+      });
+    }
+
+    reconcileActiveClientThreadAlias(entriesByThreadId);
+
     const entries = Array.from(entriesByThreadId.values())
       .sort((left, right) => right.lastModifiedMs - left.lastModifiedMs);
     cachedTaskbarUnreadThreadIds = new Set(
@@ -7766,9 +8200,10 @@ function Get-CodexSidebarPagingPayload {
     }
     const collapsedThreadIds = readCollapsedRecentThreadIds();
     const hierarchicalEntries = flattenRecentThreadEntries(recentThreadEntries, collapsedThreadIds);
+    syntheticRecentTotalCount = hierarchicalEntries.length;
     const seen = new Set();
     const threadRows = [];
-    for (const entry of hierarchicalEntries) {
+    for (const entry of hierarchicalEntries.slice(0, syntheticRecentRenderLimit)) {
       const signature = [entry.id || '', entry.cwd || '', entry.title, entry.kind].join('|').toLowerCase();
       if (seen.has(signature)) continue;
       seen.add(signature);
@@ -7830,24 +8265,18 @@ function Get-CodexSidebarPagingPayload {
     const threadsHeadingLabel = projectWindowContext
       ? formatProjectThreadLabel('Recents', projectWindowContext.name)
       : 'Recents';
-    let headerButton = header?.querySelector('button[data-app-action-sidebar-section-toggle]') || header?.querySelector('button') || null;
+    let headerButton = header?.matches?.('button')
+      ? header
+      : (header?.querySelector('button[data-app-action-sidebar-section-toggle]') || header?.querySelector('button') || null);
 
-    if (!header || !sectionContainer || !listElement) {
+    if (!header || header.matches?.('button') || header.querySelector?.('button button') || !sectionContainer || !listElement) {
       shell.innerHTML = '';
 
-      header = projectsHeading.cloneNode(true);
+      header = document.createElement('div');
       header.setAttribute(THREADS_HEADER_ATTR, 'threads');
-      headerButton = header.querySelector('button[data-app-action-sidebar-section-toggle]') || header.querySelector('button');
-      if (headerButton) {
-        // Keep the project-style section toggle signature (`group/section-toggle`) in the payload.
-        syncThreadToggleButton(headerButton, false, threadsHeadingLabel);
-      }
-      while (header.children.length > 1) {
-        header.lastElementChild.remove();
-      }
-      if (headerButton) {
-        syncThreadToggleButton(headerButton, false, threadsHeadingLabel);
-      }
+      headerButton = cloneSidebarSectionToggle(threadsHeadingLabel);
+      syncThreadToggleButton(headerButton, false, threadsHeadingLabel);
+      header.appendChild(headerButton);
 
       shell.appendChild(header);
 
@@ -7882,6 +8311,11 @@ function Get-CodexSidebarPagingPayload {
     if (!markAllReadButton) {
       markAllReadButton = document.createElement('button');
       headerActions.appendChild(markAllReadButton);
+    }
+    for (const duplicate of Array.from(header.querySelectorAll('button'))) {
+      if (duplicate === markAllReadButton) continue;
+      const label = normalizeText(duplicate.getAttribute('aria-label') || duplicate.title || duplicate.textContent).toLowerCase();
+      if (duplicate.getAttribute(ACTION_ATTR) === MARK_ALL_READ_ACTION || label.includes('mark all as read')) duplicate.remove();
     }
     syncMarkAllReadButton(markAllReadButton);
 
@@ -8041,7 +8475,9 @@ function Get-CodexSidebarPagingPayload {
     }
 
     let pager = sectionList.querySelector('[' + PAGER_ATTR + '="' + sectionKey + '"]');
-    if (!pager && hiddenRows.length > 0) {
+    const hasUnrenderedRecents = isSyntheticRecents
+      && syntheticRecentRenderLimit < syntheticRecentTotalCount;
+    if (!pager && (hiddenRows.length > 0 || hasUnrenderedRecents)) {
       pager = sectionList.ownerDocument.createElement('div');
       pager.setAttribute('role', 'listitem');
       pager.setAttribute(PAGER_ATTR, sectionKey);
@@ -8075,9 +8511,16 @@ function Get-CodexSidebarPagingPayload {
       const showLessButton = pager.querySelector('[' + ACTION_ATTR + '="less"]');
       bindSingleActivation(showMoreButton, (event) => {
         const current = readLoaded(sectionList);
-        const next = Math.min(hiddenRows.length, (current > 0 ? current : 0) + PAGE_SIZE);
+        const increment = sectionKey === 'threads' ? 5 : PAGE_SIZE;
+        const next = Math.min(hiddenRows.length, (current > 0 ? current : 0) + increment);
         writeLoaded(sectionList, next);
         renderSidebarSection(sectionList, visibleCount, sectionKey);
+        if (sectionKey === 'threads'
+          && next >= hiddenRows.length
+          && syntheticRecentRenderLimit < syntheticRecentTotalCount) {
+          syntheticRecentRenderLimit += SYNTHETIC_RECENT_RENDER_BATCH_SIZE;
+          requestSidebarRefresh();
+        }
         if (THREAD_PRELOAD_ENABLED && sectionKey === 'threads') {
           window.setTimeout(preloadStartupThreads, 0);
         }
@@ -8089,13 +8532,17 @@ function Get-CodexSidebarPagingPayload {
       bindSingleActivation(showLessButton, (event) => {
         writeLoaded(sectionList, 0);
         renderSidebarSection(sectionList, visibleCount, sectionKey);
+        if (sectionKey === 'threads' && syntheticRecentRenderLimit > SYNTHETIC_RECENT_RENDER_BATCH_SIZE) {
+          syntheticRecentRenderLimit = SYNTHETIC_RECENT_RENDER_BATCH_SIZE;
+          requestSidebarRefresh();
+        }
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation();
       });
 
       const hasAny = loaded > 0;
-      const hasMore = loaded < hiddenRows.length;
+      const hasMore = loaded < hiddenRows.length || hasUnrenderedRecents;
       if (showMoreButton.textContent !== 'Show more') {
         showMoreButton.textContent = 'Show more';
       }
@@ -8146,6 +8593,7 @@ function Get-CodexSidebarPagingPayload {
     try {
       installNativeThreadStatusSlotStyle();
       renameNativeRecentsHeading();
+      ensureDotsSectionToggle();
       syncProjectThreadVisibility();
       if (projectWindowContext) {
         document.documentElement?.setAttribute(PROJECT_WINDOW_MARKER, projectWindowContext.id);
@@ -8183,6 +8631,7 @@ function Get-CodexSidebarPagingPayload {
       updateAllProjectTimestamps();
       updateProjectThreadTimestamps();
       sortUnmanagedSidebarLists();
+      alignSidebarSectionLabels();
       // React may restore the native list style after the tree is painted.
       // Reapply the measured alignment after that late mount as well.
       alignAllProjectThreadLists();
@@ -8282,6 +8731,7 @@ function Get-CodexSidebarPagingPayload {
       for (const delayMs of STARTUP_SORT_RETRY_DELAYS_MS) {
         window.setTimeout(schedule, delayMs);
         window.setTimeout(alignAllProjectThreadLists, delayMs);
+        window.setTimeout(alignSidebarSectionLabels, delayMs);
       }
       startSidebarExpansionRestore();
     }

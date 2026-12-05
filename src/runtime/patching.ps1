@@ -376,3 +376,121 @@ function Launch-CodexAgentWindow {
         if ($portMutex) { $portMutex.Dispose() }
     }
 }
+
+function Test-CodexPlusLiveHealth {
+    param(
+        [Parameter(Mandatory)][int]$Port,
+        [int]$TimeoutSeconds = 5
+    )
+
+    try {
+        $rawList = (Invoke-WebRequest -Uri "http://127.0.0.1:$Port/json/list" -UseBasicParsing -TimeoutSec $TimeoutSeconds).Content
+        $decoded = $rawList | ConvertFrom-Json
+        $pages = if ($decoded -is [System.Array]) { @($decoded) } else { @($decoded) }
+        $page = $pages |
+            Where-Object { $_.type -eq 'page' -and $_.url -eq 'app://-/index.html' -and $_.webSocketDebuggerUrl } |
+            Select-Object -First 1
+        if (-not $page) {
+            $page = $pages |
+                Where-Object { $_.type -eq 'page' -and $_.url -like 'app://*' -and $_.url -notlike '*initialRoute=/avatar-overlay*' -and $_.webSocketDebuggerUrl } |
+                Select-Object -First 1
+        }
+        if (-not $page) { return $null }
+
+        $js = @'
+(() => {
+  const health = window.__CODEX_PLUS_HEALTH && typeof window.__CODEX_PLUS_HEALTH.evaluate === 'function'
+    ? window.__CODEX_PLUS_HEALTH.evaluate()
+    : (window.__CODEX_PLUS_HEALTH || null);
+  return JSON.stringify({
+    payloadVersion: window.__CODEX_PLUS_PAYLOAD_VERSION || null,
+    health
+  });
+})()
+'@
+        $client = [System.Net.WebSockets.ClientWebSocket]::new()
+        $cts = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds($TimeoutSeconds))
+        try {
+            $client.ConnectAsync([Uri]$page.webSocketDebuggerUrl, $cts.Token).GetAwaiter().GetResult() | Out-Null
+            $cmd = @{
+                id = 1
+                method = 'Runtime.evaluate'
+                params = @{ expression = $js; awaitPromise = $true; returnByValue = $true }
+            } | ConvertTo-Json -Depth 10 -Compress
+            $bytes = [Text.Encoding]::UTF8.GetBytes($cmd)
+            $client.SendAsync([ArraySegment[byte]]::new($bytes), [System.Net.WebSockets.WebSocketMessageType]::Text, $true, $cts.Token).GetAwaiter().GetResult() | Out-Null
+            $buf = New-Object byte[] 65536
+            $recv = [ArraySegment[byte]]::new($buf)
+            $msg = New-Object System.Collections.Generic.List[byte]
+            do {
+                $res = $client.ReceiveAsync($recv, $cts.Token).GetAwaiter().GetResult()
+                if ($res.Count -gt 0) { $msg.AddRange([byte[]]$buf[0..($res.Count - 1)]) }
+            } while (-not $res.EndOfMessage)
+            $resp = [Text.Encoding]::UTF8.GetString($msg.ToArray()) | ConvertFrom-Json
+            if ($resp.result -and $resp.result.result -and $resp.result.result.value) {
+                return ($resp.result.result.value | ConvertFrom-Json)
+            }
+        } finally {
+            try { $client.Dispose() } catch { }
+            try { $cts.Dispose() } catch { }
+        }
+    } catch { }
+    return $null
+}
+
+function Invoke-CodexPlusDoctor {
+    param([int]$Port = 0)
+
+    $ports = @()
+    if ($Port -gt 0) {
+        $ports = @($Port)
+    } else {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe'" -ErrorAction SilentlyContinue)
+        foreach ($p in $procs) {
+            if ($p.CommandLine -match '--remote-debugging-port=(\d+)') {
+                $ports += [int]$Matches[1]
+            }
+        }
+        $ports = @($ports | Select-Object -Unique)
+    }
+
+    if ($ports.Count -eq 0) {
+        throw 'No active Codex Plus DevTools port found.'
+    }
+
+    $hasFailure = $false
+    foreach ($p in $ports) {
+        Write-Info "Checking Codex Plus health on DevTools port $p..."
+        $report = Test-CodexPlusLiveHealth -Port $p -TimeoutSeconds 5
+        if (-not $report) {
+            Write-Err "Port ${p}: Could not evaluate live health report."
+            $hasFailure = $true
+            continue
+        }
+
+        Write-Host "  Payload Version : $($report.payloadVersion)"
+        $health = $report.health
+        if (-not $health -or -not $health.modules) {
+            Write-Warn "Port ${p}: No __CODEX_PLUS_HEALTH telemetry found (window may be using older payload)."
+            $hasFailure = $true
+            continue
+        }
+
+        foreach ($prop in $health.modules.PSObject.Properties) {
+            $name = $prop.Name
+            $mod = $prop.Value
+            $statusStr = [string]$mod.status
+            $reasonStr = if ($mod.reason) { " ($($mod.reason))" } else { "" }
+            $color = if ($statusStr -eq 'ok') { 'Green' } elseif ($statusStr -eq 'degraded') { 'Yellow' } else { 'Red' }
+            Write-Host ("  {0,-26}: {1}{2}" -f $name, $statusStr, $reasonStr) -ForegroundColor $color
+            if ($statusStr -eq 'error' -or $statusStr -eq 'degraded') {
+                $hasFailure = $true
+            }
+        }
+    }
+
+    if ($hasFailure) {
+        throw 'Codex Plus Doctor detected one or more issues.'
+    }
+    Write-Success 'Codex Plus Doctor: All checks passed.'
+}

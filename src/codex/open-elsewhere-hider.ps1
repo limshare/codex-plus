@@ -3,127 +3,82 @@ function Get-CodexOpenElsewhereHiderPayload {
 (function () {
   const ROOT_MARKER = 'data-codex-plus-open-elsewhere-hidden';
   const FORCED_COMPOSER_MARKER = 'data-codex-plus-forced-composer';
-  const BLOCKER_HEADING = 'This is open in another app';
-  const BLOCKER_DETAIL = 'Close it there to continue here';
-  const COMPOSER_SELECTOR = '[data-codex-composer="true"], [data-codex-composer-root], div.ProseMirror[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea';
   const STYLE_ID = 'codex-plus-open-elsewhere-hider-css';
 
-  function normalize(value) {
-    return String(value || '').replace(/\s+/g, ' ').trim();
-  }
-
-  function installStyle() {
-    if (!document.head) return;
-    let style = document.getElementById(STYLE_ID);
-    if (!style) {
-      style = document.createElement('style');
-      style.id = STYLE_ID;
-      document.head.appendChild(style);
+  function restoreNativeOpenElsewhereState() {
+    document.getElementById(STYLE_ID)?.remove();
+    for (const blocker of document.querySelectorAll('[' + ROOT_MARKER + '="true"]')) {
+      blocker.removeAttribute(ROOT_MARKER);
+      blocker.removeAttribute('aria-hidden');
     }
-    const css = [
-      '[' + ROOT_MARKER + '="true"] { display: none !important; }',
-      '[' + FORCED_COMPOSER_MARKER + '="true"] {',
-      '  display: block !important;',
-      '  visibility: visible !important;',
-      '  opacity: 1 !important;',
-      '  pointer-events: auto !important;',
-      '}'
-    ].join('\n');
-    if (style.textContent !== css) style.textContent = css;
+    for (const composer of document.querySelectorAll('[' + FORCED_COMPOSER_MARKER + '="true"]')) {
+      composer.removeAttribute(FORCED_COMPOSER_MARKER);
+    }
   }
 
-  function containsBlocker(element) {
-    const text = normalize(element?.textContent);
-    return text.includes(BLOCKER_HEADING) && text.includes(BLOCKER_DETAIL);
+  if (window.__CODEX_PLUS_OPEN_ELSEWHERE_HIDER?.stop) {
+    window.__CODEX_PLUS_OPEN_ELSEWHERE_HIDER.stop();
+  } else if (window.__CODEX_PLUS_OPEN_ELSEWHERE_HIDER?.observer) {
+    window.__CODEX_PLUS_OPEN_ELSEWHERE_HIDER.observer.disconnect();
   }
+  restoreNativeOpenElsewhereState();
 
-  function isSmallEnough(element) {
-    const text = normalize(element?.textContent);
-    return text.length > 0 && text.length <= 600;
-  }
-
-  function findBlocker() {
-    const body = document.body;
-    if (!body) return null;
-    const bodyText = normalize(body.textContent);
-    if (!bodyText.includes(BLOCKER_HEADING) || !bodyText.includes(BLOCKER_DETAIL)) return null;
-
-    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {
-      if (!normalize(node.nodeValue).includes(BLOCKER_HEADING)) continue;
-      let root = node.parentElement;
-      for (let depth = 0; root && depth < 8; depth += 1, root = root.parentElement) {
-        if (!isSmallEnough(root) || !containsBlocker(root)) continue;
-        if (root.querySelector('button, [role="button"]') || root === node.parentElement) return root;
+  // Recent Codex builds omit the composer instead of merely hiding it. Ask
+  // React to render the original thread's native composer; never expose a
+  // cached composer from a different thread or change backend writer ownership.
+  function showOriginalThreadComposer() {
+    const root = window.__codexRoot;
+    const current = root?._internalRoot?.current;
+    if (!current?.memoizedState?.element || typeof root.render !== 'function') return false;
+    const stack = [current];
+    let visited = 0;
+    let changed = false;
+    while (stack.length && visited++ < 30000) {
+      const fiber = stack.pop();
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if (fiber.child) stack.push(fiber.child);
+      const runtime = fiber.memoizedProps?.runtime;
+      const state = runtime?.resumeState;
+      if (runtime?.hostId !== 'local' || !runtime.conversationId || !state?.isWriterConflict) continue;
+      // Keep provider, readiness, shared-access, and subagent restrictions.
+      if (state.providerBlock || state.hasReadOnlyAccess || runtime.isReadOnlySubagentRoute) continue;
+      runtime.resumeState = { ...state, isWriterConflict: false, hasResumeFailed: false };
+      fiber.pendingProps = { ...fiber.memoizedProps };
+      if (fiber.alternate) fiber.alternate.pendingProps = fiber.pendingProps;
+      // The compiler memoizes this subtree. Mark the default React update lane
+      // on both fiber buffers before scheduling the existing root element.
+      for (let node = fiber; node; node = node.return) {
+        node.lanes |= 32;
+        node.childLanes |= 32;
+        if (node.alternate) {
+          node.alternate.lanes |= 32;
+          node.alternate.childLanes |= 32;
+        }
       }
+      changed = true;
     }
-    return null;
+    if (changed) root.render({ ...current.memoizedState.element });
+    return changed;
   }
 
-  function hideBlocker() {
-    const blocker = findBlocker();
-    if (!blocker) return false;
-    blocker.setAttribute(ROOT_MARKER, 'true');
-    blocker.setAttribute('aria-hidden', 'true');
-    return true;
-  }
-
-  function forceComposerVisible() {
-    const composers = Array.from(document.querySelectorAll(COMPOSER_SELECTOR));
-    if (composers.length === 0) return false;
-
-    for (const composer of composers) {
-      composer.removeAttribute('hidden');
-      if (composer.getAttribute('aria-hidden') === 'true') composer.removeAttribute('aria-hidden');
-      composer.setAttribute(FORCED_COMPOSER_MARKER, 'true');
-
-      let ancestor = composer.parentElement;
-      for (let depth = 0; ancestor && depth < 4; depth += 1, ancestor = ancestor.parentElement) {
-        if (ancestor.hasAttribute('hidden')) ancestor.removeAttribute('hidden');
-        if (ancestor.getAttribute('aria-hidden') === 'true') ancestor.removeAttribute('aria-hidden');
-        const computed = getComputedStyle(ancestor);
-        if (computed.display === 'none') ancestor.style.setProperty('display', 'block', 'important');
-        if (computed.visibility === 'hidden') ancestor.style.setProperty('visibility', 'visible', 'important');
-        if (computed.opacity === '0') ancestor.style.setProperty('opacity', '1', 'important');
-      }
-    }
-    return true;
-  }
-
-  function apply() {
-    installStyle();
-    const blockerHidden = hideBlocker();
-    if (blockerHidden || document.querySelector('[' + ROOT_MARKER + '="true"]')) forceComposerVisible();
-  }
-
-  let scheduleTimer = null;
-  const schedule = () => {
-    if (scheduleTimer) return;
-    scheduleTimer = window.setTimeout(() => {
-      scheduleTimer = null;
-      apply();
-    }, 100);
+  let timer = null;
+  const apply = () => {
+    timer = null;
+    // Scan React only when the native writer-conflict notice is present.
+    const locked = Array.from(document.querySelectorAll('[role="alert"]')).some(
+      node => node.textContent.includes('This is open in another app')
+    );
+    if (locked) showOriginalThreadComposer();
   };
-
-  function start() {
-    apply();
-    if (!document.documentElement) return;
-    const observer = new MutationObserver(schedule);
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true
-    });
-    window.__CODEX_PLUS_OPEN_ELSEWHERE_HIDER = { observer, apply };
-  }
-
-  if (window.__CODEX_PLUS_OPEN_ELSEWHERE_HIDER?.observer) {
-    window.__CODEX_PLUS_OPEN_ELSEWHERE_HIDER.apply();
-  } else if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', start, { once: true });
-  } else {
-    start();
-  }
+  const observer = new MutationObserver(() => {
+    if (timer === null) timer = window.setTimeout(apply, 100);
+  });
+  observer.observe(document.documentElement, { childList: true, subtree: true });
+  window.__CODEX_PLUS_OPEN_ELSEWHERE_HIDER = {
+    observer, apply, showOriginalThreadComposer,
+    stop() { observer.disconnect(); if (timer !== null) window.clearTimeout(timer); }
+  };
+  apply();
 })();
 '@
 }

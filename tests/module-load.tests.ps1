@@ -37,6 +37,7 @@ $expectedFunctions = @(
     'Get-CodexProcessSuspensionState',
     'Get-CodexSuspendedHeadlessProcess',
     'Invoke-CodexLaunchRecoveryCheck',
+    'Invoke-CodexPlusDoctor',
     'Show-Menu'
 )
 

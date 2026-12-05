@@ -5,8 +5,8 @@
                   {
                       "path":  "patch.ps1",
                       "target":  "patch.ps1",
-                      "size":  2726,
-                      "sha256":  "0153dd83d2ea154570de1156417afe35a7abe56c4bf38ea2d8d9701a4c7b1ac2"
+                      "size":  2824,
+                      "sha256":  "ea633bcc980df669bd8806fd20cc5bbda409c44494a7c6f9f4a9053ae5540f48"
                   },
                   {
                       "path":  "src/runtime/ChatGPT Codex Plus Manager.exe",
@@ -113,8 +113,8 @@
                   {
                       "path":  "src/codex/payload-bundle.ps1",
                       "target":  "src/codex/payload-bundle.ps1",
-                      "size":  845,
-                      "sha256":  "98d73b04b332efa1db583dfdb41f499d2da851a6abf986bbdff06631cf4bc46a"
+                      "size":  6663,
+                      "sha256":  "0b5b954201921f6aad49c406f7400f85f0393c77e38d8bd2bbd2a6e6bcd89abf"
                   },
                   {
                       "path":  "src/codex/activity-onboarding-hider.ps1",
@@ -125,8 +125,8 @@
                   {
                       "path":  "src/codex/open-elsewhere-hider.ps1",
                       "target":  "src/codex/open-elsewhere-hider.ps1",
-                      "size":  4677,
-                      "sha256":  "5555405db5560174034f22205125d2a214f4f6a3834967befb1f587090130947"
+                      "size":  3575,
+                      "sha256":  "a39219952bb4e5a0ad9ab3719570ab91be86b96be820b833ed8ecfa3e8478167"
                   },
                   {
                       "path":  "src/codex/context-badge.ps1",
@@ -137,8 +137,8 @@
                   {
                       "path":  "src/codex/split-model-effort-selector.ps1",
                       "target":  "src/codex/split-model-effort-selector.ps1",
-                      "size":  36091,
-                      "sha256":  "acfdb293f6551b41cd2119579c7d15f37d86308a02881f10cf5e9ad3e6d5219f"
+                      "size":  42729,
+                      "sha256":  "ed73533b3e73c083419bb69e302953eaaf5bcae06596e688bd6457941e80a591"
                   },
                   {
                       "path":  "src/codex/project-selector-guard.ps1",
@@ -149,8 +149,8 @@
                   {
                       "path":  "src/codex/sidebar-paging.ps1",
                       "target":  "src/codex/sidebar-paging.ps1",
-                      "size":  343682,
-                      "sha256":  "bb51ca74e5c1a93dcf1b1b565e77e07294a06b35a74594edcba2f87a7950d80c"
+                      "size":  365010,
+                      "sha256":  "8cfd715c04c5eb995c06d5b9011fd4b5e29e72208a61a502ac93e85ec801cba6"
                   },
                   {
                       "path":  "src/codex/auto-continue.ps1",
@@ -185,8 +185,8 @@
                   {
                       "path":  "src/runtime/patching.ps1",
                       "target":  "src/runtime/patching.ps1",
-                      "size":  17979,
-                      "sha256":  "74d6ca3d203c7910769bc786cc07bee814301385f7897a1bef946aa4dc01154f"
+                      "size":  22813,
+                      "sha256":  "3cfad0d748af38261a1f6ff2ec9f6cdaf6368eb95ea46d4645177396f2db8129"
                   },
                   {
                       "path":  "src/runtime/updater.ps1",

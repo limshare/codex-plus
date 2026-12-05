@@ -1481,8 +1481,13 @@ Assert-True (-not ($payloadBundle.Contains('data:font/woff2;base64,'))) 'Injecte
 Assert-True ($payloadBundle.Contains('data-codex-plus-new-chat-button')) 'Injected payload bundle should include the dedicated composer new-chat payload.'
 Assert-True ($payloadBundle.Contains('__CODEX_PLUS_SPLIT_MODEL_EFFORT_SELECTOR')) 'Injected payload bundle should include the split model and effort selectors.'
 Assert-True ($payloadBundle.Contains('__CODEX_PLUS_PROJECT_SELECTOR_GUARD')) 'Injected payload bundle should include the project selector guard.'
-Assert-True ($payloadBundle.Contains('This is open in another app')) 'Injected payload bundle should hide the open-in-another-app blocker.'
-Assert-True ($payloadBundle.Contains('data-codex-plus-forced-composer')) 'Injected payload bundle should force an existing composer visible after hiding the blocker.'
+$openElsewherePayload = Get-CodexOpenElsewhereHiderPayload
+Assert-True ($payloadBundle.Contains('restoreNativeOpenElsewhereState')) 'Injected payload bundle should restore the native open-in-another-app notice.'
+Assert-True (-not ($openElsewherePayload.Contains('display: none !important'))) 'Open-in-another-app handling should not hide the native composer lock notice.'
+Assert-True (-not ($openElsewherePayload.Contains("setAttribute(FORCED_COMPOSER_MARKER, 'true')"))) 'Open-in-another-app handling should not force a composer visible when the native app has not mounted one.'
+Assert-True ($openElsewherePayload.Contains('showOriginalThreadComposer')) 'Writer conflicts should mount the original thread composer through the native React tree.'
+Assert-True ($openElsewherePayload.Contains("runtime?.hostId !== 'local'")) 'Writer override should remain scoped to local threads.'
+Assert-True ($openElsewherePayload.Contains('state.providerBlock || state.hasReadOnlyAccess || runtime.isReadOnlySubagentRoute')) 'Writer override should preserve independent composer restrictions.'
 Assert-True ($payloadBundle.Contains('__CODEX_PLUS_PAYLOAD_VERSION')) 'Injected payload bundle should expose a lightweight payload version for diagnostics.'
 $newChatPayload = Get-CodexNewChatButtonPayload
 Assert-True ($newChatPayload.Contains('data-codex-plus-new-chat-button')) 'Composer footer should expose a dedicated new-chat action.'
@@ -2136,9 +2141,9 @@ Assert-True ($launchSource.Contains("$button.Text = 'Dismiss'")) 'Windows sessio
 Assert-True ($launchSource.Contains('ShowDialog')) 'Windows session alert should remain open until dismissed.'
 $contextBadgePayload = Get-CodexContextBadgePayload
 $openElsewherePayload = Get-CodexOpenElsewhereHiderPayload
-Assert-True ($openElsewherePayload.Contains('document.createTreeWalker')) 'Open-in-another-app detection should avoid scanning every element on each mutation.'
+Assert-True ($openElsewherePayload.Contains('document.querySelectorAll(''[role="alert"]'')')) 'Open-in-another-app detection should scan only native alerts before inspecting React.'
 Assert-True ($openElsewherePayload.Contains("childList: true") -and -not $openElsewherePayload.Contains("attributeFilter: ['aria-hidden', 'class', 'hidden', 'style']")) 'Open-in-another-app hiding should not observe the attributes it changes.'
-Assert-True ($openElsewherePayload.Contains('}, 100);')) 'Open-in-another-app hiding should debounce DOM rescans.'
+Assert-True ($openElsewherePayload.Contains('window.setTimeout(apply, 100)')) 'Open-in-another-app handling should debounce DOM rescans.'
 Assert-True ($contextBadgePayload.Contains('data-codex-plus-auto-continue-alert')) 'Automatic continuation should render a distinct alert.'
 Assert-True ($contextBadgePayload.Contains('#166534')) 'Successful automatic continuation should use a green alert.'
 Assert-True ($contextBadgePayload.Contains('codex-plus-usage-limit-scheduled')) 'Usage-limit scheduling should render a dedicated informational notice.'
