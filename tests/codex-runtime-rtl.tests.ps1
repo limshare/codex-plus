@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $patchScript = Join-Path $repoRoot 'patch.ps1'
@@ -238,7 +238,11 @@ Assert-True ($sidebarPayload.Contains('cachedBindings')) 'Sidebar payload should
 Assert-True ($sidebarPayload.Contains('threadKeys')) 'Sidebar payload should use live thread keys for ordering.'
 Assert-True ($sidebarPayload.Contains('Array.from(liveCatalogCache?.records?.keys?.() || [])')) 'Sidebar payload should include binding-backed threads when the live key list lags.'
 Assert-True ($sidebarPayload.Contains('threadAttentionStateByKey')) 'Sidebar payload should use the authoritative attention map for unread state.'
-Assert-True ($sidebarPayload.Contains("resolvedTitle || (isUnread ? 'Unread thread' : '')")) 'Unread unloaded threads should remain visible until their native title mounts.'
+Assert-True ($sidebarPayload.Contains("resolvedTitle || (unread ? 'Unread thread' : '')") -or $sidebarPayload.Contains("resolvedTitle || (isUnread ? 'Unread thread' : '')")) 'Unread unloaded threads should remain visible until their native title mounts.'
+Assert-True ($sidebarPayload.Contains('isInteractiveRowButtonHost')) 'Sidebar payload should preserve full-row ::before hit targets on interactive row buttons.'
+Assert-True ($sidebarPayload.Contains('syncSidebarNavFold')) 'Sidebar payload should fold Dot/Space/Code Review/Plugins/More under a collapsible Navigation heading.'
+$newWindowPayload = Get-CodexNewWindowButtonPayload
+Assert-True ($newWindowPayload.Contains('invokeNativeNewWindowMenuItem')) 'New window button payload should invoke the native ApplicationMenu New Window command.'
 Assert-True ($sidebarPayload.Contains('projectGroups')) 'Sidebar payload should use live project groups for project ordering.'
 Assert-True ($sidebarPayload.Contains('threadRecencyAtByKey')) 'Sidebar payload should use live thread recency for timestamp fallbacks.'
 Assert-True ($sidebarPayload.Contains('conversation.updatedAt')) 'Sidebar payload should use live conversation update times.'

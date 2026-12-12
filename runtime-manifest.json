@@ -95,14 +95,14 @@
                   {
                       "path":  "src/codex/new-window-button.ps1",
                       "target":  "src/codex/new-window-button.ps1",
-                      "size":  12046,
-                      "sha256":  "c98338bee79469c95061468229a319b33d40a3ec09aabe4e735f40a3a975763b"
+                      "size":  15266,
+                      "sha256":  "611626c185a041d899e3739e492db4a48f0538dbe169391c7bd1accbc4abee48"
                   },
                   {
                       "path":  "src/codex/rtl-payload.ps1",
                       "target":  "src/codex/rtl-payload.ps1",
-                      "size":  41862,
-                      "sha256":  "560ef0071f8eb4f6eef3dfed501b1561fdb1c927ee2c414d3397979c6c957b90"
+                      "size":  42631,
+                      "sha256":  "841eaebfe0c066afa55875cdac35b4940ed6c6647869c59eb99cf7cc978c94e7"
                   },
                   {
                       "path":  "src/codex/rtl-payload-Plan.ps1",
@@ -131,8 +131,8 @@
                   {
                       "path":  "src/codex/context-badge.ps1",
                       "target":  "src/codex/context-badge.ps1",
-                      "size":  56210,
-                      "sha256":  "d8e7a5f33fb9bbc119ce1d175c27e29b81f71de40f0ad73a0d0859331d99aa0a"
+                      "size":  56478,
+                      "sha256":  "76f8789d808590b3695c0f6af2f08d5ed1764b51adb6faaf52bde105255d3f72"
                   },
                   {
                       "path":  "src/codex/split-model-effort-selector.ps1",
@@ -149,14 +149,14 @@
                   {
                       "path":  "src/codex/sidebar-paging.ps1",
                       "target":  "src/codex/sidebar-paging.ps1",
-                      "size":  365010,
-                      "sha256":  "8cfd715c04c5eb995c06d5b9011fd4b5e29e72208a61a502ac93e85ec801cba6"
+                      "size":  386266,
+                      "sha256":  "f546f3d1ecd96ce61d4b921755c71af25c299a7c7ef8395b703190e119b24cb9"
                   },
                   {
                       "path":  "src/codex/auto-continue.ps1",
                       "target":  "src/codex/auto-continue.ps1",
-                      "size":  21519,
-                      "sha256":  "0f2dee4d35e1470a28c3236f82b34a1f6c8af4dfdc384a23ddc878abeb18d4ca"
+                      "size":  22441,
+                      "sha256":  "d7fcb73772f62cd6fe8d57f6589da5840b4f12564e962b1b800d1292e6a80344"
                   },
                   {
                       "path":  "src/runtime/state.ps1",

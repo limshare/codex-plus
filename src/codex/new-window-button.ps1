@@ -1,7 +1,7 @@
 function Get-CodexNewWindowButtonPayload {
     @'
 (function () {
-  const HEADER_SELECTOR = '.app-header-tint';
+  const HEADER_SELECTOR = '.app-header-tint, [class*="bg-(--header-tint)"]';
   const MENU_GROUP_SELECTOR = '[role="menubar"][aria-label="Application menu"]';
   const BUTTON_ATTR = 'data-codex-plus-shared-window-button';
   /* Usage Dashboard disabled: keep the previous UI wiring here for easy restoration.
@@ -91,9 +91,110 @@ function Get-CodexNewWindowButtonPayload {
     return validThreadId ? '/local/' + encodeURIComponent(validThreadId) : '/';
   }
 
+  function getApplicationMenuStore() {
+    const trigger = document.getElementById('application-menu-trigger-file-menu')
+      || document.querySelector(MENU_GROUP_SELECTOR + ' button');
+    if (!trigger) return null;
+    const fiberKey = Object.keys(trigger).find((candidate) => candidate.startsWith('__reactFiber$'));
+    let fiber = fiberKey ? trigger[fiberKey] : null;
+    let depth = 0;
+    while (fiber && depth < 100) {
+      let hook = fiber.memoizedState;
+      let hookDepth = 0;
+      while (hook && hookDepth < 20) {
+        const candidate = hook.memoizedState;
+        if (
+          candidate
+          && typeof candidate.invokeItem === 'function'
+          && typeof candidate.getSnapshot === 'function'
+          && typeof candidate.refresh === 'function'
+        ) {
+          return candidate;
+        }
+        hook = hook.next;
+        hookDepth += 1;
+      }
+      fiber = fiber.return;
+      depth += 1;
+    }
+    return null;
+  }
+
+  function findNewWindowMenuItem(snapshot) {
+    const fileMenu = Array.isArray(snapshot?.['file-menu']) ? snapshot['file-menu'] : [];
+    const byLabel = fileMenu.find((item) => (
+      item
+      && item.type === 'item'
+      && item.enabled !== false
+      && typeof item.nativeCommandId === 'number'
+      && /^new\s+window$/i.test(String(item.label || '').trim())
+    ));
+    if (byLabel) return byLabel;
+    // Fallback for localized UI where the label is not English: "New Window"
+    // is the first enabled item without an accelerator in the File menu.
+    return fileMenu.find((item) => (
+      item
+      && item.type === 'item'
+      && item.enabled !== false
+      && typeof item.nativeCommandId === 'number'
+      && !item.accelerator
+    )) || null;
+  }
+
+  function invokeNativeNewWindowMenuItem() {
+    const store = getApplicationMenuStore();
+    if (!store) return Promise.resolve(false);
+
+    const existingItem = findNewWindowMenuItem(store.getSnapshot());
+    if (existingItem) {
+      store.invokeItem(existingItem.nativeCommandId);
+      return Promise.resolve(true);
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let unsubscribe = null;
+      let timeoutId = null;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        if (timeoutId != null) window.clearTimeout(timeoutId);
+        try { if (typeof unsubscribe === 'function') unsubscribe(); } catch {}
+        resolve(ok);
+      };
+
+      const tryInvoke = () => {
+        const item = findNewWindowMenuItem(store.getSnapshot());
+        if (!item) return false;
+        try {
+          store.invokeItem(item.nativeCommandId);
+          finish(true);
+          return true;
+        } catch {
+          finish(false);
+          return true;
+        }
+      };
+
+      try {
+        if (typeof store.subscribe === 'function') {
+          unsubscribe = store.subscribe(() => { tryInvoke(); });
+        }
+        store.refresh();
+      } catch {
+        finish(false);
+        return;
+      }
+
+      if (tryInvoke()) return;
+      timeoutId = window.setTimeout(() => {
+        if (!tryInvoke()) finish(false);
+      }, 1500);
+    });
+  }
+
   function launchSharedWindow(context) {
     const bridge = window.electronBridge?.sendMessageFromView;
-    if (typeof bridge !== 'function') return;
     const projectName = context?.name ? String(context.name).replace(/\s+/g, ' ').trim() : '';
     window.__CODEX_PLUS_CONTEXT_BADGE?.setStatus('- Launching ' + (projectName ? projectName + ' ' : '') + 'window');
     const path = context?.id && context?.name ? getProjectStartupPath(context) : '/';
@@ -109,7 +210,12 @@ function Get-CodexNewWindowButtonPayload {
         localStorage.setItem(PENDING_PROJECT_WINDOWS_KEY, JSON.stringify(pending.slice(-20)));
       } catch {}
     }
-    const launchRequest = Promise.resolve(window.electronBridge.sendMessageFromView({ type: 'open-in-new-window', path }));
+    const launchRequest = invokeNativeNewWindowMenuItem().then((invoked) => {
+      if (invoked) return;
+      if (typeof bridge === 'function') {
+        return bridge({ type: 'open-in-new-window', path });
+      }
+    });
     launchRequest.catch(() => {
       window.__CODEX_PLUS_CONTEXT_BADGE?.clearStatus();
     });

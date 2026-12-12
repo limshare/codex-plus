@@ -168,10 +168,31 @@ function Get-CodexLiveContract {
   let scope = null;
   let navigator = null;
   let routerLocation = null;
+  const adaptScope = (value) => {
+    if (!value?.node?.store) return null;
+    if (typeof value.get === 'function' && typeof value.set === 'function') return value;
+    const node = value.node;
+    if ((node.familyBindings?.size || 0) < 100 || typeof node.store.get !== 'function') return null;
+    return {
+      node,
+      get(binding, key) {
+        if (arguments.length > 1) {
+          return node.familyBindings.get(binding)?.get(key)?.value?.get?.();
+        }
+        return node.store.get(binding);
+      },
+      set(binding, key, val) {
+        if (arguments.length > 2) {
+          return node.familyBindings.get(binding)?.get(key)?.value?.set?.(val);
+        }
+        return node.store.set(binding, key);
+      }
+    };
+  };
   for (const candidate of candidates) {
     let fiber = getFiberFromSubtree(candidate);
     let depth = 0;
-    while (fiber && depth < 200) {
+    while (fiber && depth < 350) {
       const props = fiber.memoizedProps;
       if (!navigator && props?.location && typeof props?.navigator?.push === 'function') {
         navigator = props.navigator;
@@ -180,9 +201,9 @@ function Get-CodexLiveContract {
       let hook = fiber.memoizedState;
       let hookDepth = 0;
       while (!scope && hook && hookDepth < 100) {
-        const value = hook.memoizedState?.current;
-        if (value?.node?.store && typeof value.get === 'function' && typeof value.set === 'function') {
-          scope = value;
+        const adapted = adaptScope(hook.memoizedState?.current);
+        if (adapted) {
+          scope = adapted;
         }
         hook = hook.next;
         hookDepth += 1;

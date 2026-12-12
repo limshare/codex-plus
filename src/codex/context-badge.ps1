@@ -957,6 +957,10 @@ function Get-CodexContextBadgePayload {
       for (const scopeDoc of [document, ...Array.from(document.querySelectorAll('iframe')).map((frame) => {
         try { return frame.contentDocument; } catch { return null; }
       }).filter(Boolean)]) {
+        // The chat title synchronizer also publishes the composer’s live
+        // response state for the sidebar spinner. Keep it on the normal badge
+        // reconciliation path so collapsed Tasks rows still receive it.
+        syncWorkingChatTitle(scopeDoc);
         ensureBadge(scopeDoc);
       }
     } finally {

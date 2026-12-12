@@ -1,4 +1,4 @@
-function Get-CodexSidebarPagingPayload {
+﻿function Get-CodexSidebarPagingPayload {
     @'
 (function () {
   if (window.__CODEX_PLUS_SIDEBAR_PAGING && window.__CODEX_PLUS_SIDEBAR_PAGING.observer) {
@@ -60,6 +60,8 @@ function Get-CodexSidebarPagingPayload {
   const TASKBAR_BADGE_UPDATE_ATTR = 'data-codex-plus-taskbar-badge-update';
   const THREAD_NEEDS_INPUT_INDICATOR_ATTR = 'data-codex-plus-thread-needs-input-indicator';
   const THREAD_NEEDS_INPUT_ATTR = 'data-codex-plus-thread-needs-input';
+  const THREAD_REVIEW_INDICATOR_ATTR = 'data-codex-plus-thread-review-indicator';
+  const THREAD_STATUS_ATTR = 'data-codex-plus-thread-status';
   const THREAD_UPDATED_ATTR = 'data-codex-plus-thread-updated-ms';
   const THREAD_SOURCE_TEMPLATE_ATTR = 'data-codex-plus-thread-source-template-id';
   const THREAD_PARENT_ATTR = 'data-codex-plus-thread-parent-id';
@@ -1365,6 +1367,7 @@ function Get-CodexSidebarPagingPayload {
   function getWorkingThreadIds() {
     const workingThreadIds = new Set();
     const liveStatusKnownThreadIds = new Set();
+    const definitiveIdleThreadIds = new Set();
     refreshDirtyLiveThreadBindings();
     for (const record of liveCatalogCache?.records?.values?.() || []) {
       const threadId = normalizeThreadId(record?.id || record?.key);
@@ -1377,6 +1380,42 @@ function Get-CodexSidebarPagingPayload {
         workingThreadIds.add(threadId);
       } else if (threadId && statusType && statusType !== 'notLoaded') {
         nativeThreadWorkingCache.delete(threadId);
+      }
+    }
+
+    // Runtime status summaries can lag behind the thread execution manager.
+    // Recents may be the only mounted row when Tasks/Projects is collapsed, so
+    // use the manager's definitive state for the route's current conversation
+    // as well as the native row status. In particular, an explicit idle answer
+    // must clear a stale `active` or `loading` summary before it reaches the
+    // synthetic Recents spinner.
+    const activeThreadId = normalizeThreadId(getActiveThreadId());
+    if (activeThreadId) {
+      const scope = liveCatalogCache?.scope || getAppScopeFromSidebar();
+      const manager = getThreadHydrationManager(scope);
+      try {
+        const executionState = manager?.getThreadExecutionState?.(activeThreadId) || null;
+        if (typeof executionState?.inProgress === 'boolean') {
+          if (executionState.inProgress) workingThreadIds.add(activeThreadId);
+          else {
+            definitiveIdleThreadIds.add(activeThreadId);
+            workingThreadIds.delete(activeThreadId);
+            nativeThreadWorkingCache.delete(activeThreadId);
+          }
+        } else if (typeof manager?.isConversationStreaming === 'function') {
+          const streaming = manager.isConversationStreaming(activeThreadId);
+          if (typeof streaming === 'boolean') {
+            if (streaming) workingThreadIds.add(activeThreadId);
+            else {
+              definitiveIdleThreadIds.add(activeThreadId);
+              workingThreadIds.delete(activeThreadId);
+              nativeThreadWorkingCache.delete(activeThreadId);
+            }
+          }
+        }
+      } catch {
+        // Keep the runtime-status fallback when this Codex build does not
+        // expose readable execution state for the active conversation.
       }
     }
 
@@ -1400,7 +1439,9 @@ function Get-CodexSidebarPagingPayload {
         nativeThreadUnreadStateCache.delete(threadId);
       }
 
-      if (statusState?.type === 'loading' && !liveStatusKnownThreadIds.has(threadId)) {
+      if (statusState?.type === 'loading'
+        && !liveStatusKnownThreadIds.has(threadId)
+        && !definitiveIdleThreadIds.has(threadId)) {
         nativeThreadWorkingCache.add(threadId);
         workingThreadIds.add(threadId);
       } else {
@@ -1810,7 +1851,7 @@ function Get-CodexSidebarPagingPayload {
     const findRouterContext = (fiber) => {
       let currentFiber = fiber;
       let fiberDepth = 0;
-      while (currentFiber && fiberDepth < 160) {
+      while (currentFiber && fiberDepth < 350) {
         const props = currentFiber.memoizedProps;
         const navigator = props?.navigator;
         if (
@@ -1861,7 +1902,7 @@ function Get-CodexSidebarPagingPayload {
     for (const candidate of candidates) {
       let currentFiber = getReactFiberFromSubtree(candidate);
       let fiberDepth = 0;
-      while (currentFiber && fiberDepth < 160) {
+      while (currentFiber && fiberDepth < 350) {
         const props = currentFiber.memoizedProps;
         if (props?.location?.pathname && isUsableRouterNavigator(props.navigator)) {
           rememberRouterContext({ fiber: currentFiber, navigator: props.navigator });
@@ -1885,7 +1926,7 @@ function Get-CodexSidebarPagingPayload {
       seenFibers.add(fiber);
       let currentFiber = fiber;
       let fiberDepth = 0;
-      while (currentFiber && fiberDepth < 160) {
+      while (currentFiber && fiberDepth < 350) {
         const props = currentFiber.memoizedProps;
         if (props?.location?.pathname && isUsableRouterNavigator(props.navigator)) {
           rememberRouterContext({ fiber: currentFiber, navigator: props.navigator });
@@ -2976,20 +3017,80 @@ function Get-CodexSidebarPagingPayload {
     return status && typeof status.type === 'string' ? status : null;
   }
 
+  function getThreadStatusType(status) {
+    const value = typeof status === 'string'
+      ? status
+      : status?.type || status?.status || status?.state || '';
+    return normalizeText(value)
+      .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+      .toLowerCase()
+      .replace(/[\s-]+/g, '_');
+  }
+
+  function hasThreadStatusType(status) {
+    const type = getThreadStatusType(status);
+    if (type && !['unknown', 'not_loaded', 'notloaded'].includes(type)) return true;
+    return Boolean(status && typeof status === 'object' && [
+      'needsInput',
+      'hasQuestion',
+      'has_question',
+      'question',
+      'waitingOnUserInput',
+      'waitingForInput',
+      'waitingForUserInput',
+      'requiresInput',
+      'requiresUserInput',
+      'waitingForReview',
+      'waiting_for_review',
+      'waitingForReading',
+      'waiting_for_reading',
+      'awaitingReview',
+      'needsReview',
+      'needs_review',
+      'reviewRequired',
+      'review_required'
+    ].some((key) => status[key] === true));
+  }
+
+  function getAuthoritativeThreadStatus(liveStatus, nativeStatus, fallbackStatus) {
+    return [liveStatus, nativeStatus, fallbackStatus].find(hasThreadStatusType) || null;
+  }
+
   function isNeedsInputStatus(status) {
-    if (!status || typeof status !== 'object') return false;
-    const type = normalizeText(status.type).toLowerCase().replace(/[\s-]+/g, '_');
+    if (!status || (typeof status !== 'object' && typeof status !== 'string')) return false;
+    const type = getThreadStatusType(status);
+    const activeFlags = typeof status === 'object' && Array.isArray(status.activeFlags)
+      ? status.activeFlags.map((flag) => normalizeText(flag).toLowerCase().replace(/[\s_-]+/g, ''))
+      : [];
     return Boolean(
       // Runtime summaries retain this flag even when the native project row
       // is unmounted. Read it directly instead of relying on its rendered badge.
-      (type === 'active' && Array.isArray(status.activeFlags)
-        && status.activeFlags.includes('waitingOnUserInput'))
+      activeFlags.some((flag) => [
+        'waitingonuserinput',
+        'waitingforinput',
+        'waitingforuserinput',
+        'needsinput',
+        'hasquestion',
+        'questionrequired'
+      ].includes(flag))
+      || (typeof status === 'object' && (
+        status.hasQuestion === true
+        || status.has_question === true
+        || status.question === true
+      ))
       || status.needsInput === true
       || status.requiresInput === true
       || status.requiresUserInput === true
+      || status.waitingOnUserInput === true
       || status.waitingForInput === true
       || status.waitingForUserInput === true
       || [
+        'has_question',
+        'question',
+        'question_required',
+        'waiting_for_approval',
+        'awaiting_approval',
+        'approval_required',
         'needs_input',
         'need_input',
         'input_required',
@@ -3001,9 +3102,58 @@ function Get-CodexSidebarPagingPayload {
     );
   }
 
+  function isWaitingForReviewStatus(status) {
+    if (!status || (typeof status !== 'object' && typeof status !== 'string')) return false;
+    const type = getThreadStatusType(status);
+    return Boolean(
+      typeof status === 'object' && (
+        status.waitingForReview === true
+        || status.waiting_for_review === true
+        || status.waitingForReading === true
+        || status.waiting_for_reading === true
+        || status.needsReview === true
+        || status.needs_review === true
+        || status.reviewRequired === true
+        || status.review_required === true
+        || status.awaitingReview === true
+      )
+      || [
+        'waiting_for_review',
+        'waiting_for_reading',
+        'awaiting_review',
+        'pending_review',
+        'needs_review',
+        'review_required',
+        'ready_for_review'
+      ].includes(type)
+    );
+  }
+
+  function getThreadReviewStatusLabel(status, row) {
+    return getThreadStatusType(status) === 'waiting_for_reading'
+      || /waiting\s+for\s+reading/i.test(normalizeText(row?.innerText))
+      ? 'Waiting for reading'
+      : 'Waiting for review';
+  }
+
   function hasNeedsInputMarker(row) {
     if (!row) return false;
-    const markerPattern = /(?:^|\s)(?:needs\s+input|input\s+required|waiting\s+for\s+input)(?:\s|$)/i;
+    const markerPattern = /(?:^|\s)(?:needs\s+input|input\s+required|waiting\s+for\s+input|has\s+a\s+question|question\s+required)(?:\s|$)/i;
+    const attributes = ['aria-label', 'title', 'data-status', 'data-state'];
+    for (const element of [row, ...Array.from(row.querySelectorAll('*'))]) {
+      for (const attribute of attributes) {
+        if (markerPattern.test(normalizeText(element.getAttribute(attribute)))) return true;
+      }
+      if (element.children.length === 0 && markerPattern.test(normalizeText(element.textContent))) {
+        return true;
+      }
+    }
+    return markerPattern.test(normalizeText(row.innerText));
+  }
+
+  function hasWaitingForReviewMarker(row) {
+    if (!row) return false;
+    const markerPattern = /(?:^|\s)(?:waiting\s+for\s+(?:review|reading)|awaiting\s+review|needs\s+review|ready\s+for\s+review|review\s+required)(?:\s|$)/i;
     const attributes = ['aria-label', 'title', 'data-status', 'data-state'];
     for (const element of [row, ...Array.from(row.querySelectorAll('*'))]) {
       for (const attribute of attributes) {
@@ -3017,7 +3167,15 @@ function Get-CodexSidebarPagingPayload {
   }
 
   function isWorkingThreadStatus(status) {
-    return status?.type === 'loading' || status?.type === 'active';
+    return [
+      'loading',
+      'active',
+      'working',
+      'running',
+      'in_progress',
+      'executing',
+      'streaming'
+    ].includes(getThreadStatusType(status));
   }
 
   function shouldHideThreadTimestamp(row) {
@@ -3923,6 +4081,27 @@ function Get-CodexSidebarPagingPayload {
     return indicator;
   }
 
+  function createThreadReviewIndicator(label) {
+    const indicator = document.createElement('span');
+    indicator.setAttribute(THREAD_REVIEW_INDICATOR_ATTR, 'true');
+    indicator.setAttribute('role', 'status');
+    indicator.setAttribute('aria-label', label);
+    indicator.setAttribute('title', label);
+    indicator.textContent = 'R';
+    indicator.className = 'inline-flex size-6 min-w-6 items-center justify-center rounded-full p-0 text-xs font-semibold leading-none';
+    indicator.style.backgroundColor = 'var(--vscode-badge-background, #ede9fe)';
+    indicator.style.color = 'var(--vscode-badge-foreground, #6d28d9)';
+    indicator.style.width = '1.5rem';
+    indicator.style.minWidth = '1.5rem';
+    indicator.style.height = '1.5rem';
+    indicator.style.borderRadius = '50%';
+    indicator.style.padding = '0';
+    indicator.style.fontWeight = '600';
+    indicator.style.lineHeight = '1.5rem';
+    indicator.style.pointerEvents = 'none';
+    return indicator;
+  }
+
   function positionSyntheticNeedsInputIndicator(indicator) {
     if (!indicator?.style) return indicator;
     indicator.style.position = 'absolute';
@@ -3971,19 +4150,43 @@ function Get-CodexSidebarPagingPayload {
     }
   }
 
-  function syncThreadNeedsInputIndicator(row, nativeRow, liveRecord, entryNeedsInput) {
+  function syncThreadNeedsInputIndicator(row, nativeRow, liveRecord, entryNeedsInput, entryStatus, entryWaitingForReview) {
     if (!row) return;
 
     const existing = getThreadNeedsInputIndicator(row);
     const nativeStatus = nativeRow ? getReactThreadStatusState(nativeRow) : null;
-    const needsInput = Boolean(
-      entryNeedsInput === true
-      || isNeedsInputStatus(liveRecord?.threadRuntimeStatus)
-      || isNeedsInputStatus(nativeStatus)
-      || hasNeedsInputMarker(nativeRow)
-    );
+    const liveStatus = liveRecord?.threadRuntimeStatus || null;
+    const fallbackStatus = entryStatus || null;
+    const status = getAuthoritativeThreadStatus(liveStatus, nativeStatus, fallbackStatus);
+    const hasCurrentStatus = hasThreadStatusType(status);
+    const needsInput = hasCurrentStatus
+      ? isNeedsInputStatus(status)
+      : Boolean(entryNeedsInput === true || hasNeedsInputMarker(nativeRow));
+    const waitingForReview = hasCurrentStatus
+      ? isWaitingForReviewStatus(status)
+      : Boolean(entryWaitingForReview || isWaitingForReviewStatus(fallbackStatus) || hasWaitingForReviewMarker(nativeRow));
+    const statusType = getThreadStatusType(status)
+      || (needsInput ? 'needs_input' : (waitingForReview ? 'waiting_for_review' : 'unknown'));
+    row.setAttribute(THREAD_STATUS_ATTR, statusType);
     row.setAttribute(THREAD_NEEDS_INPUT_ATTR, needsInput ? 'true' : 'false');
     scheduleCodexTaskbarBadgeUpdate();
+
+    const reviewIndicator = row.querySelector('[' + THREAD_REVIEW_INDICATOR_ATTR + ']');
+    if (!waitingForReview || needsInput) {
+      if (reviewIndicator) reviewIndicator.remove();
+    } else {
+      const unreadIndicator = getThreadUnreadIndicator(row);
+      if (unreadIndicator) unreadIndicator.remove();
+      const label = getThreadReviewStatusLabel(status || fallbackStatus, nativeRow);
+      const button = getSyntheticThreadButton(row);
+      if (button) {
+        if (!reviewIndicator || reviewIndicator.getAttribute('aria-label') !== label) {
+          const next = positionSyntheticNeedsInputIndicator(createThreadReviewIndicator(label));
+          if (reviewIndicator) reviewIndicator.replaceWith(next);
+          else button.appendChild(next);
+        }
+      }
+    }
 
     if (!needsInput) {
       if (existing) existing.remove();
@@ -4003,7 +4206,17 @@ function Get-CodexSidebarPagingPayload {
       return;
     }
     removeSyntheticWorkingIndicatorsForNeedsInput(row);
+    const questionLabel = [
+      'has_question',
+      'question',
+      'question_required'
+    ].includes(getThreadStatusType(status))
+      || (typeof status === 'object' && (status.hasQuestion === true || status.has_question === true))
+      ? 'Has a question'
+      : 'Needs input';
     const next = positionSyntheticNeedsInputIndicator(createThreadNeedsInputIndicator());
+    next.setAttribute('aria-label', questionLabel);
+    next.setAttribute('title', questionLabel);
     if (existing) {
       existing.replaceWith(next);
       syncThreadTimestampVisibility(row);
@@ -4022,7 +4235,7 @@ function Get-CodexSidebarPagingPayload {
     syncThreadTimestampVisibility(row);
   }
 
-  function syncThreadUnreadIndicator(row, nativeRow, liveRecord, entryUnread) {
+  function syncThreadUnreadIndicator(row, nativeRow, liveRecord, entryUnread, entryUnreadKnown) {
     if (!row) return;
 
     const existing = row.querySelector('[' + THREAD_UNREAD_INDICATOR_ATTR + ']');
@@ -4041,17 +4254,17 @@ function Get-CodexSidebarPagingPayload {
     const liveUnread = liveUnreadKnown
       ? Boolean(liveRecord?.hasUnreadTurn || Number(liveRecord?.unreadCount || 0) > 0)
       : null;
-    const catalogUnread = typeof entryUnread === 'boolean' ? entryUnread : null;
+    const catalogUnread = typeof entryUnread === 'boolean' && entryUnreadKnown !== false ? entryUnread : null;
     const activeThread = Boolean(threadId && threadId === normalizeThreadId(getActiveThreadId()));
     // The live conversation catalog is the current source of truth. The native
     // sidebar row can briefly retain an old unread flag while Codex reconciles
     // the opened thread, which otherwise makes the dot flicker back on.
     const authoritativeUnread = activeThread
       ? false
-      : catalogUnread !== null
-        ? catalogUnread
-        : liveUnread !== null
-          ? liveUnread
+      : liveUnread !== null
+        ? liveUnread
+        : catalogUnread !== null
+          ? catalogUnread
           : nativeUnread;
     if (threadId && nativeUnread !== null) {
       if (nativeUnread) {
@@ -4280,6 +4493,11 @@ function Get-CodexSidebarPagingPayload {
     for (const row of getNativeThreadRows()) {
       const threadId = normalizeThreadId(getThreadIdForRow(row));
       const working = Boolean(threadId && workingThreadIds.has(threadId));
+      const status = getReactThreadStatusState(row);
+      const statusType = getThreadStatusType(status);
+      row.setAttribute(THREAD_STATUS_ATTR, working
+        ? 'working'
+        : (isWorkingThreadStatus(status) ? 'idle' : (statusType || 'unknown')));
       row.setAttribute('data-codex-plus-thread-working', working ? 'true' : 'false');
       syncThreadSpinner(row, working, true);
       syncThreadTimestampVisibility(row);
@@ -4289,6 +4507,13 @@ function Get-CodexSidebarPagingPayload {
       const threadId = normalizeThreadId(row.getAttribute('data-codex-plus-thread-id'));
       const active = Boolean(threadId && activeThreadId && threadId === activeThreadId);
       const working = Boolean(threadId && workingThreadIds.has(threadId));
+      const needsInput = row.getAttribute(THREAD_NEEDS_INPUT_ATTR) === 'true';
+      const currentStatusType = getThreadStatusType(row.getAttribute(THREAD_STATUS_ATTR));
+      row.setAttribute(THREAD_STATUS_ATTR, needsInput
+        ? 'needs_input'
+        : working
+          ? 'working'
+          : (isWorkingThreadStatus(currentStatusType) ? 'idle' : (currentStatusType || 'unknown')));
       row.setAttribute('data-app-action-sidebar-thread-active', active ? 'true' : 'false');
       row.setAttribute('data-codex-plus-thread-working', working ? 'true' : 'false');
       if (active) {
@@ -5132,6 +5357,16 @@ function Get-CodexSidebarPagingPayload {
     return timestampLabel ? (baseLabel + ' [' + timestampLabel + ']') : baseLabel;
   }
 
+  function isInteractiveRowButtonHost(element) {
+    return Boolean(
+      element
+      && (
+        element.hasAttribute('data-interactive-row-button')
+        || (element.tagName === 'BUTTON' && element.classList.contains('before:inset-0'))
+      )
+    );
+  }
+
   function styleThreadTitleElement(element) {
     if (!element) return;
     element.classList.remove('text-token-description-foreground');
@@ -5148,12 +5383,25 @@ function Get-CodexSidebarPagingPayload {
     if (titleHost) {
       titleHost.classList.add('min-w-0', 'flex-1');
       titleHost.style.minWidth = '0';
-      titleHost.style.overflow = 'hidden';
-      // Keep the modified-time label on the visual right edge regardless of
-      // the row's inherited bidi direction. Flex insertion order is not
-      // stable here: an active native row can otherwise place the timestamp
-      // on the left while an inactive row places it on the right.
-      titleHost.style.position = 'relative';
+      if (isInteractiveRowButtonHost(titleHost)) {
+        // Codex 26.1209+ renders native thread rows with pointer-events-none on
+        // the outer row and a full-row ::before hit target on
+        // button[data-interactive-row-button]. Setting position: relative or
+        // overflow: hidden on this button traps ::before inside the inner
+        // button box, breaking row hover highlighting and clicks outside the
+        // text span.
+        titleHost.style.overflow = '';
+        titleHost.style.position = '';
+        titleHost.style.alignItems = 'center';
+        titleHost.style.direction = 'ltr';
+      } else {
+        titleHost.style.overflow = 'hidden';
+        // Keep the modified-time label on the visual right edge regardless of
+        // the row's inherited bidi direction. Flex insertion order is not
+        // stable here: an active native row can otherwise place the timestamp
+        // on the left while an inactive row places it on the right.
+        titleHost.style.position = 'relative';
+      }
     }
   }
 
@@ -6174,34 +6422,59 @@ function Get-CodexSidebarPagingPayload {
       }
       const timestampText = !hideTimestamp && nextTimestampLabel ? '[' + nextTimestampLabel + ']' : '';
 
+      const interactiveHost = isInteractiveRowButtonHost(titleHost);
+
       if (timestampText && titleHost) {
-        // Keep every thread timestamp clear of the native right-side status
-        // rail. Recents already need this inset, and project-thread rows use
-        // the same 52px rail even though their native template does not
-        // reserve the space in the title host.
-        titleHost.classList.toggle('pr-6', isThreadSidebarRow(row) && !isSyntheticRecentRow(row));
-        titleHost.style.paddingRight = isThreadSidebarRow(row) ? '24px' : '';
         positionNativeThreadStatusSlot(row);
         if (!timestampElement) {
           timestampElement = row.ownerDocument.createElement('span');
           timestampElement.setAttribute(NATIVE_TIMESTAMP_ELEMENT_ATTR, 'true');
           timestampElement.className = 'ms-1 inline-flex shrink-0 items-center whitespace-nowrap text-xs text-token-text-tertiary';
         }
-        timestampElement.style.position = 'absolute';
-        timestampElement.style.top = '50%';
-        timestampElement.style.transform = 'translateY(-50%)';
-        // Leave only a small edge inset in Recents. The title already reserves
-        // space for the status rail, so a full 52px offset makes the timestamp
-        // visibly drift too far left compared with Pinned and Tasks.
-        timestampElement.style.right = isSyntheticRecentRow(row) ? '12px' : '0';
-        timestampElement.style.left = 'auto';
-        timestampElement.style.marginLeft = '0';
-        timestampElement.style.marginRight = '0';
-        timestampElement.style.paddingLeft = '4px';
-        timestampElement.style.backgroundColor = 'transparent';
-        timestampElement.style.zIndex = '1';
-        titleElement.style.boxSizing = 'border-box';
-        titleElement.style.paddingRight = THREAD_TIMESTAMP_GUTTER;
+        if (interactiveHost) {
+          // Keep the button unpositioned so its full-row ::before hit target
+          // stays intact, and render the timestamp as a non-interactive flex
+          // sibling on the visual right edge of the button.
+          titleHost.classList.remove('pr-6');
+          titleHost.style.paddingRight = '';
+          timestampElement.style.position = 'static';
+          timestampElement.style.top = '';
+          timestampElement.style.transform = '';
+          timestampElement.style.right = '';
+          timestampElement.style.left = '';
+          timestampElement.style.marginLeft = '4px';
+          timestampElement.style.marginRight = '0';
+          timestampElement.style.paddingLeft = '4px';
+          timestampElement.style.backgroundColor = 'transparent';
+          timestampElement.style.zIndex = '';
+          timestampElement.style.pointerEvents = 'none';
+          timestampElement.style.flexShrink = '0';
+          titleElement.style.boxSizing = 'border-box';
+          titleElement.style.paddingRight = '';
+        } else {
+          // Keep every thread timestamp clear of the native right-side status
+          // rail. Recents already need this inset, and project-thread rows use
+          // the same 52px rail even though their native template does not
+          // reserve the space in the title host.
+          titleHost.classList.toggle('pr-6', isThreadSidebarRow(row) && !isSyntheticRecentRow(row));
+          titleHost.style.paddingRight = isThreadSidebarRow(row) ? '24px' : '';
+          timestampElement.style.position = 'absolute';
+          timestampElement.style.top = '50%';
+          timestampElement.style.transform = 'translateY(-50%)';
+          // Leave only a small edge inset in Recents. The title already reserves
+          // space for the status rail, so a full 52px offset makes the timestamp
+          // visibly drift too far left compared with Pinned and Tasks.
+          timestampElement.style.right = isSyntheticRecentRow(row) ? '12px' : '0';
+          timestampElement.style.left = 'auto';
+          timestampElement.style.marginLeft = '0';
+          timestampElement.style.marginRight = '0';
+          timestampElement.style.paddingLeft = '4px';
+          timestampElement.style.backgroundColor = 'transparent';
+          timestampElement.style.zIndex = '1';
+          timestampElement.style.pointerEvents = 'none';
+          titleElement.style.boxSizing = 'border-box';
+          titleElement.style.paddingRight = THREAD_TIMESTAMP_GUTTER;
+        }
         if (timestampElement.parentElement !== titleHost) {
           titleHost.appendChild(timestampElement);
         }
@@ -6215,7 +6488,7 @@ function Get-CodexSidebarPagingPayload {
       // Keep the original right-side title gutter even while the timestamp
       // element itself is hidden for a working or unread thread.
       titleElement.style.boxSizing = 'border-box';
-      titleElement.style.paddingRight = nextTimestampLabel ? THREAD_TIMESTAMP_GUTTER : '';
+      titleElement.style.paddingRight = (!interactiveHost && nextTimestampLabel) ? THREAD_TIMESTAMP_GUTTER : '';
 
       const existingMarkers = Array.from(titleHost?.querySelectorAll('[' + THREAD_PROJECT_MARKER_ATTR + ']') || []);
       const expectedTitle = normalizeText(renderedBaseLabel + (markerText ? ' ' + markerText : ''));
@@ -6694,9 +6967,20 @@ function Get-CodexSidebarPagingPayload {
     );
   }
 
+  function isWaitingForReviewSyntheticThreadRow(row) {
+    return Boolean(
+      row?.hasAttribute(SYNTHETIC_ROW_ATTR)
+      && (
+        isWaitingForReviewStatus(row.getAttribute(THREAD_STATUS_ATTR))
+        || row.querySelector('[' + THREAD_REVIEW_INDICATOR_ATTR + ']')
+      )
+    );
+  }
+
   function isAlwaysVisibleSyntheticThreadRow(row) {
     return isUnreadSyntheticThreadRow(row)
       || isWorkingSyntheticThreadRow(row)
+      || isWaitingForReviewSyntheticThreadRow(row)
       || isNeedsInputSyntheticThreadRow(row);
   }
 
@@ -7390,13 +7674,16 @@ function Get-CodexSidebarPagingPayload {
         row,
         nativeRowsByThreadId.get(threadId) || null,
         getLiveThreadRecordById(catalog, threadId),
-        entry.unread
+        entry.unread,
+        entry.unreadKnown
       );
       syncThreadNeedsInputIndicator(
         row,
         nativeRowsByThreadId.get(threadId) || null,
         getLiveThreadRecordById(catalog, threadId),
-        entry.needsInput
+        entry.needsInput,
+        entry.status,
+        entry.waitingForReview
       );
       positionNativeThreadStatusSlot(row);
       wireSyntheticThreadRow(row, entry.row.getAttribute(SOURCE_LIST_ATTR) || 'Tasks', entry.row.getAttribute(SOURCE_TEXT_ATTR) || getThreadTitleForRow(entry.row));
@@ -7734,13 +8021,24 @@ function Get-CodexSidebarPagingPayload {
 
       const attentionState = catalog?.state?.threadAttentionStateByKey?.get?.(liveRecord?.key);
       const nativeUnread = getNativeThreadUnreadState(row);
-      const unread = attentionState === 'unread'
-        || (attentionState === undefined && (
-          liveRecord?.hasUnreadTurn === true
-          || Number(liveRecord?.unreadCount || 0) > 0
-          || summary?.hasUnreadTurn === true
-          || nativeUnread === true
-        ));
+      const liveUnreadKnown = liveRecord?.unreadStateKnown === true;
+      const summaryUnreadKnown = typeof summary?.hasUnreadTurn === 'boolean';
+      const unread = attentionState !== undefined
+        ? attentionState === 'unread'
+        : liveUnreadKnown
+          ? Boolean(liveRecord?.hasUnreadTurn || Number(liveRecord?.unreadCount || 0) > 0)
+          : summaryUnreadKnown
+            ? summary.hasUnreadTurn
+            : nativeUnread === true;
+      const unreadKnown = attentionState !== undefined
+        || liveUnreadKnown
+        || summaryUnreadKnown
+        || nativeUnread !== null;
+      const status = getAuthoritativeThreadStatus(
+        liveRecord?.threadRuntimeStatus,
+        getReactThreadStatusState(row),
+        summary?.threadRuntimeStatus || summary?.status || null
+      );
       const entry = {
         id,
         title,
@@ -7762,10 +8060,13 @@ function Get-CodexSidebarPagingPayload {
           || summary?.parentThreadId
           || summary?.forkedFromId
         ),
-        needsInput: isNeedsInputStatus(liveRecord?.threadRuntimeStatus || summary?.threadRuntimeStatus)
-          || isNeedsInputStatus(getReactThreadStatusState(row))
-          || hasNeedsInputMarker(row),
+        status,
+        needsInput: hasThreadStatusType(status)
+          ? isNeedsInputStatus(status)
+          : hasNeedsInputMarker(row),
+        waitingForReview: isWaitingForReviewStatus(status),
         unread,
+        unreadKnown,
         kind,
         lastModifiedMs,
         sourceListLabel: kind === 'project' ? ('Scheduled tasks in ' + projectTitle) : 'Tasks',
@@ -7878,6 +8179,7 @@ function Get-CodexSidebarPagingPayload {
     for (const thread of threadListSnapshot.values()) {
       const id = normalizeThreadId(thread.id);
       const title = normalizeText(thread.name || thread.preview);
+      const status = thread.threadRuntimeStatus || thread.status || null;
       const lastModifiedMs = Math.max(
         toTimestampMs(thread.updatedAt),
         toTimestampMs(thread.recencyAt),
@@ -7902,8 +8204,11 @@ function Get-CodexSidebarPagingPayload {
         projectTitle,
         branch: normalizeText(thread.gitInfo?.branch),
         parentThreadId: normalizeThreadRelationId(thread.parentThreadId || thread.forkedFromId),
-        needsInput: isNeedsInputStatus(thread.status),
+        status,
+        needsInput: isNeedsInputStatus(status),
+        waitingForReview: isWaitingForReviewStatus(status),
         unread: Boolean(thread.extra?.hasUnreadTurn),
+        unreadKnown: typeof thread.extra?.hasUnreadTurn === 'boolean',
         kind,
         lastModifiedMs,
         sourceListLabel: kind === 'project' ? ('Scheduled tasks in ' + projectTitle) : 'Tasks',
@@ -7958,6 +8263,15 @@ function Get-CodexSidebarPagingPayload {
         byId.set(entry.id, previous ? {
           ...previous,
           ...entry,
+          status: entry.status || previous.status || null,
+          needsInput: hasThreadStatusType(entry.status || previous.status)
+            ? isNeedsInputStatus(entry.status || previous.status)
+            : Boolean(previous.needsInput || entry.needsInput),
+          waitingForReview: hasThreadStatusType(entry.status || previous.status)
+            ? isWaitingForReviewStatus(entry.status || previous.status)
+            : Boolean(previous.waitingForReview || entry.waitingForReview),
+          unread: entry.unreadKnown ? entry.unread : previous.unread,
+          unreadKnown: entry.unreadKnown || previous.unreadKnown,
           projectId: previous.projectId || entry.projectId,
           projectTitle: previous.projectTitle || entry.projectTitle,
           lastModifiedMs: previous.lastModifiedMs
@@ -8041,14 +8355,24 @@ function Get-CodexSidebarPagingPayload {
       if (suppressedArchivedThreadIds.has(id)) continue;
       const liveTitle = normalizeText(record.title);
       const nativeTitle = nativeThreadTitleMap.get(id) || '';
-      const needsInput = isNeedsInputStatus(record.threadRuntimeStatus)
-        || isNeedsInputStatus(getReactThreadStatusState(nativeRow))
-        || hasNeedsInputMarker(nativeRow);
+      const status = getAuthoritativeThreadStatus(
+        record.threadRuntimeStatus,
+        getReactThreadStatusState(nativeRow),
+        null
+      );
+      const needsInput = hasThreadStatusType(status)
+        ? isNeedsInputStatus(status)
+        : hasNeedsInputMarker(nativeRow);
+      const waitingForReview = isWaitingForReviewStatus(status);
       const attentionState = catalog.state?.threadAttentionStateByKey?.get?.(threadKey);
-      const isUnread = attentionState === 'unread'
-        || (attentionState === undefined && Boolean(
-          record.hasUnreadTurn || Number(record.unreadCount || 0) > 0
-        ));
+      const liveUnreadKnown = record.unreadStateKnown === true;
+      const nativeUnread = getNativeThreadUnreadState(nativeRow);
+      const unread = attentionState !== undefined
+        ? attentionState === 'unread'
+        : liveUnreadKnown
+          ? Boolean(record.hasUnreadTurn || Number(record.unreadCount || 0) > 0)
+          : nativeUnread === true;
+      const unreadKnown = attentionState !== undefined || liveUnreadKnown || nativeUnread !== null;
       // Codex can keep the native project/task row at its placeholder title
       // while the opened conversation is already renamed. During that brief
       // running state the live catalog is the source of truth; once the run
@@ -8063,7 +8387,7 @@ function Get-CodexSidebarPagingPayload {
       // Unloaded project threads can carry authoritative unread state before
       // Codex mounts their native title. Keep them visible immediately; the
       // native title cache replaces this fallback as soon as the row mounts.
-      const title = resolvedTitle || (isUnread ? 'Unread thread' : '');
+      const title = resolvedTitle || (unread ? 'Unread thread' : '');
       const lastModifiedMs = getLiveThreadTimestampMs(record, catalog);
       if (!id || !title || !cwd || lastModifiedMs <= 0) continue;
       if (
@@ -8091,8 +8415,11 @@ function Get-CodexSidebarPagingPayload {
         projectId: normalizeText(projectGroup?.projectId || nativeProjectId || nativeProjectIdFromList || worktreeProject?.id),
         branch: normalizeText(record.branch || record.branchName || record.gitBranch || record.gitInfo?.branch || projectGroup?.branch || projectGroup?.branchName),
         parentThreadId: parentThreadIdByChildId.get(id) || '',
+        status,
         needsInput,
-        unread: isUnread,
+        waitingForReview,
+        unread,
+        unreadKnown,
         kind,
         lastModifiedMs,
         sourceListLabel: kind === 'project' ? ('Scheduled tasks in ' + projectTitle) : 'Tasks',
@@ -8117,6 +8444,8 @@ function Get-CodexSidebarPagingPayload {
         entriesByThreadId.set(id, nativeEntry);
         continue;
       }
+      const status = getAuthoritativeThreadStatus(nativeEntry.status, existing.status, null);
+      const statusKnown = hasThreadStatusType(status);
       entriesByThreadId.set(id, {
         ...nativeEntry,
         ...existing,
@@ -8126,8 +8455,15 @@ function Get-CodexSidebarPagingPayload {
         projectId: existing.projectId || nativeEntry.projectId,
         branch: existing.branch || nativeEntry.branch,
         parentThreadId: existing.parentThreadId || nativeEntry.parentThreadId,
-        needsInput: existing.needsInput || nativeEntry.needsInput,
-        unread: existing.unread || nativeEntry.unread,
+        status,
+        needsInput: statusKnown
+          ? isNeedsInputStatus(status)
+          : Boolean(existing.needsInput || nativeEntry.needsInput),
+        waitingForReview: statusKnown
+          ? isWaitingForReviewStatus(status)
+          : Boolean(existing.waitingForReview || nativeEntry.waitingForReview),
+        unread: nativeEntry.unreadKnown ? nativeEntry.unread : existing.unread,
+        unreadKnown: nativeEntry.unreadKnown || existing.unreadKnown,
         lastModifiedMs: Math.max(existing.lastModifiedMs, nativeEntry.lastModifiedMs)
       });
     }
@@ -8221,6 +8557,8 @@ function Get-CodexSidebarPagingPayload {
       clone.setAttribute(THREAD_UPDATED_ATTR, String(entry.lastModifiedMs));
       clone.setAttribute(THREAD_SOURCE_TEMPLATE_ATTR, sourceRow ? threadId : 'fallback');
       clone.setAttribute(THREAD_KIND_ATTR, entry.kind || 'task');
+      clone.setAttribute(THREAD_STATUS_ATTR, getThreadStatusType(entry.status)
+        || (entry.needsInput ? 'needs_input' : (entry.waitingForReview ? 'waiting_for_review' : 'unknown')));
       clone.setAttribute(THREAD_NEEDS_INPUT_ATTR, entry.needsInput ? 'true' : 'false');
       clone.setAttribute(THREAD_TREE_ROOT_ATTR, entry.rootId || entry.id);
       clone.setAttribute(THREAD_TREE_DEPTH_ATTR, String(entry.depth || 0));
@@ -8245,7 +8583,9 @@ function Get-CodexSidebarPagingPayload {
         row: clone,
         timestampMs: entry.lastModifiedMs,
         label,
+        status: entry.status || null,
         needsInput: entry.needsInput === true,
+        waitingForReview: entry.waitingForReview === true,
         parentThreadId: entry.parentThreadId,
         rootId: entry.rootId,
         depth: entry.depth,
@@ -8638,6 +8978,7 @@ function Get-CodexSidebarPagingPayload {
       syncSyntheticThreadActiveState();
       syncStartupThreadPreloadIndicators();
       if (THREAD_PRELOAD_ENABLED) window.setTimeout(preloadStartupThreads, 0);
+      syncSidebarNavFold();
       syncProjectThreadVisibility();
       scheduleCodexTaskbarBadgeUpdate();
     } finally {
@@ -8645,6 +8986,146 @@ function Get-CodexSidebarPagingPayload {
       if (wasObserving) observe();
       scheduleCodexTaskbarBadgeUpdate();
     }
+  }
+
+  const SIDEBAR_NAV_FOLD_STORAGE_KEY = 'codex-plus-sidebar-nav-folded-v1';
+  const SIDEBAR_NAV_FOLD_ROOT_ATTR = 'data-codex-plus-sidebar-nav-folded';
+  const SIDEBAR_NAV_FOLD_HEADER_ATTR = 'data-codex-plus-sidebar-nav-fold-header';
+  const SIDEBAR_NAV_FOLD_TOGGLE_ATTR = 'data-codex-plus-sidebar-nav-fold-toggle';
+  const SIDEBAR_NAV_FOLD_ITEM_ATTR = 'data-codex-plus-sidebar-nav-fold-item';
+  const SIDEBAR_NAV_FOLD_STYLE_ID = 'codex-plus-sidebar-nav-fold-style';
+
+  function readSidebarNavFolded() {
+    try {
+      const saved = localStorage.getItem(SIDEBAR_NAV_FOLD_STORAGE_KEY);
+      if (saved === 'false') return false;
+      if (saved === 'true') return true;
+    } catch {}
+    return true;
+  }
+
+  function applySidebarNavFoldState(folded) {
+    const isFolded = Boolean(folded);
+    document.documentElement?.setAttribute(SIDEBAR_NAV_FOLD_ROOT_ATTR, isFolded ? 'true' : 'false');
+    for (const button of Array.from(document.querySelectorAll('[' + SIDEBAR_NAV_FOLD_TOGGLE_ATTR + ']'))) {
+      button.setAttribute('aria-expanded', isFolded ? 'false' : 'true');
+      const chevron = button.querySelector('svg.icon-disclosure');
+      if (chevron) {
+        chevron.classList.toggle('-rotate-90', isFolded);
+      }
+    }
+  }
+
+  function setSidebarNavFolded(folded) {
+    const isFolded = Boolean(folded);
+    try {
+      localStorage.setItem(SIDEBAR_NAV_FOLD_STORAGE_KEY, isFolded ? 'true' : 'false');
+    } catch {}
+    applySidebarNavFoldState(isFolded);
+  }
+
+  function ensureSidebarNavFoldStyle() {
+    if (document.getElementById(SIDEBAR_NAV_FOLD_STYLE_ID)) return;
+    const style = document.createElement('style');
+    style.id = SIDEBAR_NAV_FOLD_STYLE_ID;
+    style.textContent = 'html[' + SIDEBAR_NAV_FOLD_ROOT_ATTR + '="true"] [' + SIDEBAR_NAV_FOLD_ITEM_ATTR + '="true"] { display: none !important; }';
+    (document.head || document.documentElement)?.appendChild(style);
+  }
+
+  function createSidebarNavFoldHeader() {
+    const wrapper = document.createElement('div');
+    wrapper.setAttribute(SIDEBAR_NAV_FOLD_HEADER_ATTR, 'true');
+    wrapper.className = 'ps-[var(--padding-row-cell-x,var(--padding-row-x))] flex min-h-[var(--height-token-row)] items-center justify-between gap-2 pe-1.5';
+    wrapper.innerHTML = ''
+      + '<div class="min-w-0 flex-1 text-base font-medium text-tertiary browser:leading-4.5">'
+      + '<div class="flex min-w-0 flex-1">'
+      + '<button type="button" ' + SIDEBAR_NAV_FOLD_TOGGLE_ATTR + '="true" '
+      + 'class="group/section-toggle -ms-1 flex min-w-0 flex-1 items-center gap-1 rounded-md py-0.5 ps-1 pe-1 text-start browser:h-9 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-0 focus-visible:outline-ring cursor-interaction" '
+      + 'aria-expanded="false">'
+      + '<span class="min-w-0 truncate">Navigation</span>'
+      + '<svg width="20" height="21" viewBox="0 0 20 21" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" '
+      + 'class="icon-disclosure shrink-0 transition-transform group-hover/section-toggle:opacity-100 group-focus-visible/section-toggle:opacity-100 opacity-100 -rotate-90">'
+      + '<path d="M15.2793 7.71101C15.539 7.45131 15.961 7.45131 16.2207 7.71101C16.4804 7.97071 16.4804 8.39272 16.2207 8.65242L10.4707 14.4024C10.211 14.6621 9.78902 14.6621 9.52932 14.4024L3.77932 8.65242L3.69436 8.54792C3.52385 8.28979 3.55205 7.93828 3.77932 7.71101C4.00659 7.48374 4.3581 7.45554 4.61623 7.62605L4.72073 7.71101L10 12.9903L15.2793 7.71101Z" fill="currentColor" stroke="currentColor" stroke-width="0.6"></path>'
+      + '</svg>'
+      + '</button>'
+      + '</div>'
+      + '</div>';
+    const button = wrapper.querySelector('[' + SIDEBAR_NAV_FOLD_TOGGLE_ATTR + ']');
+    button?.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      setSidebarNavFolded(!readSidebarNavFolded());
+    });
+    return wrapper;
+  }
+
+  function syncSidebarNavFold() {
+    const nav = document.querySelector('nav[aria-label="Chat history"]');
+    const scrollContainer = document.querySelector('[data-app-action-sidebar-scroll]');
+    const headerNavList = nav
+      ? Array.from(nav.querySelectorAll('[data-sidebar-nav-list]')).find((list) => !scrollContainer || !scrollContainer.contains(list)) || null
+      : null;
+    const scrollNavList = scrollContainer?.querySelector('[data-sidebar-nav-list]') || null;
+    if (!headerNavList && !scrollNavList) return;
+
+    ensureSidebarNavFoldStyle();
+
+    const foldTargets = [];
+    let newChatChild = null;
+    if (headerNavList) {
+      for (const child of Array.from(headerNavList.children)) {
+        if (child.hasAttribute(SIDEBAR_NAV_FOLD_HEADER_ATTR)) continue;
+        const label = normalizeText(child.textContent);
+        if (!newChatChild && /^new\s+chat$/i.test(label)) {
+          newChatChild = child;
+          if (child.hasAttribute(SIDEBAR_NAV_FOLD_ITEM_ATTR)) {
+            child.removeAttribute(SIDEBAR_NAV_FOLD_ITEM_ATTR);
+          }
+          continue;
+        }
+        foldTargets.push(child);
+      }
+    }
+
+    let scrollFoldTarget = null;
+    if (scrollNavList) {
+      const scrollWrapper = scrollNavList.parentElement;
+      scrollFoldTarget = (scrollWrapper && scrollWrapper !== scrollContainer && scrollWrapper.children.length === 1)
+        ? scrollWrapper
+        : scrollNavList;
+      foldTargets.push(scrollFoldTarget);
+    }
+
+    if (foldTargets.length === 0) return;
+
+    for (const target of foldTargets) {
+      if (target.getAttribute(SIDEBAR_NAV_FOLD_ITEM_ATTR) !== 'true') {
+        target.setAttribute(SIDEBAR_NAV_FOLD_ITEM_ATTR, 'true');
+      }
+    }
+
+    const existingHeaders = Array.from(document.querySelectorAll('[' + SIDEBAR_NAV_FOLD_HEADER_ATTR + ']'));
+    let header = existingHeaders.shift() || null;
+    for (const duplicate of existingHeaders) duplicate.remove();
+    if (!header) {
+      header = createSidebarNavFoldHeader();
+    }
+
+    if (headerNavList && newChatChild) {
+      if (header.parentElement !== headerNavList || header.previousElementSibling !== newChatChild) {
+        newChatChild.insertAdjacentElement('afterend', header);
+      }
+    } else if (headerNavList) {
+      if (header.parentElement !== headerNavList || header !== headerNavList.firstElementChild) {
+        headerNavList.insertAdjacentElement('afterbegin', header);
+      }
+    } else if (scrollFoldTarget?.parentElement) {
+      if (header.nextElementSibling !== scrollFoldTarget) {
+        scrollFoldTarget.insertAdjacentElement('beforebegin', header);
+      }
+    }
+
+    applySidebarNavFoldState(readSidebarNavFolded());
   }
 
   let pending = false;

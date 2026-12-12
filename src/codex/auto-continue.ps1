@@ -142,6 +142,34 @@ function Get-CodexAutoContinuePayload {
     }
   };
 
+  const adaptedScopeCache = new WeakMap();
+  const adaptReactScope = (candidate) => {
+    if (!candidate?.node?.store) return null;
+    if (typeof candidate.get === 'function' && typeof candidate.set === 'function') return candidate;
+    const node = candidate.node;
+    if ((node.familyBindings?.size || 0) < 100 || typeof node.store.get !== 'function') return null;
+    let adapter = adaptedScopeCache.get(node);
+    if (!adapter) {
+      adapter = {
+        node,
+        get(binding, key) {
+          if (arguments.length > 1) {
+            return node.familyBindings.get(binding)?.get(key)?.value?.get?.();
+          }
+          return node.store.get(binding);
+        },
+        set(binding, key, value) {
+          if (arguments.length > 2) {
+            return node.familyBindings.get(binding)?.get(key)?.value?.set?.(value);
+          }
+          return node.store.set(binding, key);
+        }
+      };
+      adaptedScopeCache.set(node, adapter);
+    }
+    return adapter;
+  };
+
   const getReactScope = () => {
     const getFiber = (element) => {
       const key = element && Object.keys(element).find((candidate) => candidate.startsWith('__reactFiber$'));
@@ -153,12 +181,12 @@ function Get-CodexAutoContinuePayload {
     ]) {
       let fiber = getFiber(candidate);
       let depth = 0;
-      while (fiber && depth < 200) {
+      while (fiber && depth < 350) {
         let hook = fiber.memoizedState;
         let hookDepth = 0;
         while (hook && hookDepth < 100) {
-          const value = hook.memoizedState?.current;
-          if (value?.node?.store && typeof value.get === 'function' && typeof value.set === 'function') return value;
+          const scope = adaptReactScope(hook.memoizedState?.current);
+          if (scope) return scope;
           hook = hook.next;
           hookDepth += 1;
         }

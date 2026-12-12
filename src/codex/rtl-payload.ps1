@@ -1,4 +1,4 @@
-function Get-CodexPlusRtlPayloadVersion {
+﻿function Get-CodexPlusRtlPayloadVersion {
     '2026.11.22.2'
 }
 
@@ -99,7 +99,25 @@ function Get-CodexPlusPayload {
     if (previous?.version === RTL_PAYLOAD_VERSION) return;
     try { previous?.stop?.(); } catch (error) { }
 
-    let pillar = null;
+    // Codex 26.1209+ removed the left-edge `nav[aria-label="App navigation"]`
+    // pillar (replaced by the mode switcher inside the sidebar). Skip adding
+    // styles, pointermove listeners, and a document-wide MutationObserver when
+    // the pillar is not present in this Codex version.
+    const initialPillar = document.querySelector(APP_NAV_PILLAR_SELECTOR);
+    if (!initialPillar) {
+      document.getElementById(APP_NAV_PILLAR_STYLE_ID)?.remove();
+      window[APP_NAV_PILLAR_KEY] = {
+        version: RTL_PAYLOAD_VERSION,
+        inactive: true,
+        updateVisibility() {},
+        stop() {
+          if (window[APP_NAV_PILLAR_KEY]?.version === RTL_PAYLOAD_VERSION) delete window[APP_NAV_PILLAR_KEY];
+        }
+      };
+      return;
+    }
+
+    let pillar = initialPillar;
     let lastPointer = null;
     let rememberedWidth = 0;
     let observer = null;
