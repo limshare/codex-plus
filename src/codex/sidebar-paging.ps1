@@ -915,7 +915,10 @@
   }
 
   function getSidebarSectionTitle(scopeDoc, label) {
-    return Array.from(scopeDoc.querySelectorAll(SECTION_SELECTOR)).find((title) => textOf(title) === label) || null;
+    // The toggle now includes visually hidden keyboard instructions.
+    return Array.from(scopeDoc.querySelectorAll(SECTION_SELECTOR)).find((title) =>
+      textOf(title.matches('[data-app-action-sidebar-section-toggle]') ? title.querySelector('span') || title : title) === label
+    ) || null;
   }
 
   function getNativeRecentsSectionShell(scopeDoc) {
@@ -1266,10 +1269,11 @@
   function getThreadIdForRow(row) {
     if (!row) return '';
     return getReconciliationRowValue('threadIdForRow', row, () => {
-      const direct = row.getAttribute('data-app-action-sidebar-thread-id');
-      if (direct) return direct;
-      const nested = row.querySelector('[data-app-action-sidebar-thread-id]');
-      return nested ? nested.getAttribute('data-app-action-sidebar-thread-id') : '';
+      const control = row.hasAttribute('data-app-action-sidebar-thread-id')
+        ? row : row.querySelector('[data-app-action-sidebar-thread-id]');
+      const id = control?.getAttribute('data-app-action-sidebar-thread-id') || '';
+      const persisted = control?.getAttribute('data-sidebar-archive-thread-id');
+      return persisted && normalizeThreadId(id).startsWith('client-new-thread:') ? persisted : id;
     });
   }
 
@@ -1705,13 +1709,15 @@
 
   const appScopeAdapters = new WeakMap();
   function adaptAppScope(candidate) {
-    if (!candidate?.node?.store) return null;
+    if (!candidate?.node) return null;
     if (typeof candidate.get === 'function' && typeof candidate.set === 'function') return candidate;
 
     // Current Codex exposes a scope entry through the React ref. Its family
     // members own the read handles; the entry itself no longer has get/set.
-    const node = candidate.node;
-    if (node.familyBindings?.size < 100 || typeof node.store.get !== 'function') return null;
+    // Account-scoped refs now inherit family bindings from the parent graph.
+    let node = candidate.node;
+    while (node.parent && node.familyBindings?.size === 0) node = node.parent;
+    if (!(node.familyBindings?.size >= 100)) return null;
     let adapter = appScopeAdapters.get(node);
     if (!adapter) {
       adapter = {
@@ -1720,13 +1726,13 @@
           if (arguments.length > 1) {
             return node.familyBindings.get(binding)?.get(key)?.value?.get?.();
           }
-          return node.store.get(binding);
+          return node.store?.get(binding);
         },
         set(binding, key, value) {
           if (arguments.length > 2) {
             return node.familyBindings.get(binding)?.get(key)?.value?.set?.(value);
           }
-          return node.store.set(binding, key);
+          return node.store?.set(binding, key);
         }
       };
       appScopeAdapters.set(node, adapter);
@@ -1737,7 +1743,7 @@
   function getAppScopeFromFiber(fiber) {
     let currentFiber = fiber;
     let fiberDepth = 0;
-    while (currentFiber && fiberDepth < 40) {
+    while (currentFiber && fiberDepth < 128) {
       let hook = currentFiber.memoizedState;
       let hookDepth = 0;
       while (hook && hookDepth < 80) {
@@ -1756,7 +1762,7 @@
 
   function isUsableAppScope(scope) {
     return Boolean(
-      scope?.node?.store
+      (scope?.node?.store || scope?.node?.familyBindings)
       && typeof scope.get === 'function'
       && typeof scope.set === 'function'
     );
@@ -2698,6 +2704,11 @@
       || reactSummary?.gitInfo?.branch
     );
     if (reactBranch) return reactBranch;
+
+    // The active composer may have a persisted ID while the native sidebar
+    // still exposes a client-only row. The app-server list owns that ID.
+    const listedBranch = normalizeText(threadListSnapshot.get(normalizedThreadId)?.gitInfo?.branch);
+    if (listedBranch && listedBranch.toLowerCase() !== 'unknown') return listedBranch;
 
     const catalog = getLiveSidebarCatalog();
     if (!catalog) return '';
@@ -4012,7 +4023,8 @@
 
     const style = document.createElement('style');
     style.id = styleId;
-    style.textContent = '[data-app-action-sidebar-thread-row] [class~="shrink-0"][class~="group-hover:hidden"] {'
+    style.textContent = '[data-app-action-sidebar-section-heading="Pinned"] [data-pinned-content-tab-drop-key]:not([data-codex-plus-local-pin]) { display: none !important; }'
+      + '[data-app-action-sidebar-thread-row] [class~="shrink-0"][class~="group-hover:hidden"] {'
       + 'position: absolute !important; top: 0 !important; right: 0 !important; height: 100% !important;'
       + '}'
       + '[' + THREAD_TIMESTAMP_ATTR + '] [data-thread-title="true"] {'
@@ -5340,6 +5352,15 @@
       }
     }
 
+    // React updates the native title after the first placeholder render.
+    if (!isSyntheticRecentRow(row)) {
+      const control = row.hasAttribute('data-app-action-sidebar-thread-id')
+        ? row : row.querySelector('[data-app-action-sidebar-thread-id]');
+      const title = normalizeText(control?.getAttribute('data-app-action-sidebar-thread-title'));
+      if (title && !isPlaceholderThreadTitle(title)) return title;
+      const name = normalizeText(threadListSnapshot.get(normalizeThreadId(getThreadIdForRow(row)))?.name);
+      if (name) return name;
+    }
     const explicit = normalizeText(row.getAttribute(THREAD_BASE_LABEL_ATTR));
     if (explicit) return explicit;
 
@@ -6198,7 +6219,9 @@
   }
 
   function getNativePinnedThreadIds() {
-    const pinnedThreadIds = new Set();
+    // A folded Pinned section can unmount all its rows.
+    const order = getBoundSidebarValue(getAppScopeFromSidebar(), 'app-server-pinned-thread-order-v1');
+    const pinnedThreadIds = new Set(Array.isArray(order) ? order.map(normalizeThreadId) : []);
     const rows = new Set(getNativeThreadRows());
     for (const row of Array.from(document.querySelectorAll('[data-app-action-sidebar-thread-pinned="true"]'))) {
       if (!row.closest('[' + SYNTHETIC_ROW_ATTR + '="threads"]')) rows.add(row);
@@ -6364,7 +6387,8 @@
 
   function isPlaceholderThreadTitle(title) {
     const normalized = normalizeText(title).toLowerCase();
-    return normalized === 'new chat'
+    return normalized === 'codex chat'
+      || normalized === 'new chat'
       || normalized === 'new task'
       || normalized === 'untitled';
   }
@@ -7926,9 +7950,7 @@
       const nativeProjectListLabel = normalizeText(
         nativeRow?.closest?.('[role="list"]')?.getAttribute('aria-label')
       );
-      const nativeProjectTitleFromList = nativeProjectListLabel.startsWith('Scheduled tasks in ')
-        ? normalizeText(nativeProjectListLabel.slice('Scheduled tasks in '.length))
-        : '';
+      const nativeProjectTitleFromList = nativeProjectListLabel.match(/^(?:Scheduled tasks|Chats) in (.+)$/)?.[1] || '';
       const nativeProjectId = normalizeText(getProjectIdForRow(nativeProjectRow));
 
       const reactInfo = getReactThreadSummaryForRow(row);
@@ -7974,8 +7996,8 @@
 
       const title = normalizeText(
         liveRecord?.title
-        || summary?.title
         || nativeThreadTitleMap.get(id)
+        || summary?.title
         || getThreadBaseLabel(row)
         || getThreadTitleForRow(row)
       );
@@ -8090,7 +8112,7 @@
     for (const [family, members] of scope?.node?.familyBindings?.entries?.() || []) {
       if (!members?.has?.(key)) continue;
       try {
-        const value = scope.get(family, key);
+        const value = scope.get(family, key) ?? members.get(key)?.value?.value$?.get?.();
         if (value && typeof value === 'object' && !('status' in value)) return value;
       } catch {
       }
@@ -8120,6 +8142,19 @@
     return managers;
   }
 
+  let localThreadIds = null;
+
+  function filterPinnedThreads() {
+    const pinned = document.querySelector('[data-app-action-sidebar-section-heading="Pinned"]');
+    if (!pinned) return;
+    for (const row of pinned.querySelectorAll('[data-pinned-content-tab-drop-key]')) {
+      const key = row.getAttribute('data-pinned-content-tab-drop-key');
+      const localId = key.match(/^codex:thread:local:(.+)$/)?.[1];
+      const id = localId && normalizeThreadId(getThreadIdForRow(row) || localId);
+      row.toggleAttribute('data-codex-plus-local-pin', Boolean(id && localThreadIds?.has(id)));
+    }
+  }
+
   function requestThreadListSnapshot() {
     const now = Date.now();
     if (threadListRequest || now - threadListUpdatedAt < THREAD_LIST_REFRESH_MS
@@ -8143,7 +8178,11 @@
           if (id) records.set(id, { ...thread, hostId });
         }
         const nextCursor = normalizeText(response.nextCursor);
-        if (!nextCursor || seenCursors.has(nextCursor)) break;
+        if (!nextCursor) {
+          if (hostId === 'local') localThreadIds = new Set(records.keys());
+          break;
+        }
+        if (seenCursors.has(nextCursor)) break;
         seenCursors.add(nextCursor);
         cursor = nextCursor;
       }
@@ -8257,7 +8296,8 @@
     const nativeRecentEntries = getNativeRecentThreadEntries(catalog);
     const appServerEntries = getAppServerRecentThreadEntries();
     if (!catalog) {
-      const byId = new Map(appServerEntries.map((entry) => [entry.id, entry]));
+      const pinned = getNativePinnedThreadIds();
+      const byId = new Map(appServerEntries.filter((entry) => !pinned.has(entry.id)).map((entry) => [entry.id, entry]));
       for (const entry of nativeRecentEntries) {
         const previous = byId.get(entry.id);
         byId.set(entry.id, previous ? {
@@ -8971,6 +9011,7 @@
       updateAllProjectTimestamps();
       updateProjectThreadTimestamps();
       sortUnmanagedSidebarLists();
+      filterPinnedThreads();
       alignSidebarSectionLabels();
       // React may restore the native list style after the tree is painted.
       // Reapply the measured alignment after that late mount as well.

@@ -4390,13 +4390,25 @@ function Start-CodexForRtl {
         [Parameter(Mandatory)][int]$Port,
         [AllowEmptyString()][string]$LauncherKey,
         [AllowEmptyString()][string]$AgentTitle = '',
-        [switch]$AllowRestart
+        [switch]$AllowRestart,
+        [switch]$RecoveryOnly
     )
 
     $processes = @(Get-CodexDesktopProcesses)
     $browserProcesses = @($processes | Where-Object { Test-CodexProcessIsBrowserProcess -Process $_ })
     $scopedLaunch = -not [string]::IsNullOrWhiteSpace($LauncherKey)
 
+    if ($RecoveryOnly) {
+        # A concurrent shortcut may already have started Plus. Never open a second
+        # window or terminate a still-starting browser on the recovery path.
+        $profile = Normalize-CodexPlusMatchPath (Get-CodexPlusUserDataDirectory)
+        foreach ($browser in $browserProcesses) {
+            if ((Get-CodexProcessUserDataDirectory $browser) -eq $profile) { return 'already-running' }
+        }
+        $ordinal = Get-CodexNextWindowTitleOrdinal
+        Start-CodexWithRtlDebug -AppExe $Inspection.AppExe -Port $Port -LauncherKey $LauncherKey -WindowTitleOrdinal $ordinal
+        return 'started'
+    }
     if ($scopedLaunch) {
         $matchingProcesses = @($browserProcesses | Where-Object { Test-CodexProcessMatchesCodexPlusInstance -Process $_ -Port $Port -LauncherKey $LauncherKey })
 
@@ -4822,6 +4834,106 @@ function Get-CodexCdpResponseFailure {
     return $null
 }
 
+function Test-CodexRendererCompatibility {
+    param([Parameter(Mandatory)]$Target, [int]$TimeoutSeconds = 30)
+    $expression = @'
+(() => {
+  const health = window.__CODEX_PLUS_HEALTH?.evaluate?.();
+  const missing = [];
+  if (!health) missing.push('payload health');
+  else for (const item of health.unhealthy || []) missing.push(item.name + ': ' + item.reason);
+  if (!document.querySelector('main')) missing.push('main');
+  if (!document.querySelector('[data-app-action-sidebar-scroll], [data-sidebar-nav-list]')) missing.push('sidebar');
+  if (!window.__CODEX_PLUS_SIDEBAR_PAGING?.getThreadBranchById) missing.push('sidebar API');
+  if (!window.__CODEX_PLUS_NEW_CHAT_BUTTON) missing.push('new chat');
+  const newChat = [...document.querySelectorAll('[data-sidebar-nav-list] button, button[aria-label="New chat"]')]
+    .some(button => !button.hasAttribute('data-codex-plus-new-chat-button') &&
+      (button.getAttribute('aria-label') === 'New chat' || button.textContent.trim() === 'New chat'));
+  if (!newChat) missing.push('native new chat');
+  return missing;
+})()
+'@
+    $observed = $false
+    $missing = @('renderer unavailable')
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    do {
+        try {
+            $command = New-CodexCdpCommand -Id 9101 -Method 'Runtime.evaluate' -Params @{
+                expression = $expression; returnByValue = $true
+            }
+            $response = Invoke-CodexCdpCommand -WebSocketDebuggerUrl $Target.webSocketDebuggerUrl -Command $command | Select-Object -Last 1
+            $failure = Get-CodexCdpResponseFailure -ResponseText ([string]$response)
+            if ($failure) { throw $failure }
+            $value = ([string]$response | ConvertFrom-Json).result.result.value
+            if ($null -eq $value) { throw 'No compatibility result' }
+            $observed = $true
+            $missing = @($value)
+            if ($missing.Count -eq 0) { break }
+        } catch { $observed = $false; $missing = @($_.Exception.Message) }
+        Start-Sleep -Milliseconds 1000
+    } while ([DateTime]::UtcNow -lt $deadline)
+
+    $result = if ($missing.Count -eq 0) { 'passed' } elseif ($observed) { 'failed' } else { 'unknown' }
+    [pscustomobject]@{ Result=$result; Issues=$missing }
+}
+
+function Invoke-CodexStartupCompatibilityCheck {
+    param([Parameter(Mandatory)]$Target)
+
+    if ([string]$Target.url -ne 'app://-/index.html') { return }
+    $version = [string](Get-CodexInstallInfo).PackageVersion
+    if ([string]::IsNullOrWhiteSpace($version)) { return }
+
+    $mutex = [Threading.Mutex]::new($false, 'Local\CodexPlusStartupCompatibility')
+    $owned = $false
+    try {
+        try { $owned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
+        if (-not $owned) { return }
+        $recordPath = Join-Path (Get-CodexPlusStateRoot) 'startup-compatibility.json'
+        $record = $null
+        if (Test-Path -LiteralPath $recordPath) {
+            try { $record = Get-Content -LiteralPath $recordPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+        }
+        if ($record.Result -eq 'passed' -and [string]$record.PackageVersion -eq $version) { return }
+
+        $probe = Test-CodexRendererCompatibility -Target $Target
+        $result = $probe.Result
+        $missing = $probe.Issues
+        [pscustomobject]@{
+            PackageVersion = $version
+            Result = $result
+            CheckedAt = [DateTimeOffset]::Now.ToString('o')
+            Issues = $missing
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $recordPath -Encoding UTF8
+        if ($result -eq 'failed') {
+            $message = "Codex Plus compatibility check failed for Codex $version. " + ($missing -join ', ')
+            $literal = $message | ConvertTo-Json -Compress
+            $alertExpression = @"
+(() => {
+  const id = 'codex-plus-compatibility-alert';
+  document.getElementById(id)?.remove();
+  const banner = document.createElement('div');
+  banner.id = id;
+  banner.setAttribute('role', 'alert');
+  banner.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;max-width:420px;padding:12px;background:#802828;color:white;border-radius:8px;box-shadow:0 2px 8px #0006';
+  banner.textContent = $literal;
+  const close = document.createElement('button');
+  close.textContent = 'Dismiss';
+  close.style.cssText = 'margin-left:12px;text-decoration:underline';
+  close.onclick = () => banner.remove();
+  banner.appendChild(close);
+  document.body.appendChild(banner);
+})()
+"@
+            $command = New-CodexCdpCommand -Id 9102 -Method 'Runtime.evaluate' -Params @{ expression = $alertExpression }
+            try { Invoke-CodexCdpCommand -WebSocketDebuggerUrl $Target.webSocketDebuggerUrl -Command $command | Out-Null } catch { }
+        }
+    } finally {
+        if ($owned) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
 function Invoke-CodexPlusInjectionForTarget {
     param(
         [Parameter(Mandatory)]$Target,
@@ -4877,6 +4989,7 @@ function Invoke-CodexPlusInjectionForTarget {
         returnByValue = $true
     }
     Invoke-CodexCdpCommand -WebSocketDebuggerUrl $Target.webSocketDebuggerUrl -Command $usagePublish | Out-Null
+    try { Invoke-CodexStartupCompatibilityCheck -Target $Target } catch { Write-Warning $_.Exception.Message }
 }
 
 function Invoke-CodexPlusInjection {

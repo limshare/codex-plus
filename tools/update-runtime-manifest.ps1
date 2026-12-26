@@ -10,6 +10,7 @@ $files = @(
     'src/runtime/assets/codex-plus-working.png',
     'src/runtime/assets/codex-plus-working-gear.png',
     'src/runtime/dashboard-server.ps1', 'src/runtime/dashboard/index.html', 'src/runtime/global-manager.ps1',
+    'src/runtime/update-recovery.ps1',
     'src/shared/logging.ps1', 'src/shared/prompting.ps1', 'src/shared/asar.ps1', 'src/codex/rtl-shared.ps1',
     'src/codex/detection.ps1', 'src/codex/new-chat-button.ps1', 'src/codex/new-window-button.ps1',
     'src/codex/rtl-payload.ps1', 'src/codex/rtl-payload-Plan.ps1', 'src/codex/payload-bundle.ps1',

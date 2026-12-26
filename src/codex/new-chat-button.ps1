@@ -321,8 +321,10 @@ function Get-CodexNewChatButtonPayload {
       if (projectButton) return projectButton;
     }
 
-    return Array.from(document.querySelectorAll(NATIVE_NEW_CHAT_SELECTOR))
-      .find((candidate) => isVisibleElement(candidate) && !candidate.hasAttribute(BUTTON_ATTR) && !isInsideComposerAccessSurface(candidate))
+    return Array.from(document.querySelectorAll(NATIVE_NEW_CHAT_SELECTOR + ', [data-sidebar-nav-list] button'))
+      .find((candidate) => isVisibleElement(candidate) && !candidate.hasAttribute(BUTTON_ATTR)
+        && !isInsideComposerAccessSurface(candidate)
+        && (candidate.matches(NATIVE_NEW_CHAT_SELECTOR) || normalizeText(candidate.textContent) === 'New chat'))
       || null;
   }
 
@@ -1571,11 +1573,9 @@ function Get-CodexNewChatButtonPayload {
     // makes project restoration depend on a later renderer remount.
     const nativeButton = getNativeSidebarNewChatButton(context?.projectName);
     if (!nativeButton) return false;
-    if (context?.projectName
-      && normalizeText(nativeButton.getAttribute('aria-label')) !== 'Start new chat in ' + context.projectName) return false;
-
     if (context) {
-      context.projectScopedNewChat = Boolean(context.projectName);
+      context.projectScopedNewChat = Boolean(context.projectName
+        && normalizeText(nativeButton.getAttribute('aria-label')) === 'Start new chat in ' + context.projectName);
       setPendingContext(context);
     } else {
       clearPendingContext();

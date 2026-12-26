@@ -156,7 +156,8 @@ function Launch-Codex {
         [int]$PreferredPort = 0,
         [AllowEmptyString()]
         [string]$ReplyLanguage = '',
-        [switch]$NoUpdate
+        [switch]$NoUpdate,
+        [switch]$RecoveryOnly
     )
 
     $startupState = Read-CodexPlusState
@@ -222,7 +223,7 @@ function Launch-Codex {
         }
     }
     try {
-        Start-CodexForRtl -Inspection $installInfo -Port $port -LauncherKey $LauncherKey | Out-Null
+        Start-CodexForRtl -Inspection $installInfo -Port $port -LauncherKey $LauncherKey -RecoveryOnly:$RecoveryOnly | Out-Null
     } catch {
         if ($managerRegistered) { Unregister-CodexPlusManagerInstance -LauncherKey $LauncherKey | Out-Null }
         throw

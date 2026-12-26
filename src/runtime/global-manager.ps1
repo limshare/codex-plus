@@ -633,6 +633,7 @@ function Start-CodexPlusGlobalManager {
         $pageHealthWatchdogIntervalMilliseconds = 2000
         $pageHealthRecoveryCheckDelayMilliseconds = 5000
         $pageHealthReloadCooldownMilliseconds = 300000
+        $pageHealthPowerResumeGraceMilliseconds = 30000
         $usageDebounceMilliseconds = 1000
         $usageFallbackIntervalMilliseconds = 60000
         $dashboard = [pscustomobject]@{ State = 'stopped'; PowerShell = $null; Async = $null; Root = $null }
@@ -640,6 +641,8 @@ function Start-CodexPlusGlobalManager {
             UsageRevision = 0
             UsageSource = $null
             Stopping = $false
+            PowerSuspended = $false
+            PowerResumeGraceUntil = [DateTime]::MinValue
             HeartbeatSequence = 0
             LastEvent = 'manager-bootstrap'
             LastEventAt = $startedAt
@@ -2113,9 +2116,24 @@ if (-not $errorMessage -and $targetCount -gt 0 -and $responsiveTargetCount -eq 0
             $Instance.PageHealthActiveTarget = $null
         }
 
+        function Test-PageHealthSuspendedOrResuming {
+            if ($managerState.PowerSuspended) { return $true }
+            if ($managerState.PowerResumeGraceUntil -and $managerState.PowerResumeGraceUntil -gt [DateTime]::UtcNow) { return $true }
+            return $false
+        }
+
         function Start-PageHealthScan {
             param($Instance)
             if (-not $Instance) { return }
+            if (Test-PageHealthSuspendedOrResuming) {
+                $deferDelayMs = if ($managerState.PowerSuspended) {
+                    $pageHealthIntervalMilliseconds
+                } else {
+                    [int][Math]::Max(1000, [Math]::Ceiling(($managerState.PowerResumeGraceUntil - [DateTime]::UtcNow).TotalMilliseconds))
+                }
+                Set-ManagerTask -Key ("page-health:$($Instance.Key)") -DelayMilliseconds $deferDelayMs -Kind 'page-health-scan' -Data $Instance.Key
+                return
+            }
             if ($Instance.PageHealthScanRunning -and $Instance.PageHealthScanAsync -and -not $Instance.PageHealthScanAsync.IsCompleted) {
                 $Instance.PageHealthScanPending = $true
                 return
@@ -2999,6 +3017,17 @@ try {
         function Invoke-PageHealthScanWatchdog {
             param($Instance)
             if (-not $Instance -or -not $Instance.PageHealthScanRunning) { return }
+            if (Test-PageHealthSuspendedOrResuming) {
+                Stop-PageHealthScanWorker -Instance $Instance
+                $Instance.PageHealthScanPending = $false
+                $deferDelayMs = if ($managerState.PowerSuspended) {
+                    $pageHealthIntervalMilliseconds
+                } else {
+                    [int][Math]::Max(1000, [Math]::Ceiling(($managerState.PowerResumeGraceUntil - [DateTime]::UtcNow).TotalMilliseconds))
+                }
+                Set-ManagerTask -Key ("page-health:$($Instance.Key)") -DelayMilliseconds $deferDelayMs -Kind 'page-health-scan' -Data $Instance.Key
+                return
+            }
             if (-not $Instance.PageHealthScanStartedAt -or $Instance.PageHealthScanStartedAt -eq [DateTime]::MinValue) { return }
             if ($Instance.PageHealthScanAsync -and $Instance.PageHealthScanAsync.IsCompleted) { return }
 
@@ -3117,6 +3146,7 @@ try {
         return Test-CodexProcessHasRtlDebugPort -Process $_ -Port $Instance.Port
     })
     foreach ($process in $matching) {
+        $Instance.LastBrowserPid = [int]$process.ProcessId
         $Instance.SeenProcessIds[[string]$process.ProcessId] = $true
         if ($Instance.JobHandle -and $Instance.JobHandle -ne [IntPtr]::Zero) {
             try { Add-CodexPlusProcessToJob -JobHandle $Instance.JobHandle -ProcessId ([int]$process.ProcessId) | Out-Null } catch { }
@@ -3394,6 +3424,27 @@ try {
                 success=[string]::IsNullOrWhiteSpace($cleanupError) -and $remainingMatching.Count -eq 0 -and $remainingWindowHandles.Count -eq 0 -and -not $remainingOpenWindow
                 error=$cleanupError
                 automatic=$true
+            }
+            # Process-stop events may already have removed the browser from SeenProcessIds.
+            if ($identity.ManagerKey -eq 'shared' -and $Instance.Key -eq 'shared' -and
+                $Instance.LastBrowserPid -gt 0 -and $Instance.HasSeenWindow -and
+                (Normalize-CodexPlusMatchPath $Instance.UserDataDirectory) -eq (Normalize-CodexPlusMatchPath (Get-CodexPlusUserDataDirectory))) {
+                try {
+                    $recoveryScript = Join-Path $runtimeRoot 'src/runtime/update-recovery.ps1'
+                    . $recoveryScript
+                    $handoff = Find-CodexUpdateHandoff -BrowserPid $Instance.LastBrowserPid -RegisteredAt $Instance.RegisteredAt
+                    if ($handoff) {
+                        Write-ManagerLog -Event 'update-handoff' -Fields @{ browser_pid=$Instance.LastBrowserPid; attempt=$handoff.Id; from=$handoff.Version }
+                        $arguments = @('-NoProfile','-ExecutionPolicy','Bypass','-File',('"{0}"' -f $recoveryScript),
+                            '-UpdateAttempt',$handoff.Id,'-OldVersion',$handoff.Version,'-PreviousManager',$PID)
+                        $worker = Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList $arguments -PassThru -ErrorAction Stop
+                        Write-ManagerLog -Event 'update-recovery-started' -Fields @{ attempt=$handoff.Id; worker_pid=$worker.Id }
+                    } else {
+                        Write-ManagerLog -Event 'update-recovery-skipped' -Fields @{ browser_pid=$Instance.LastBrowserPid; reason='no-recent-store-handoff' }
+                    }
+                } catch {
+                    Write-ManagerLog -Event 'update-recovery-error' -Fields @{ error=$_.Exception.Message }
+                }
             }
             # Finish and persist the cleanup record before stopping an idle
             # manager.  This ordering guarantees that automatic cleanup is
@@ -4225,6 +4276,7 @@ try {
                         HasSeenWindow = $false
                         VisibleWindowObservationCount = 0
                         LastVisibleWindowObservationAt = [DateTime]::MinValue
+                        LastBrowserPid = 0
                         SeenProcessIds = [hashtable]::Synchronized(@{})
                         AssignedProcessIds = [hashtable]::Synchronized(@{})
                         InjectedTargetIds = [hashtable]::Synchronized(@{})
@@ -4445,8 +4497,23 @@ try {
                         event_name=$eventName
                         active_instance_count=$instances.Count
                     }
-                    if ($eventType -in @(7,18)) {
+                    if ($eventType -eq 4) {
+                        $managerState.PowerSuspended = $true
                         foreach ($instance in @($instances.Values)) {
+                            if ($instance.PageHealthScanRunning) {
+                                Stop-PageHealthScanWorker -Instance $instance
+                                $instance.PageHealthScanPending = $false
+                            }
+                        }
+                    } elseif ($eventType -in @(7,18)) {
+                        $managerState.PowerSuspended = $false
+                        $managerState.PowerResumeGraceUntil = [DateTime]::UtcNow.AddMilliseconds($pageHealthPowerResumeGraceMilliseconds)
+                        foreach ($instance in @($instances.Values)) {
+                            if ($instance.PageHealthScanRunning) {
+                                Stop-PageHealthScanWorker -Instance $instance
+                                $instance.PageHealthScanPending = $false
+                            }
+                            Set-ManagerTask -Key ("page-health:$($instance.Key)") -DelayMilliseconds $pageHealthPowerResumeGraceMilliseconds -Kind 'page-health-scan' -Data $instance.Key
                             $instance.ReconnectDeadline = [DateTime]::UtcNow.AddSeconds(30)
                             if (-not $instance.CdpConnected) {
                                 Set-ManagerTask -Key ("cdp-retry:$($instance.Key)") -DelayMilliseconds 100 -Kind 'cdp-retry' -Data $instance.Key

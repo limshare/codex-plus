@@ -45,6 +45,7 @@ function Install-CodexPlusRuntimeFiles {
         'src/runtime/dashboard-server.ps1',
         'src/runtime/dashboard/index.html',
         'src/runtime/global-manager.ps1',
+        'src/runtime/update-recovery.ps1',
         'src/shared/logging.ps1',
         'src/shared/prompting.ps1',
         'src/shared/asar.ps1',
